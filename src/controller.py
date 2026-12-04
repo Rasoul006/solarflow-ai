@@ -102,6 +102,9 @@ def index():
                 "GET /machines",
                 "GET /meter",
                 "GET /clock",
+                "GET /approvals",
+                "GET /history",
+                "GET /dashboard",
                 "POST /clock",
                 "POST /solar",
                 "POST /approve/<approval_id>",
@@ -135,6 +138,28 @@ def get_meter():
 def get_clock():
     """The current simulated time."""
     return jsonify({"clock": iso(STATE["clock"])})
+
+
+@app.get("/approvals")
+def get_approvals():
+    """The approvals registered by the manager, newest last."""
+    items = [
+        {"approval_id": approval_id, "approved_at": info["approved_at"]}
+        for approval_id, info in STATE["approvals"].items()
+    ]
+    return jsonify({"approvals": items[-10:]})
+
+
+@app.get("/history")
+def get_history():
+    """The last jobs that finished."""
+    return jsonify({"history": STATE["history"][-10:]})
+
+
+@app.get("/dashboard")
+def dashboard():
+    """Read-only factory dashboard. It never changes the factory state."""
+    return app.send_static_file("dashboard.html")
 
 
 @app.post("/clock")

@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SolarFlow AI — Demo Factory</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --panel: #121b2e;
+    --panel-2: #0f1728;
+    --line: #22304a;
+    --text: #e6edf7;
+    --muted: #8aa0bf;
+    --green: #22c55e;
+    --blue: #3b82f6;
+    --red: #ef4444;
+    --grey: #64748b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 600px at 20% -10%, #16233d 0%, var(--bg) 60%);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 28px 22px 40px; }
+  header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; flex-wrap: wrap; }
+  .brand h1 { margin: 0; font-size: 1.55rem; letter-spacing: .3px; }
+  .brand p { margin: 4px 0 0; color: var(--muted); font-size: .92rem; }
+  .clockbox { text-align: right; }
+  .clock { font-size: 1.35rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .status { margin-top: 6px; display: inline-flex; align-items: center; gap: 8px; font-size: .85rem; color: var(--muted); }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--grey); box-shadow: 0 0 0 4px rgba(100,116,139,.15); }
+  .dot.running { background: var(--green); box-shadow: 0 0 0 4px rgba(34,197,94,.15); }
+  .dot.scheduled { background: var(--blue); box-shadow: 0 0 0 4px rgba(59,130,246,.15); }
+  .dot.offline { background: var(--red); box-shadow: 0 0 0 4px rgba(239,68,68,.15); }
+  .meters { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 24px; }
+  .meter { background: linear-gradient(180deg, var(--panel), var(--panel-2)); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; }
+  .meter .label { color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .08em; }
+  .meter .value { font-size: 2.1rem; font-weight: 700; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .meter .unit { font-size: .95rem; color: var(--muted); font-weight: 500; margin-left: 4px; }
+  .meter.grid .value.hot { color: var(--red); }
+  .meter.grid .value.clean { color: var(--green); }
+  .meter .sub { margin-top: 6px; color: var(--muted); font-size: .8rem; min-height: 1em; }
+  .split { margin-top: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px 18px; }
+  .split .top { display: flex; justify-content: space-between; color: var(--muted); font-size: .8rem; margin-bottom: 8px; }
+  .bar { display: flex; height: 16px; border-radius: 999px; overflow: hidden; background: #0a1120; border: 1px solid var(--line); }
+  .bar .solar { background: linear-gradient(90deg, #16a34a, #22c55e); }
+  .bar .grid { background: linear-gradient(90deg, #b91c1c, #ef4444); }
+  .legend { display: flex; gap: 16px; margin-top: 8px; color: var(--muted); font-size: .78rem; }
+  .legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+  .legend .s::before { background: var(--green); }
+  .legend .g::before { background: var(--red); }
+  h2 { font-size: .95rem; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); margin: 26px 0 12px; }
+  .machines { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+  .machine { background: var(--panel); border: 1px solid var(--line); border-left: 6px solid var(--grey); border-radius: 14px; padding: 16px 18px; }
+  .machine .row1 { display: flex; justify-content: space-between; align-items: center; }
+  .machine .id { font-size: 1.15rem; font-weight: 700; }
+  .pill { font-size: .72rem; font-weight: 700; letter-spacing: .06em; padding: 4px 9px; border-radius: 999px; background: rgba(100,116,139,.15); color: #cbd5e1; }
+  .machine .job { margin-top: 10px; font-size: 1rem; font-weight: 600; }
+  .machine .meta { margin-top: 6px; color: var(--muted); font-size: .85rem; line-height: 1.5; }
+  .machine.idle { border-left-color: var(--grey); }
+  .machine.scheduled { border-left-color: var(--blue); }
+  .machine.running { border-left-color: var(--green); }
+  .machine.done { border-left-color: #334155; }
+  .machine.running .pill { background: rgba(34,197,94,.16); color: #86efac; }
+  .machine.scheduled .pill { background: rgba(59,130,246,.16); color: #93c5fd; }
+  .machine.done .pill { background: rgba(51,65,85,.5); color: #cbd5e1; }
+  .panels { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px 18px; min-height: 110px; }
+  .panel ul { list-style: none; margin: 0; padding: 0; }
+  .panel li { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px dashed rgba(34,48,74,.8); font-size: .88rem; }
+  .panel li:last-child { border-bottom: 0; }
+  .panel .muted { color: var(--muted); }
+  .empty-note { color: var(--muted); font-size: .88rem; }
+  .panel .label { color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .08em; margin-bottom: 6px; }
+  footer { margin-top: 26px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: .78rem; border-top: 1px solid var(--line); padding-top: 14px; }
+  .offline-banner { display: none; margin-top: 16px; background: rgba(239,68,68,.12); border: 1px solid rgba(239,68,68,.4); color: #fecaca; padding: 10px 14px; border-radius: 10px; font-size: .88rem; }
+  .offline-banner.show { display: block; }
+  @media (max-width: 820px) {
+    .meters { grid-template-columns: repeat(2, 1fr); }
+    .machines, .panels { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>SolarFlow AI</h1>
+      <p>Demo Factory · Irbid · simulated production floor</p>
+    </div>
+    <div class="clockbox">
+      <div class="clock" id="clock">—</div>
+      <div class="status"><span class="dot" id="statusDot"></span><span id="statusText">connecting…</span></div>
+    </div>
+  </header>
+
+  <div class="offline-banner" id="offline">Controller is offline. Start it with <code>flask --app src/controller run</code>.</div>
+
+  <section class="meters">
+    <div class="meter">
+      <div class="label">Load</div>
+      <div class="value"><span id="load">0</span><span class="unit">kW</span></div>
+      <div class="sub" id="loadSub">no machines running</div>
+    </div>
+    <div class="meter">
+      <div class="label">Solar</div>
+      <div class="value"><span id="solar">0</span><span class="unit">kW</span></div>
+      <div class="sub">metered on site</div>
+    </div>
+    <div class="meter grid">
+      <div class="label">Grid</div>
+      <div class="value" id="gridValue"><span id="grid">0</span><span class="unit">kW</span></div>
+      <div class="sub" id="gridSub">no grid draw</div>
+    </div>
+    <div class="meter">
+      <div class="label">Approvals</div>
+      <div class="value"><span id="approvalCount">0</span></div>
+      <div class="sub" id="approvalSub">waiting for manager</div>
+    </div>
+  </section>
+
+  <section class="split">
+    <div class="top"><span>Load split: solar first, then grid</span><span id="splitText">0 kW</span></div>
+    <div class="bar" id="bar"><div class="solar" style="width:0%"></div><div class="grid" style="width:0%"></div></div>
+    <div class="legend"><span class="s">Solar used</span><span class="g">Grid used</span></div>
+  </section>
+
+  <h2>Machines</h2>
+  <section class="machines" id="machines"></section>
+
+  <h2>Activity</h2>
+  <section class="panels">
+    <div class="panel">
+      <div class="label">Recent approvals</div>
+      <ul id="approvals"><li class="empty-note">No approvals yet.</li></ul>
+    </div>
+    <div class="panel">
+      <div class="label">Finished jobs</div>
+      <ul id="history"><li class="empty-note">No jobs finished yet.</li></ul>
+    </div>
+  </section>
+
+  <footer>
+    <span>Simulated factory. No real machines are connected. Weather: Open-Meteo (CC BY 4.0).</span>
+    <span>Last update: <span id="updated">—</span></span>
+  </footer>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  function fmtClock(value) {
+    if (!value) return "—";
+    const [date, time] = value.split("T");
+    const [y, m, d] = date.split("-");
+    const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    return `${d} ${months[Number(m) - 1]} ${y} · ${time}`;
+  }
+
+  function fmtTime(value) {
+    if (!value) return "—";
+    return value.split("T")[1] || value;
+  }
+
+  function setText(id, text) {
+    $(id).textContent = text;
+  }
+
+  function renderMachines(machines) {
+    const box = $("machines");
+    box.innerHTML = "";
+    for (const m of machines) {
+      const card = document.createElement("div");
+      card.className = `machine ${m.status}`;
+
+      const row1 = document.createElement("div");
+      row1.className = "row1";
+      const id = document.createElement("div");
+      id.className = "id";
+      id.textContent = m.id;
+      const pill = document.createElement("div");
+      pill.className = "pill";
+      pill.textContent = m.status.toUpperCase();
+      row1.append(id, pill);
+
+      const job = document.createElement("div");
+      job.className = "job";
+      job.textContent = m.job ? `Order ${m.job}` : "No job";
+
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      const parts = [];
+      if (m.status === "running") parts.push(`${m.remaining} units left`);
+      if (m.status === "scheduled") parts.push(`starts ${fmtTime(m.start_at)}`);
+      if (m.status === "done") parts.push(`last start ${fmtTime(m.start_at)}`);
+      if (m.status === "idle") parts.push("waiting for a job");
+      parts.push(`${m.power_kw} kW`);
+      parts.push(`${m.units_per_hour} units/h`);
+      meta.textContent = parts.join(" · ");
+
+      card.append(row1, job, meta);
+      box.append(card);
+    }
+  }
+
+  function renderList(id, items, formatter, emptyText) {
+    const list = $(id);
+    list.innerHTML = "";
+    if (!items.length) {
+      const li = document.createElement("li");
+      li.className = "empty-note";
+      li.textContent = emptyText;
+      list.append(li);
+      return;
+    }
+    for (const item of items) {
+      const li = document.createElement("li");
+      const left = document.createElement("span");
+      const right = document.createElement("span");
+      right.className = "muted";
+      const [a, b] = formatter(item);
+      left.textContent = a;
+      right.textContent = b;
+      li.append(left, right);
+      list.append(li);
+    }
+  }
+
+  async function getJSON(url) {
+    const response = await fetch(url, { cache: "no-store" });
+    if (!response.ok) throw new Error(`${url} returned ${response.status}`);
+    return response.json();
+  }
+
+  async function refresh() {
+    try {
+      const [machines, meter, clock, approvals, history] = await Promise.all([
+        getJSON("/machines"),
+        getJSON("/meter"),
+        getJSON("/clock"),
+        getJSON("/approvals"),
+        getJSON("/history"),
+      ]);
+
+      setText("clock", fmtClock(clock.clock));
+
+      const load = Number(meter.load_kw) || 0;
+      const solar = Number(meter.solar_kw) || 0;
+      const grid = Number(meter.grid_kw) || 0;
+
+      setText("load", load.toFixed(0));
+      setText("solar", solar.toFixed(0));
+      setText("grid", grid.toFixed(0));
+
+      const running = machines.machines.filter((m) => m.status === "running").length;
+      const scheduled = machines.machines.filter((m) => m.status === "scheduled").length;
+      setText("loadSub", running ? `${running} machine${running > 1 ? "s" : ""} running` : "no machines running");
+
+      const gridValue = $("gridValue");
+      gridValue.classList.toggle("hot", grid > 0);
+      gridValue.classList.toggle("clean", grid === 0);
+      setText("gridSub", grid > 0 ? "drawing from the grid" : "no grid draw");
+
+      const solarUsed = Math.min(load, solar);
+      const gridUsed = Math.max(0, load - solarUsed);
+      const scale = Math.max(load, solar, 1);
+      const solarPct = (solarUsed / scale) * 100;
+      const gridPct = (gridUsed / scale) * 100;
+      const bar = $("bar");
+      bar.children[0].style.width = `${solarPct}%`;
+      bar.children[1].style.width = `${gridPct}%`;
+      setText("splitText", `${solarUsed.toFixed(0)} kW solar + ${gridUsed.toFixed(0)} kW grid`);
+
+      setText("approvalCount", approvals.approvals.length);
+      setText("approvalSub", approvals.approvals.length ? "approved by manager" : "waiting for manager");
+
+      renderMachines(machines.machines);
+      renderList(
+        "approvals",
+        approvals.approvals.slice(-3).reverse(),
+        (a) => [a.approval_id, fmtTime(a.approved_at)],
+        "No approvals yet."
+      );
+      renderList(
+        "history",
+        history.history.slice(-5).reverse(),
+        (h) => [`${h.order_id} · ${h.machine_id}`, fmtTime(h.finished_at)],
+        "No jobs finished yet."
+      );
+
+      const dot = $("statusDot");
+      const text = $("statusText");
+      if (running) {
+        dot.className = "dot running";
+        text.textContent = "RUNNING";
+      } else if (scheduled) {
+        dot.className = "dot scheduled";
+        text.textContent = "SCHEDULED";
+      } else {
+        dot.className = "dot";
+        text.textContent = "IDLE";
+      }
+
+      $("offline").classList.remove("show");
+      setText("updated", new Date().toLocaleTimeString());
+    } catch (error) {
+      $("statusDot").className = "dot offline";
+      setText("statusText", "CONTROLLER OFFLINE");
+      $("offline").classList.add("show");
+      console.error(error);
+    }
+  }
+
+  refresh();
+  setInterval(refresh, 2000);
+</script>
+</body>
+</html>

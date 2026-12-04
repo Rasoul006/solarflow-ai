@@ -23,6 +23,14 @@ def check(label, condition, detail=""):
 def main():
     client.post("/reset")
 
+    # 0. The dashboard page is served by the controller.
+    response = client.get("/dashboard")
+    check(
+        "dashboard page loads",
+        response.status_code == 200 and b"SolarFlow" in response.data,
+        response.status_code,
+    )
+
     # 1. A start request without an approval must be refused.
     response = client.post(
         "/machines/M1/start",
@@ -33,6 +41,13 @@ def main():
     # 2. The manager approves.
     response = client.post("/approve/APR-TEST")
     check("manager approval is registered", response.status_code == 200, response.text)
+
+    approvals = client.get("/approvals").get_json()["approvals"]
+    check(
+        "approvals endpoint shows the approval",
+        any(item["approval_id"] == "APR-TEST" for item in approvals),
+        approvals,
+    )
 
     # 3. Now the start request works.
     response = client.post(
@@ -86,6 +101,13 @@ def main():
         "history records the real finish time",
         result["history"][-1]["finished_at"] == "2026-12-05T10:00",
         result["history"],
+    )
+
+    history = client.get("/history").get_json()["history"]
+    check(
+        "history endpoint shows the finished job",
+        any(item["order_id"] == "ORD-TEST" for item in history),
+        history,
     )
 
     # 8. A job can be scheduled for a future hour.
