@@ -30,6 +30,11 @@ def main():
         response.status_code == 200 and b"SolarFlow" in response.data,
         response.status_code,
     )
+    check(
+        "dashboard has simulation controls",
+        b"Simulation controls" in response.data and b"solarSlider" in response.data,
+        response.status_code,
+    )
 
     # 1. A start request without an approval must be refused.
     response = client.post(

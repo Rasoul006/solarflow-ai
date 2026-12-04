@@ -16,6 +16,7 @@
     --blue: #3b82f6;
     --red: #ef4444;
     --grey: #64748b;
+    --amber: #f59e0b;
   }
   * { box-sizing: border-box; }
   body {
@@ -79,7 +80,24 @@
   footer { margin-top: 26px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: .78rem; border-top: 1px solid var(--line); padding-top: 14px; }
   .offline-banner { display: none; margin-top: 16px; background: rgba(239,68,68,.12); border: 1px solid rgba(239,68,68,.4); color: #fecaca; padding: 10px 14px; border-radius: 10px; font-size: .88rem; }
   .offline-banner.show { display: block; }
+  .controls { margin-top: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; }
+  .controls-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+  .controls .label { color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .08em; }
+  .controls .hint { color: var(--muted); font-size: .78rem; margin-top: 4px; max-width: 640px; line-height: 1.5; }
+  .control-actions { display: flex; gap: 8px; }
+  button { background: #1d4ed8; color: white; border: 0; border-radius: 8px; padding: 8px 12px; font: inherit; font-size: .82rem; cursor: pointer; }
+  button:hover { filter: brightness(1.1); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.ghost { background: #1e293b; border: 1px solid var(--line); }
+  .control-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; margin-top: 14px; }
+  .control-top { display: flex; justify-content: space-between; gap: 12px; font-size: .85rem; margin-bottom: 6px; }
+  .control-value { color: var(--green); font-weight: 700; font-variant-numeric: tabular-nums; }
+  .control input[type="range"] { width: 100%; accent-color: var(--green); cursor: pointer; }
+  .control input[type="range"]:disabled { cursor: not-allowed; opacity: .5; }
+  .control-note { color: var(--muted); font-size: .75rem; margin-top: 4px; }
+  .control-message { color: var(--amber); font-size: .8rem; min-height: 1em; margin-top: 8px; }
   @media (max-width: 820px) {
+    .control-grid { grid-template-columns: 1fr; }
     .meters { grid-template-columns: repeat(2, 1fr); }
     .machines, .panels { grid-template-columns: 1fr; }
   }
@@ -129,6 +147,32 @@
     <div class="legend"><span class="s">Solar used</span><span class="g">Grid used</span></div>
   </section>
 
+  <section class="controls">
+    <div class="controls-head">
+      <div>
+        <div class="label">Simulation controls</div>
+        <div class="hint">Demo operator only. These change the simulation, not production. Approval stays in Telegram.</div>
+      </div>
+      <div class="control-actions">
+        <button id="nextHour" type="button">Next hour</button>
+        <button id="resetBtn" type="button" class="ghost">Reset</button>
+      </div>
+    </div>
+    <div class="control-grid">
+      <div class="control">
+        <div class="control-top"><span>Solar output</span><span class="control-value" id="solarValue">0 kW</span></div>
+        <input id="solarSlider" type="range" min="0" max="80" step="1" value="0" aria-label="Solar output in kilowatts">
+        <div class="control-note">Manual override for the simulated solar meter.</div>
+      </div>
+      <div class="control">
+        <div class="control-top"><span>Time of day</span><span class="control-value" id="timeValue">—</span></div>
+        <input id="timeSlider" type="range" min="0" max="23" step="1" value="8" aria-label="Simulated hour of day">
+        <div class="control-note" id="timeNote">Drag forward to advance. Use Reset to replay.</div>
+      </div>
+    </div>
+    <div class="control-message" id="controlMessage"></div>
+  </section>
+
   <h2>Machines</h2>
   <section class="machines" id="machines"></section>
 
@@ -153,6 +197,10 @@
 <script>
   const $ = (id) => document.getElementById(id);
 
+  let solarDragging = false;
+  let timeDragging = false;
+  let latestClock = null;
+
   function fmtClock(value) {
     if (!value) return "—";
     const [date, time] = value.split("T");
@@ -168,6 +216,45 @@
 
   function setText(id, text) {
     $(id).textContent = text;
+  }
+
+  function setMessage(text) {
+    const box = $("controlMessage");
+    box.textContent = text;
+    if (text) {
+      setTimeout(() => {
+        if (box.textContent === text) box.textContent = "";
+      }, 4000);
+    }
+  }
+
+  function setControlsEnabled(enabled) {
+    $("solarSlider").disabled = !enabled;
+    $("timeSlider").disabled = !enabled;
+    $("nextHour").disabled = !enabled;
+    $("resetBtn").disabled = !enabled;
+  }
+
+  function hourOf(value) {
+    if (!value) return 0;
+    return Number(value.split("T")[1].split(":")[0]);
+  }
+
+  function targetClockLabel(hour) {
+    if (!latestClock) return "—";
+    const date = latestClock.split("T")[0];
+    return fmtClock(`${date}T${String(hour).padStart(2, "0")}:00`);
+  }
+
+  async function postJSON(url, body) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store",
+    });
+    if (!response.ok) throw new Error(`${url} returned ${response.status}`);
+    return response.json();
   }
 
   function renderMachines(machines) {
@@ -246,11 +333,24 @@
         getJSON("/history"),
       ]);
 
+      latestClock = clock.clock;
       setText("clock", fmtClock(clock.clock));
 
       const load = Number(meter.load_kw) || 0;
       const solar = Number(meter.solar_kw) || 0;
       const grid = Number(meter.grid_kw) || 0;
+
+      if (!solarDragging) {
+        const solarRounded = Math.round(solar);
+        $("solarSlider").value = solarRounded;
+        setText("solarValue", `${solarRounded} kW`);
+      }
+      if (!timeDragging) {
+        const currentHour = Math.min(23, Math.max(0, hourOf(clock.clock)));
+        $("timeSlider").value = currentHour;
+        setText("timeValue", fmtClock(clock.clock));
+      }
+      setControlsEnabled(true);
 
       setText("load", load.toFixed(0));
       setText("solar", solar.toFixed(0));
@@ -311,9 +411,82 @@
       $("statusDot").className = "dot offline";
       setText("statusText", "CONTROLLER OFFLINE");
       $("offline").classList.add("show");
+      setControlsEnabled(false);
       console.error(error);
     }
   }
+
+  const solarSlider = $("solarSlider");
+  solarSlider.addEventListener("pointerdown", () => { solarDragging = true; });
+  solarSlider.addEventListener("keydown", () => { solarDragging = true; });
+  solarSlider.addEventListener("input", () => {
+    solarDragging = true;
+    setText("solarValue", `${solarSlider.value} kW`);
+  });
+  solarSlider.addEventListener("change", async () => {
+    const kw = Number(solarSlider.value);
+    try {
+      await postJSON("/solar", { kw });
+      setMessage(`Solar meter set to ${kw} kW.`);
+    } catch (error) {
+      setMessage("Could not update the solar meter. Is the controller running?");
+    } finally {
+      solarDragging = false;
+      refresh();
+    }
+  });
+  solarSlider.addEventListener("blur", () => { solarDragging = false; });
+
+  const timeSlider = $("timeSlider");
+  timeSlider.addEventListener("pointerdown", () => { timeDragging = true; });
+  timeSlider.addEventListener("keydown", () => { timeDragging = true; });
+  timeSlider.addEventListener("input", () => {
+    timeDragging = true;
+    setText("timeValue", targetClockLabel(Number(timeSlider.value)));
+  });
+  timeSlider.addEventListener("change", async () => {
+    const target = Number(timeSlider.value);
+    const current = hourOf(latestClock);
+    const delta = target - current;
+    if (delta <= 0) {
+      setMessage("Time cannot move backward. Press Reset to replay.");
+      timeDragging = false;
+      refresh();
+      return;
+    }
+    try {
+      await postJSON("/tick", { hours: delta });
+      setMessage(`Advanced ${delta} hour${delta > 1 ? "s" : ""}.`);
+    } catch (error) {
+      setMessage("Could not advance time. Is the controller running?");
+    } finally {
+      timeDragging = false;
+      refresh();
+    }
+  });
+  timeSlider.addEventListener("blur", () => { timeDragging = false; });
+
+  $("nextHour").addEventListener("click", async () => {
+    try {
+      await postJSON("/tick", { hours: 1 });
+      setMessage("Advanced 1 hour.");
+    } catch (error) {
+      setMessage("Could not advance time. Is the controller running?");
+    } finally {
+      refresh();
+    }
+  });
+
+  $("resetBtn").addEventListener("click", async () => {
+    try {
+      await postJSON("/reset", {});
+      setMessage("Simulation reset to 08:00.");
+    } catch (error) {
+      setMessage("Could not reset. Is the controller running?");
+    } finally {
+      refresh();
+    }
+  });
 
   refresh();
   setInterval(refresh, 2000);
