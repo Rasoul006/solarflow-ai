@@ -1,0 +1,23 @@
+{
+  "name": "Demo Factory (hypothetical)",
+  "location": {
+    "city": "Irbid",
+    "latitude": 32.55,
+    "longitude": 35.85,
+    "timezone": "Asia/Amman"
+  },
+  "work_hours": {
+    "start": 6,
+    "end": 20
+  },
+  "solar": {
+    "peak_kw": 80,
+    "loss_factor": 0.8
+  },
+  "machines": [
+    { "id": "M1", "power_kw": 10, "units_per_hour": 50 },
+    { "id": "M2", "power_kw": 15, "units_per_hour": 70 },
+    { "id": "M3", "power_kw": 8, "units_per_hour": 40 },
+    { "id": "M4", "power_kw": 12, "units_per_hour": 60 }
+  ]
+}
