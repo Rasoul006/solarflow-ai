@@ -16,10 +16,17 @@ function returning a fixed answer.
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from flask import Flask, jsonify, request
+
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from solar import get_solar_curve
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FACTORY_FILE = BASE_DIR / "data" / "factory.json"
@@ -107,6 +114,7 @@ def index():
                 "GET /dashboard",
                 "POST /clock",
                 "POST /solar",
+                "POST /solar/sync",
                 "POST /approve/<approval_id>",
                 "POST /machines/<id>/start",
                 "POST /tick",
@@ -188,6 +196,41 @@ def set_solar():
         return jsonify({"error": "kw cannot be negative"}), 400
     STATE["solar_kw"] = solar_kw
     return jsonify(meter())
+
+
+@app.post("/solar/sync")
+def sync_solar():
+    """Set the simulated PV meter from the forecast for the simulated hour.
+
+    The dashboard calls this when it loads and after time jumps. The
+    factory is still a simulation; this only makes the simulated PV meter
+    follow the same forecast the agent uses.
+    """
+    clock = STATE["clock"]
+    solar_config = FACTORY["solar"]
+    try:
+        curve = get_solar_curve(
+            clock.strftime("%Y-%m-%d"),
+            peak_kw=float(solar_config["peak_kw"]),
+            loss_factor=float(solar_config["loss_factor"]),
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        return jsonify({"error": f"could not read solar settings: {error}"}), 500
+
+    hour = clock.strftime("%Y-%m-%dT%H:00")
+    match = next((item for item in curve if item["time"] == hour), None)
+    if match is None:
+        return jsonify({"error": f"no forecast entry for {hour}"}), 404
+
+    STATE["solar_kw"] = match["solar_kw"]
+    return jsonify(
+        {
+            "clock": iso(clock),
+            "solar_kw": match["solar_kw"],
+            "source": curve.source,
+            "meter": meter(),
+        }
+    )
 
 
 @app.post("/approve/<approval_id>")

@@ -127,7 +127,7 @@
     <div class="meter">
       <div class="label">Solar</div>
       <div class="value"><span id="solar">0</span><span class="unit">kW</span></div>
-      <div class="sub">metered on site</div>
+      <div class="sub" id="solarSub">simulated PV output</div>
     </div>
     <div class="meter grid">
       <div class="label">Grid</div>
@@ -199,6 +199,7 @@
 
   let solarDragging = false;
   let timeDragging = false;
+  let manualSolar = false;
   let latestClock = null;
 
   function fmtClock(value) {
@@ -323,6 +324,30 @@
     return response.json();
   }
 
+  const solarSourceLabels = {
+    "open-meteo": "forecast · live Open-Meteo",
+    cache: "forecast · cached",
+    fallback: "no forecast available",
+  };
+
+  async function syncSolar() {
+    if (manualSolar) {
+      setText("solarSub", "manual override");
+      return null;
+    }
+    try {
+      const response = await fetch("/solar/sync", { method: "POST", cache: "no-store" });
+      if (!response.ok) throw new Error(`/solar/sync returned ${response.status}`);
+      const data = await response.json();
+      setText("solarSub", solarSourceLabels[data.source] || "forecast");
+      return data;
+    } catch (error) {
+      console.warn("Solar sync failed", error);
+      setText("solarSub", "simulated PV output");
+      return null;
+    }
+  }
+
   async function refresh() {
     try {
       const [machines, meter, clock, approvals, history] = await Promise.all([
@@ -427,6 +452,8 @@
     const kw = Number(solarSlider.value);
     try {
       await postJSON("/solar", { kw });
+      manualSolar = true;
+      setText("solarSub", "manual override");
       setMessage(`Solar meter set to ${kw} kW.`);
     } catch (error) {
       setMessage("Could not update the solar meter. Is the controller running?");
@@ -456,6 +483,7 @@
     }
     try {
       await postJSON("/tick", { hours: delta });
+      await syncSolar();
       setMessage(`Advanced ${delta} hour${delta > 1 ? "s" : ""}.`);
     } catch (error) {
       setMessage("Could not advance time. Is the controller running?");
@@ -469,6 +497,7 @@
   $("nextHour").addEventListener("click", async () => {
     try {
       await postJSON("/tick", { hours: 1 });
+      await syncSolar();
       setMessage("Advanced 1 hour.");
     } catch (error) {
       setMessage("Could not advance time. Is the controller running?");
@@ -480,6 +509,8 @@
   $("resetBtn").addEventListener("click", async () => {
     try {
       await postJSON("/reset", {});
+      manualSolar = false;
+      await syncSolar();
       setMessage("Simulation reset to 08:00.");
     } catch (error) {
       setMessage("Could not reset. Is the controller running?");
@@ -488,7 +519,10 @@
     }
   });
 
-  refresh();
+  (async () => {
+    await syncSolar();
+    refresh();
+  })();
   setInterval(refresh, 2000);
 </script>
 </body>
