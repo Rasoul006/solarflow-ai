@@ -1,0 +1,348 @@
+"""Tests for the SolarFlow database and seed script.
+
+Run from the project root::
+
+    ./venv/bin/python src/test_database.py
+
+Every test uses a temporary database via ``SOLARFLOW_DB``. The real
+``data/solarflow.db`` is never created or modified.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import tempfile
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+import database
+import seed
+
+REAL_DB = Path("data/solarflow.db")
+PLAN_ID_PATTERN = re.compile(r"^PLAN-[0-9a-f]{8}$")
+
+
+def check(label: str, condition: bool, detail: object = "") -> None:
+    if condition:
+        print(f"PASS  {label}")
+    else:
+        raise AssertionError(f"FAIL  {label}  {detail}")
+
+
+def query(db_path: Path, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        return conn.execute(sql, params).fetchall()
+
+
+def table_names(db_path: Path) -> set[str]:
+    rows = query(
+        db_path,
+        "SELECT name FROM sqlite_master "
+        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    return {row["name"] for row in rows}
+
+
+def error_message(callable_) -> str:
+    try:
+        callable_()
+    except ValueError as exc:
+        return str(exc)
+    return ""
+
+
+def main() -> None:
+    real_db_before = REAL_DB.stat().st_mtime_ns if REAL_DB.exists() else None
+    previous_db_env = os.environ.get("SOLARFLOW_DB")
+
+    try:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "solarflow-test.db"
+            os.environ["SOLARFLOW_DB"] = str(db_path)
+
+            check(
+                "SOLARFLOW_DB overrides the database path",
+                Path(database.get_db_path()) == db_path,
+                database.get_db_path(),
+            )
+
+            # --- Schema -------------------------------------------------
+            database.init_db()
+            database.init_db()  # must be safe to call twice
+            check("init_db creates the database file", db_path.exists(), db_path)
+            check(
+                "all three tables exist",
+                table_names(db_path) == {"orders", "plans", "events"},
+                table_names(db_path),
+            )
+
+            # --- Orders -------------------------------------------------
+            database.save_order("ORD-A", 400, "2026-12-16T18:00", 2)
+            order = database.get_order("ORD-A")
+            check("save_order stores an order", order is not None)
+            check("order ID round-trips", order["id"] == "ORD-A", order)
+            check("order units round-trip", order["units"] == 400, order)
+            check("order deadline round-trips", order["deadline"] == "2026-12-16T18:00", order)
+            check("order priority round-trips", order["priority"] == 2, order)
+            check("new orders are active", order["status"] == "active", order)
+            check("unknown order returns None", database.get_order("NOPE") is None)
+
+            message = error_message(
+                lambda: database.save_order("ORD-A", 999, "2026-12-17T18:00", 1)
+            )
+            check("duplicate order ID raises ValueError", "already exists" in message, message)
+            check(
+                "a duplicate does not overwrite the original",
+                database.get_order("ORD-A")["units"] == 400,
+            )
+
+            check(
+                "units must be positive",
+                database.get_order("ORD-B") is None
+                and "positive" in error_message(
+                    lambda: database.save_order("ORD-B", 0, "2026-12-17T18:00", 1)
+                ),
+            )
+            check(
+                "deadlines must parse",
+                "deadline" in error_message(
+                    lambda: database.save_order("ORD-B", 10, "not-a-date", 1)
+                ),
+            )
+
+            database.save_order("ORD-B", 200, "2026-12-17T18:00", 1)
+            database.save_order("ORD-C", 300, "2026-12-15T12:00", 3)
+
+            active = database.get_active_orders()
+            check(
+                "get_active_orders returns active orders, earliest deadline first",
+                [row["id"] for row in active] == ["ORD-C", "ORD-A", "ORD-B"],
+                [row["id"] for row in active],
+            )
+            check("get_active_orders returns dictionaries", isinstance(active[0], dict))
+
+            # --- Order status and events --------------------------------
+            database.update_order_status("ORD-C", "done")
+            check(
+                "update_order_status changes the status",
+                database.get_order("ORD-C")["status"] == "done",
+            )
+            check(
+                "completed orders leave the active list",
+                [row["id"] for row in database.get_active_orders()] == ["ORD-A", "ORD-B"],
+            )
+            check(
+                "invalid order status is rejected",
+                "unknown order status" in error_message(
+                    lambda: database.update_order_status("ORD-A", "finished")
+                ),
+            )
+            check(
+                "updating an unknown order is rejected",
+                "unknown order" in error_message(
+                    lambda: database.update_order_status("NOPE", "done")
+                ),
+            )
+
+            order_events = query(
+                db_path,
+                "SELECT detail FROM events WHERE kind = 'order_status' ORDER BY id",
+            )
+            details = [json.loads(row["detail"]) for row in order_events]
+            check(
+                "order status changes are logged with old and new status",
+                details
+                and details[-1] == {"order_id": "ORD-C", "from": "active", "to": "done"},
+                details,
+            )
+
+            # --- Plans --------------------------------------------------
+            plan = {
+                "jobs": [
+                    {
+                        "machine_id": "M1",
+                        "order_id": "ORD-A",
+                        "units": 200,
+                        "start_at": "2026-12-16T10:00",
+                        "end_at": "2026-12-16T14:00",
+                    }
+                ],
+                "orders": [{"id": "ORD-A", "units": 400, "deadline": "2026-12-16T18:00"}],
+                "totals": {"solar_kwh": 12.5, "grid_kwh": 27.5},
+                "infeasible": [],
+                "assumptions": ["solar allocation is proportional to load"],
+            }
+            plan_id = database.create_plan(plan)
+            check("create_plan generates PLAN- plus 8 lowercase hex", bool(PLAN_ID_PATTERN.match(plan_id)), plan_id)
+            stored_plan = database.get_plan(plan_id)
+            check("stored plan round-trips", stored_plan["jobs"] == plan["jobs"], stored_plan)
+            check("stored plan gains its plan_id", stored_plan["plan_id"] == plan_id, stored_plan)
+            check("unknown plan returns None", database.get_plan("PLAN-00000000") is None)
+
+            plan_row = query(db_path, "SELECT status, approval_id FROM plans WHERE id = ?", (plan_id,))[0]
+            check("new plans are pending approval", plan_row["status"] == "pending_approval", dict(plan_row))
+            check("new plans have no approval ID", plan_row["approval_id"] is None, dict(plan_row))
+
+            fixed_id = "PLAN-deadbeef"
+            check(
+                "an explicit plan ID is kept",
+                database.create_plan({"plan_id": fixed_id, "jobs": []}) == fixed_id,
+            )
+            check(
+                "duplicate plan IDs raise ValueError",
+                "already exists" in error_message(
+                    lambda: database.create_plan({"plan_id": fixed_id, "jobs": []})
+                ),
+            )
+            check(
+                "invalid plan status is rejected",
+                "unknown plan status" in error_message(lambda: database.create_plan({}, status="nope")),
+            )
+
+            # --- Plan status --------------------------------------------
+            database.set_plan_status(plan_id, "approved", approval_id="APR-abc123")
+            approved = query(
+                db_path,
+                "SELECT status, approval_id FROM plans WHERE id = ?",
+                (plan_id,),
+            )[0]
+            check("set_plan_status approves a plan", approved["status"] == "approved", dict(approved))
+            check("approval ID is stored", approved["approval_id"] == "APR-abc123", dict(approved))
+
+            database.set_plan_status(plan_id, "scheduled")
+            scheduled = query(
+                db_path,
+                "SELECT status, approval_id FROM plans WHERE id = ?",
+                (plan_id,),
+            )[0]
+            check("plan status can move to scheduled", scheduled["status"] == "scheduled")
+            check(
+                "approval ID survives a status update without a new ID",
+                scheduled["approval_id"] == "APR-abc123",
+                dict(scheduled),
+            )
+
+            database.set_plan_status(plan_id, "failed", error="controller offline")
+            failed = query(
+                db_path,
+                "SELECT status, approval_id, error FROM plans WHERE id = ?",
+                (plan_id,),
+            )[0]
+            check("failures store a reason", failed["error"] == "controller offline", dict(failed))
+            check("failures keep the approval ID", failed["approval_id"] == "APR-abc123", dict(failed))
+            check(
+                "updating an unknown plan is rejected",
+                "unknown plan" in error_message(
+                    lambda: database.set_plan_status("PLAN-00000000", "done")
+                ),
+            )
+            check(
+                "invalid plan status updates are rejected",
+                "unknown plan status" in error_message(
+                    lambda: database.set_plan_status(plan_id, "cancelled")
+                ),
+            )
+
+            plan_events = query(
+                db_path, "SELECT detail FROM events WHERE kind = 'plan_status' ORDER BY id"
+            )
+            check(
+                "plan status changes are logged",
+                len(plan_events) == 3
+                and json.loads(plan_events[0]["detail"])["to"] == "approved",
+                [json.loads(row["detail"]) for row in plan_events],
+            )
+
+            # --- Generic events -----------------------------------------
+            database.log_event("manual", {"note": "test", "value": 1})
+            manual = query(db_path, "SELECT detail FROM events WHERE kind = 'manual'")[0]
+            check(
+                "log_event stores dictionary details as JSON",
+                json.loads(manual["detail"]) == {"note": "test", "value": 1},
+                manual["detail"],
+            )
+
+            # --- Seed date shifting -------------------------------------
+            samples = seed.load_orders()
+            shifted, days = seed.shift_orders(samples, "2026-12-16T08:00")
+            check("seed shifts the demo start by 11 days", days == 11, days)
+            check(
+                "every seeded deadline is on or after 16 December",
+                all(order["deadline"] >= "2026-12-16T00:00" for order in shifted),
+                shifted,
+            )
+            check(
+                "shifting preserves relative spacing",
+                all(
+                    datetime.fromisoformat(shifted[index]["deadline"])
+                    - datetime.fromisoformat(shifted[index - 1]["deadline"])
+                    == datetime.fromisoformat(samples[index]["deadline"])
+                    - datetime.fromisoformat(samples[index - 1]["deadline"])
+                    for index in range(1, len(samples))
+                ),
+            )
+            check(
+                "the earliest deadline lands on the start date",
+                min(order["deadline"] for order in shifted).startswith("2026-12-16"),
+            )
+
+            # --- Seeding twice ------------------------------------------
+            first = seed.seed_orders(start="2026-12-16T08:00", verbose=False)
+            check(
+                "seed inserts all sample orders",
+                len(first["inserted"]) == len(samples) and not first["skipped"],
+                first,
+            )
+            second = seed.seed_orders(start="2026-12-16T08:00", verbose=False)
+            check(
+                "running seed again skips every order",
+                not second["inserted"] and len(second["skipped"]) == len(samples),
+                second,
+            )
+            sample_ids = [order["id"] for order in samples]
+            placeholders = ",".join("?" for _ in sample_ids)
+            count = query(
+                db_path,
+                f"SELECT COUNT(*) AS n FROM orders WHERE id IN ({placeholders})",
+                tuple(sample_ids),
+            )[0]["n"]
+            check("seeding twice does not duplicate orders", count == len(samples), count)
+            deadlines = query(
+                db_path,
+                f"SELECT deadline FROM orders WHERE id IN ({placeholders})",
+                tuple(sample_ids),
+            )
+            check(
+                "seeded orders in the database are on or after 16 December",
+                all(row["deadline"] >= "2026-12-16T00:00" for row in deadlines),
+                [row["deadline"] for row in deadlines],
+            )
+
+            # --- Isolation from the real database -----------------------
+            check(
+                "tests used the temporary database",
+                Path(database.get_db_path()).resolve().parent == Path(temp_dir).resolve(),
+            )
+    finally:
+        if previous_db_env is None:
+            os.environ.pop("SOLARFLOW_DB", None)
+        else:
+            os.environ["SOLARFLOW_DB"] = previous_db_env
+
+    real_db_after = REAL_DB.stat().st_mtime_ns if REAL_DB.exists() else None
+    check(
+        "the real data/solarflow.db was never created or modified",
+        real_db_after == real_db_before,
+        (real_db_before, real_db_after),
+    )
+
+    print("\nPASS")
+
+
+if __name__ == "__main__":
+    main()

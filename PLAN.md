@@ -19,7 +19,7 @@
 | Code snapshot commit | **`d0273ea`** (`main`, scheduler merged) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | Solar module and scheduler done (code + tests). Batch controller, database, agent tool layer, and bot next. The live API key is not available yet; D starts on the tool layer without it. |
+| Current phase | Solar module, scheduler, and database done (code + tests; database on `task/database`, pending merge). Batch controller, agent tool layer, and bot next. The live API key is not available yet; D starts on the tool layer without it. |
 
 ---
 
@@ -140,7 +140,7 @@ Verified locally on 7 December 2026 by running the test scripts.
 | Batch scheduling and queue | **Not started** | No `POST /schedule`, no per-machine queue |
 | Manager approval enforcement | **Partial** | `/approve` exists but accepts any caller and stores no plan ID or single-use state |
 | Scheduler / baseline | **Done (code + tests)** | `src/scheduler.py` and `src/test_scheduler.py`; `./venv/bin/python src/test_scheduler.py` → 72 checks pass; data statement and impact write-up still pending |
-| Database | **Prototype only** | One `orders` table; `INSERT OR REPLACE` silently overwrites; no plans or events |
+| Database | **Done (code + tests)** | `src/database.py`, `src/seed.py`, `src/test_database.py`; `./venv/bin/python src/test_database.py` → 50 checks pass; temp DB only |
 | Real LLM agent | **Placeholder / key blocked** | `src/agent.py` contains example JSON text, not Python; D can build the tool layer and a no-key test before the live key exists |
 | Telegram bot | **Prototype with a disqualification risk** | Fake fallback plan in `telegram_bot.py`; claims success even when the controller call fails |
 | README | **Placeholder** | One line |
@@ -786,23 +786,23 @@ agent needs it.
 
 ##### Tasks
 
-- [ ] Add `orders`, `plans`, and `events` tables from section 7.5.
-- [ ] Make the DB path configurable with `SOLARFLOW_DB`; default to
+- [x] Add `orders`, `plans`, and `events` tables from section 7.5.
+- [x] Make the DB path configurable with `SOLARFLOW_DB`; default to
       `data/solarflow.db`.
-- [ ] Replace the silent `INSERT OR REPLACE` with insert-only `save_order`.
+- [x] Replace the silent `INSERT OR REPLACE` with insert-only `save_order`.
       A duplicate order ID must raise `ValueError`; updates use
       `update_order_status`.
-- [ ] Implement `get_order`, `get_active_orders`, `create_plan`, `get_plan`,
+- [x] Implement `get_order`, `get_active_orders`, `create_plan`, `get_plan`,
       `set_plan_status`, and `log_event`.
-- [ ] Store plans as JSON text and return parsed dicts.
-- [ ] Add `src/seed.py`:
-  - [ ] `--start 2026-12-16T08:00` shifts all sample deadlines by the same
+- [x] Store plans as JSON text and return parsed dicts.
+- [x] Add `src/seed.py`:
+  - [x] `--start 2026-12-16T08:00` shifts all sample deadlines by the same
         number of days, preserving their relative spacing;
-  - [ ] seeds the orders once, without duplicating on re-run;
-  - [ ] prints what it inserted.
-- [ ] Write `src/test_database.py` against a temporary DB. It must never touch
+  - [x] seeds the orders once, without duplicating on re-run;
+  - [x] prints what it inserted.
+- [x] Write `src/test_database.py` against a temporary DB. It must never touch
       `data/solarflow.db`.
-- [ ] Add tests for duplicate IDs, active-order filtering, plan round-trip,
+- [x] Add tests for duplicate IDs, active-order filtering, plan round-trip,
       status updates, event logging, and seed date shifting.
 
 ##### Acceptance
@@ -1099,6 +1099,7 @@ A deliverable is done only when all of these are true:
 | LLM does arithmetic | Wrong claims | Tools return numbers; prompt forbids math; tests assert it | D |
 | Scope creep | Nothing finishes | Cut list in section 9 | Everyone |
 | Merge conflicts | Lost time | Own files only; pull `main` before push | Everyone |
+| `telegram_bot.py` still calls the old 6-argument `save_order` | Bot would crash if started before Part 2 | Part 2 rewrites the bot; do not run it against the new DB until then | C |
 
 ### 11.2 Data source statement (Member A writes the final version)
 
@@ -1132,6 +1133,8 @@ Use these facts, then re-check the links and prices before submission:
 | 7 Dec 2026 | Plan is a living document | Team works separately; one source of truth |
 | 7 Dec 2026 | First tasks reordered: A scheduler first; D builds the tool layer without a key | No live API key today; keep moving without fake LLM output |
 | 7 Dec 2026 | Live-key test deferred until a key exists; checkpoint 9 Dec | The key is a hard dependency for the real agent and the end-to-end demo |
+| 7 Dec 2026 | The database logs every order and plan status change as an event automatically | The approval trail must be auditable without relying on callers |
+| 7 Dec 2026 | `create_plan` writes `plan_id` into the stored JSON; `set_plan_status` keeps `approval_id`/`error` when they are omitted | Preserves the plan contract and the approval ID as a plan moves to scheduled |
 
 ---
 
@@ -1243,6 +1246,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Team | `main` | Reordered first tasks: A scheduler first; D builds tool layer + no-key test; live key smoke deferred until key available (escalate by 9 Dec) |
 | 7 Dec 2026 | A | `task/scheduler` | Added `src/scheduler.py` + `src/test_scheduler.py`; 72 checks pass; solarflow vs baseline dry run completed |
 | 7 Dec 2026 | Team | `main` | Merged `task/scheduler` into `main` at `d0273ea`; scheduler and existing controller/solar tests pass |
+| 7 Dec 2026 | C | `task/database` | Added `src/database.py`, `src/seed.py`, `src/test_database.py`; 50 checks pass; temp DB only |
 |  |  |  |  |
 |  |  |  |  |
 |  |  |  |  |
