@@ -466,34 +466,39 @@ def build_plan(
     slots = _build_slots(factory, solar_by_date, tariff, start, horizon_end, missing_dates)
 
     scheduled_orders = []
-    infeasible = []
+    infeasible_orders = []
     for order in normalised_orders:
         if _capacity_before(slots, order["deadline"]) < order["units"]:
-            earliest = _earliest_finish(order, slots, start)
-            infeasible.append(
-                {
-                    "order_id": order["id"],
-                    "reason": (
-                        f"not enough machine-hours before deadline "
-                        f"{_format_datetime(order['deadline'])}"
-                    ),
-                    "earliest_finish": _format_datetime(earliest) if earliest else None,
-                }
+            infeasible_orders.append(
+                (
+                    order,
+                    f"not enough machine-hours before deadline "
+                    f"{_format_datetime(order['deadline'])}",
+                )
             )
             continue
 
         if not _reserve_slots_for_order(order, slots, strategy, order["deadline"]):
-            earliest = _earliest_finish(order, slots, start)
-            infeasible.append(
-                {
-                    "order_id": order["id"],
-                    "reason": "planning failed to reserve enough machine-hours",
-                    "earliest_finish": _format_datetime(earliest) if earliest else None,
-                }
+            infeasible_orders.append(
+                (order, "planning failed to reserve enough machine-hours")
             )
             continue
 
         scheduled_orders.append(order)
+
+    # Estimate infeasible finishes only after every feasible order has had a
+    # chance to reserve capacity. The estimate marks slots as used, so it must
+    # not run while later orders are still being scheduled.
+    infeasible = []
+    for order, reason in infeasible_orders:
+        earliest = _earliest_finish(order, slots, start)
+        infeasible.append(
+            {
+                "order_id": order["id"],
+                "reason": reason,
+                "earliest_finish": _format_datetime(earliest) if earliest else None,
+            }
+        )
 
     jobs = _merge_jobs(slots)
     metrics = _energy_metrics(jobs, factory, solar_by_date, tariff, missing_dates)

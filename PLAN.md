@@ -139,7 +139,7 @@ Verified locally on 7 December 2026 by running the test scripts.
 | Dashboard solar sync | **Done** | Auto-calls `POST /solar/sync` on load, clock jump, and reset; manual slider pauses sync until reset |
 | Batch scheduling and queue | **Not started** | No `POST /schedule`, no per-machine queue |
 | Manager approval enforcement | **Partial** | `/approve` exists but accepts any caller and stores no plan ID or single-use state |
-| Scheduler / baseline | **Done (code + tests)** | `src/scheduler.py` and `src/test_scheduler.py`; `./venv/bin/python src/test_scheduler.py` → 68 checks pass; data statement and impact write-up still pending |
+| Scheduler / baseline | **Done (code + tests)** | `src/scheduler.py` and `src/test_scheduler.py`; `./venv/bin/python src/test_scheduler.py` → 72 checks pass; data statement and impact write-up still pending |
 | Database | **Prototype only** | One `orders` table; `INSERT OR REPLACE` silently overwrites; no plans or events |
 | Real LLM agent | **Placeholder / key blocked** | `src/agent.py` contains example JSON text, not Python; D can build the tool layer and a no-key test before the live key exists |
 | Telegram bot | **Prototype with a disqualification risk** | Fake fallback plan in `telegram_bot.py`; claims success even when the controller call fails |
@@ -174,7 +174,7 @@ The live key test is deferred, not cancelled. Start in this order:
 | 4 | D | Agent tool layer + scripted no-key test | No |
 | Later | D | Live-key smoke test | **Yes** |
 
-**Status 7 December:** step 1 is complete — the scheduler and its 68 checks
+**Status 7 December:** step 1 is complete — the scheduler and its 72 checks
 pass. Steps 2–4 can start now. D's live-key test runs the moment a key exists
 and must pass before the first end-to-end run.
 
@@ -623,7 +623,7 @@ git pull origin main
 git checkout -b task/<your-task>
 ```
 
-**Status 7 December:** A's scheduler is complete (68 checks pass). B, C, and D
+**Status 7 December:** A's scheduler is complete (72 checks pass). B, C, and D
 can start in parallel now: B on the approval test, C on the database, and D on
 the agent tool layer + scripted no-key test. The live key test is deferred
 until a key exists and must pass before the first end-to-end run (escalate if
@@ -680,7 +680,7 @@ cd ~/solarflow-ai
 - The number of scheduled units equals the order's units for feasible orders.
 - `baseline` and `solarflow` use the same orders, factory, and solar data.
 
-**Verified 7 December 2026:** `./venv/bin/python src/test_scheduler.py` → 68
+**Verified 7 December 2026:** `./venv/bin/python src/test_scheduler.py` → 72
 checks pass. Real-data dry run with `--now 2026-12-05T08:00` scheduled all 8
 sample orders; solarflow used 588.33 kWh solar / 453.67 kWh grid / 30.36 JOD /
 208.00 kg CO₂, while baseline used 333.94 kWh solar / 723.06 kWh grid /
@@ -1004,7 +1004,7 @@ runs the full test set on `main` before merging the next branch.
 
 | Date | Milestone |
 |---|---|
-| **Mon 7 Dec** | Everyone creates a branch. A completes the scheduler + 68-check test suite. B writes the failing 403 test. C designs the DB schema. D builds the tool layer + scripted no-key test. Live key test deferred; escalate if no key by 9 Dec. |
+| **Mon 7 Dec** | Everyone creates a branch. A completes the scheduler + 72-check test suite. B writes the failing 403 test. C designs the DB schema. D builds the tool layer + scripted no-key test. Live key test deferred; escalate if no key by 9 Dec. |
 | **Tue 8 Dec** | Merge the scheduler; C pushes database. Merge both. |
 | **Wed 9 Dec** | B pushes controller. Merge. Start integration. D has the tool layer + scripted test; run the live-key smoke test if a key exists. **Key checkpoint: escalate today if still blocked.** |
 | **Thu 10 Dec** | D pushes agent; C pushes Telegram. Merge. First full end-to-end run. This requires the live key; do not fake it. |
@@ -1241,7 +1241,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 6 Dec 2026 | Team | `task/solar-forecast` | Real Open-Meteo forecast, cache, fallback, `/solar/sync`, dashboard auto-sync; merged to `main` at `008c51b` |
 | 7 Dec 2026 | Team | `main` | Added this living plan with status, contracts, workstreams, and submission checklist |
 | 7 Dec 2026 | Team | `main` | Reordered first tasks: A scheduler first; D builds tool layer + no-key test; live key smoke deferred until key available (escalate by 9 Dec) |
-| 7 Dec 2026 | A | `task/scheduler` | Added `src/scheduler.py` + `src/test_scheduler.py`; 68 checks pass; solarflow vs baseline dry run completed |
+| 7 Dec 2026 | A | `task/scheduler` | Added `src/scheduler.py` + `src/test_scheduler.py`; 72 checks pass; solarflow vs baseline dry run completed |
 |  |  |  |  |
 |  |  |  |  |
 |  |  |  |  |

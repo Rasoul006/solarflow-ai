@@ -288,6 +288,38 @@ def test_impossible_deadline() -> None:
     check("no jobs are produced", plan["jobs"] == [])
 
 
+def test_infeasible_order_does_not_block_other_orders() -> None:
+    bad = {
+        "id": "BAD",
+        "units": 500,
+        "deadline": "2026-12-07T09:00",
+        "priority": 1,
+    }
+    good = {
+        "id": "GOOD",
+        "units": 100,
+        "deadline": "2026-12-07T18:00",
+        "priority": 2,
+    }
+    plan = build_plan(
+        [bad, good],
+        FACTORY_ONE_MACHINE,
+        solar_map("2026-12-07"),
+        TARIFF,
+        NOW,
+        "solarflow",
+    )
+
+    check("only the impossible order is infeasible", len(plan["infeasible"]) == 1)
+    check("the impossible order is named", plan["infeasible"][0]["order_id"] == "BAD")
+    check("the feasible order is still scheduled", scheduled_units(plan, "GOOD") == 100)
+    check(
+        "the feasible order finishes on time",
+        parse(plan["orders"][0]["finish_at"]) <= parse(good["deadline"]),
+        plan["orders"][0],
+    )
+
+
 def test_zero_solar_still_schedules() -> None:
     order = {
         "id": "NO-SUN",
@@ -352,6 +384,7 @@ def main() -> None:
     test_baseline_starts_earliest()
     test_long_order_splits_across_days()
     test_impossible_deadline()
+    test_infeasible_order_does_not_block_other_orders()
     test_zero_solar_still_schedules()
     test_missing_solar_is_declared()
     test_empty_orders()
