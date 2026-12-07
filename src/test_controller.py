@@ -5,12 +5,18 @@ Run from the project root:
     python src/test_controller.py
 
 The tests use Flask's test client, so you do not need to start the server
-in another terminal first.
+in another terminal first. The controller reads MANAGER_KEY on every
+request, so the tests set it here instead of needing a real .env file.
 """
+
+import os
 
 from controller import app
 
 client = app.test_client()
+
+MANAGER_KEY = "test-manager-key"
+MANAGER_HEADERS = {"X-Manager-Key": MANAGER_KEY}
 
 
 def check(label, condition, detail=""):
@@ -20,7 +26,38 @@ def check(label, condition, detail=""):
         raise AssertionError(f"FAIL  {label}  {detail}")
 
 
+def approve(approval_id, plan_id, headers=None):
+    return client.post(
+        f"/approve/{approval_id}",
+        json={"plan_id": plan_id},
+        headers=MANAGER_HEADERS if headers is None else headers,
+    )
+
+
+def schedule(approval_id, plan):
+    return client.post("/schedule", json={"approval_id": approval_id, "plan": plan})
+
+
+def job(machine_id, order_id, units, start_at, end_at=None):
+    item = {
+        "machine_id": machine_id,
+        "order_id": order_id,
+        "units": units,
+        "start_at": start_at,
+    }
+    if end_at is not None:
+        item["end_at"] = end_at
+    return item
+
+
+def used(approval_id):
+    items = client.get("/approvals").get_json()["approvals"]
+    match = next((item for item in items if item["approval_id"] == approval_id), None)
+    return match["used"] if match else None
+
+
 def main():
+    os.environ["MANAGER_KEY"] = MANAGER_KEY
     client.post("/reset")
 
     # 0. The dashboard page is served by the controller.
@@ -36,58 +73,251 @@ def main():
         response.status_code,
     )
 
-    # 1. A start request without an approval must be refused.
+    # 1. Without MANAGER_KEY the controller cannot enforce approval.
+    os.environ.pop("MANAGER_KEY", None)
+    response = approve("APR-NOKEY", "PLAN-00000001")
+    check("approve without MANAGER_KEY is 503", response.status_code == 503, response.text)
+    response = schedule("APR-ANY", {"plan_id": "PLAN-00000001", "jobs": []})
+    check("schedule without MANAGER_KEY is 503", response.status_code == 503, response.text)
+    os.environ["MANAGER_KEY"] = MANAGER_KEY
+
+    # 2. Approval requires the right header and a plan ID.
+    response = client.post("/approve/APR-NOHEADER", json={"plan_id": "PLAN-00000002"})
+    check("approve without key header is 403", response.status_code == 403, response.text)
     response = client.post(
-        "/machines/M1/start",
-        json={"order_id": "ORD-TEST", "units": 100},
+        "/approve/APR-BADKEY",
+        json={"plan_id": "PLAN-00000002"},
+        headers={"X-Manager-Key": "wrong-key"},
     )
-    check("start without approval is refused", response.status_code == 403, response.text)
+    check("approve with wrong key is 403", response.status_code == 403, response.text)
+    response = approve("APR-NOPLAN", None)
+    check("approve without plan_id is 400", response.status_code == 400, response.text)
 
-    # 2. The manager approves.
-    response = client.post("/approve/APR-TEST")
-    check("manager approval is registered", response.status_code == 200, response.text)
-
-    approvals = client.get("/approvals").get_json()["approvals"]
+    response = approve("APR-OK", "PLAN-0000000a")
+    check("valid approval is registered", response.status_code == 200, response.text)
+    check("approval starts unused", used("APR-OK") is False, used("APR-OK"))
     check(
-        "approvals endpoint shows the approval",
-        any(item["approval_id"] == "APR-TEST" for item in approvals),
-        approvals,
+        "approvals endpoint shows the plan id",
+        any(
+            item["approval_id"] == "APR-OK" and item["plan_id"] == "PLAN-0000000a"
+            for item in client.get("/approvals").get_json()["approvals"]
+        ),
     )
 
-    # 3. Now the start request works.
+    # 3. Scheduling needs an approval and the matching plan ID.
+    response = schedule("APR-MISSING", {"plan_id": "PLAN-0000000a", "jobs": []})
+    check("schedule without approval is 403", response.status_code == 403, response.text)
+    response = schedule("APR-OK", {"plan_id": "PLAN-0000000b", "jobs": []})
+    check("plan id mismatch is 400", response.status_code == 400, response.text)
+    check("mismatched plan leaves the approval unused", used("APR-OK") is False)
+
+    # 4. A valid plan queues jobs and runs them in order.
+    client.post("/reset")
+    approve("APR-RUN", "PLAN-0000000c")
+    plan = {
+        "plan_id": "PLAN-0000000c",
+        "jobs": [
+            job("M1", "ORD-A", 50, "2026-12-05T08:00", "2026-12-05T09:00"),
+            job("M1", "ORD-B", 100, "2026-12-05T09:00", "2026-12-05T11:00"),
+        ],
+    }
+    response = schedule("APR-RUN", plan)
+    check("valid plan is scheduled", response.status_code == 200, response.text)
+    check("scheduled approval is now used", used("APR-RUN") is True)
+
+    queued = client.get("/schedule").get_json()["machines"]
+    m1 = next(item for item in queued if item["id"] == "M1")
+    check("queue holds both jobs", len(m1["queue"]) == 2, m1)
+    check("first job is current", m1["current"]["order_id"] == "ORD-A", m1)
+    check("M1 is running", m1["status"] == "running", m1)
+
+    result = client.post("/tick", json={"hours": 1}).get_json()
+    m1 = next(item for item in result["machines"] if item["id"] == "M1")
+    check("first job finished", m1["job"] == "ORD-B", m1)
+    check(
+        "first finish is in history",
+        result["history"][-1]["order_id"] == "ORD-A",
+        result["history"],
+    )
+
+    client.post("/tick", json={"hours": 1})
+    client.post("/tick", json={"hours": 1})
+    history = client.get("/history").get_json()["history"]
+    check(
+        "jobs finish in queue order",
+        [item["order_id"] for item in history] == ["ORD-A", "ORD-B"],
+        history,
+    )
+    m1 = next(item for item in client.get("/schedule").get_json()["machines"] if item["id"] == "M1")
+    check("queue is empty after the run", m1["queue"] == [], m1)
+    check("M1 is done", m1["status"] == "done", m1)
+
+    # 5. An approval can be used only once.
+    response = schedule("APR-RUN", plan)
+    check("replayed approval is 409", response.status_code == 409, response.text)
+
+    # 6. A bad job rejects the whole plan and leaves the approval unused.
+    client.post("/reset")
+    approve("APR-ATOMIC", "PLAN-0000000d")
+    bad_plan = {
+        "plan_id": "PLAN-0000000d",
+        "jobs": [
+            job("M1", "ORD-GOOD", 50, "2026-12-05T08:00"),
+            job("M2", "ORD-BAD", 0, "2026-12-05T08:00"),
+        ],
+    }
+    response = schedule("APR-ATOMIC", bad_plan)
+    check("one bad job rejects the plan", response.status_code == 400, response.text)
+    check("bad plan leaves the approval unused", used("APR-ATOMIC") is False)
+    check(
+        "bad plan queues nothing",
+        all(item["queue"] == [] for item in client.get("/schedule").get_json()["machines"]),
+    )
+    good_plan = {
+        "plan_id": "PLAN-0000000d",
+        "jobs": [job("M1", "ORD-GOOD", 50, "2026-12-05T08:00")],
+    }
+    response = schedule("APR-ATOMIC", good_plan)
+    check("the approval still works after a rejected plan", response.status_code == 200, response.text)
+
+    # 7. Jobs must not overlap in the plan or with the existing queue.
+    client.post("/reset")
+    approve("APR-OVERLAP", "PLAN-0000000e")
+    overlapping = {
+        "plan_id": "PLAN-0000000e",
+        "jobs": [
+            job("M1", "ORD-1", 100, "2026-12-05T08:00"),
+            job("M1", "ORD-2", 100, "2026-12-05T09:00"),
+        ],
+    }
+    response = schedule("APR-OVERLAP", overlapping)
+    check("jobs overlapping inside a plan are 400", response.status_code == 400, response.text)
+    check("overlap leaves the approval unused", used("APR-OVERLAP") is False)
+
+    approve("APR-QUEUE1", "PLAN-0000000f")
+    schedule(
+        "APR-QUEUE1",
+        {
+            "plan_id": "PLAN-0000000f",
+            "jobs": [job("M1", "ORD-Q1", 100, "2026-12-05T08:00")],
+        },
+    )
+    approve("APR-QUEUE2", "PLAN-00000010")
+    response = schedule(
+        "APR-QUEUE2",
+        {
+            "plan_id": "PLAN-00000010",
+            "jobs": [job("M1", "ORD-Q2", 100, "2026-12-05T09:00")],
+        },
+    )
+    check("job overlapping the queue is 400", response.status_code == 400, response.text)
+    check("queued overlap leaves the approval unused", used("APR-QUEUE2") is False)
+
+    # 8. Past starts and times outside work hours are rejected.
+    client.post("/reset")
+    approve("APR-TIME", "PLAN-00000011")
+    response = schedule(
+        "APR-TIME",
+        {
+            "plan_id": "PLAN-00000011",
+            "jobs": [job("M2", "ORD-PAST", 70, "2026-12-05T07:00")],
+        },
+    )
+    check("job in the past is 400", response.status_code == 400, response.text)
+
+    response = schedule(
+        "APR-TIME",
+        {
+            "plan_id": "PLAN-00000011",
+            "jobs": [job("M2", "ORD-NIGHT", 70, "2026-12-05T21:00")],
+        },
+    )
+    check("job outside work hours is 400", response.status_code == 400, response.text)
+
+    response = schedule(
+        "APR-TIME",
+        {
+            "plan_id": "PLAN-00000011",
+            "jobs": [job("M2", "ORD-LATE", 140, "2026-12-05T19:00")],
+        },
+    )
+    check("job ending after work hours is 400", response.status_code == 400, response.text)
+
+    response = schedule(
+        "APR-TIME",
+        {
+            "plan_id": "PLAN-00000011",
+            "jobs": [job("M2", "ORD-HALF", 70, "2026-12-05T08:30")],
+        },
+    )
+    check("job not on the hour is 400", response.status_code == 400, response.text)
+
+    response = schedule(
+        "APR-TIME",
+        {
+            "plan_id": "PLAN-00000011",
+            "jobs": [
+                job("M2", "ORD-END", 70, "2026-12-05T08:00", "2026-12-05T10:00")
+            ],
+        },
+    )
+    check("end_at inconsistent with units is 400", response.status_code == 400, response.text)
+
+    # 9. Units must be real positive integers.
+    for bad_units in (1.5, "NaN", 0, -5, True):
+        response = schedule(
+            "APR-TIME",
+            {
+                "plan_id": "PLAN-00000011",
+                "jobs": [job("M2", "ORD-UNITS", bad_units, "2026-12-05T08:00")],
+            },
+        )
+        check(
+            f"units {bad_units!r} is rejected",
+            response.status_code == 400,
+            response.text,
+        )
+    check("bad units leave the approval unused", used("APR-TIME") is False)
+
+    # 10. Legacy start uses the same approval rules.
+    client.post("/reset")
+    approve("APR-LEGACY", "PLAN-00000012")
     response = client.post(
         "/machines/M1/start",
         json={
-            "approval_id": "APR-TEST",
+            "approval_id": "APR-LEGACY",
+            "plan_id": "PLAN-00000012",
             "order_id": "ORD-TEST",
             "units": 100,
         },
     )
     check("start with approval works", response.status_code == 200, response.text)
+    check("legacy start marks the approval used", used("APR-LEGACY") is True)
 
-    # 4. A busy machine cannot start a second job.
     response = client.post(
         "/machines/M1/start",
         json={
-            "approval_id": "APR-TEST",
+            "approval_id": "APR-LEGACY",
+            "plan_id": "PLAN-00000012",
             "order_id": "ORD-TEST-2",
             "units": 50,
         },
     )
-    check("busy machine is refused", response.status_code == 409, response.text)
+    check("replayed legacy approval is 409", response.status_code == 409, response.text)
 
-    # 5. An unknown machine gives 404.
+    approve("APR-LEGACY2", "PLAN-00000013")
     response = client.post(
         "/machines/M9/start",
         json={
-            "approval_id": "APR-TEST",
+            "approval_id": "APR-LEGACY2",
+            "plan_id": "PLAN-00000013",
             "order_id": "ORD-TEST",
             "units": 50,
         },
     )
     check("unknown machine gives 404", response.status_code == 404, response.text)
 
-    # 6. Meter maths: M1 draws 10 kW, solar is 6 kW, so grid is 4 kW.
+    # 11. Meter maths: M1 draws 10 kW, solar is 6 kW, so grid is 4 kW.
     client.post("/solar", json={"kw": 6})
     reading = client.get("/meter").get_json()
     check(
@@ -96,7 +326,7 @@ def main():
         reading,
     )
 
-    # 7. M1 makes 50 units per hour, so 100 units take two hours.
+    # 12. M1 makes 50 units per hour, so 100 units take two hours.
     result = client.post("/tick", json={"hours": 2}).get_json()
     machine = result["machines"][0]
     check("M1 finished after two hours", machine["status"] == "done", machine)
@@ -107,7 +337,6 @@ def main():
         result["history"][-1]["finished_at"] == "2026-12-05T10:00",
         result["history"],
     )
-
     history = client.get("/history").get_json()["history"]
     check(
         "history endpoint shows the finished job",
@@ -115,13 +344,14 @@ def main():
         history,
     )
 
-    # 8. A job can be scheduled for a future hour.
+    # 13. A legacy job can be scheduled for a future hour.
     client.post("/reset")
-    client.post("/approve/APR-FUTURE")
+    approve("APR-FUTURE", "PLAN-00000014")
     response = client.post(
         "/machines/M2/start",
         json={
             "approval_id": "APR-FUTURE",
+            "plan_id": "PLAN-00000014",
             "order_id": "ORD-FUTURE",
             "units": 70,
             "start_at": "2026-12-05T10:00",
@@ -141,6 +371,18 @@ def main():
     result = client.post("/tick", json={"hours": 1}).get_json()
     machine = result["machines"][1]
     check("scheduled job finishes after one hour", machine["status"] == "done", machine)
+
+    # 14. Reset accepts an optional clock and clears the queues.
+    response = client.post("/reset", json={"clock": "2026-12-16T08:00"})
+    check(
+        "reset can set the demo clock",
+        response.get_json()["clock"] == "2026-12-16T08:00",
+        response.get_json(),
+    )
+    check(
+        "reset clears the queues",
+        all(item["queue"] == [] for item in client.get("/schedule").get_json()["machines"]),
+    )
 
     print("\nAll controller tests passed.")
 

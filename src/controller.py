@@ -11,16 +11,32 @@ Run it from the project root:
 The agent talks to this server over HTTP. It is deliberately a separate
 program: that makes every call a real network call instead of a Python
 function returning a fixed answer.
+
+The controller is also the enforcement point for the human approval step.
+A plan is only queued when the request carries a valid, unused approval
+that was created by the manager through ``POST /approve``.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import os
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time as dt_time
 from pathlib import Path
 
 from flask import Flask, jsonify, request
+
+try:
+    # ``flask run`` loads .env itself when python-dotenv is installed.
+    # Loading it here as well makes ``python src/controller.py`` behave the
+    # same way. Existing environment variables always win.
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:  # pragma: no cover - dotenv is an optional convenience
+    pass
 
 SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
@@ -41,6 +57,9 @@ with FACTORY_FILE.open(encoding="utf-8") as handle:
 #   scheduled -> a job is waiting for its start time
 #   running   -> producing right now
 #   done      -> finished the last job
+#
+# "queue" is the list of jobs waiting for this machine, ordered by start
+# time. The first entry is the current or next job.
 MACHINES = {
     machine["id"]: {
         "id": machine["id"],
@@ -50,6 +69,7 @@ MACHINES = {
         "job": None,
         "remaining": 0,
         "start_at": None,
+        "queue": [],
     }
     for machine in FACTORY["machines"]
 }
@@ -65,9 +85,55 @@ STATE = {
 }
 
 
+class RequestError(Exception):
+    """A request problem that becomes a JSON error with an HTTP code."""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
 def iso(moment: datetime) -> str:
     """Return a datetime as 2026-12-05T08:00 (no seconds, no timezone)."""
     return moment.strftime("%Y-%m-%dT%H:%M")
+
+
+def parse_hour(value, field: str) -> datetime:
+    """Parse a plan datetime that must be exactly on the hour."""
+    if not isinstance(value, str):
+        raise RequestError(f"{field} must look like 2026-12-05T10:00")
+    try:
+        moment = datetime.strptime(value, "%Y-%m-%dT%H:%M")
+    except ValueError:
+        raise RequestError(f"{field} must look like 2026-12-05T10:00")
+    if moment.minute != 0 or moment.second != 0:
+        raise RequestError(f"{field} must start on the hour")
+    return moment
+
+
+def positive_int(value, field: str) -> int:
+    """Accept a real positive integer only (no floats, strings, or bools)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise RequestError(f"{field} must be a positive integer")
+    return value
+
+
+def manager_key() -> str:
+    """The shared secret between the bot and this controller."""
+    return os.environ.get("MANAGER_KEY", "").strip()
+
+
+def job_public(job: dict) -> dict:
+    """The part of a queued job that the outside world may see."""
+    return {
+        "order_id": job["order_id"],
+        "machine_id": job["machine_id"],
+        "units": job["units"],
+        "remaining": job["remaining"],
+        "start_at": iso(job["start_at"]),
+        "end_at": iso(job["end_at"]),
+    }
 
 
 def machine_public(machine: dict) -> dict:
@@ -98,6 +164,117 @@ def meter() -> dict:
     }
 
 
+def refresh_machine_view(machine: dict) -> None:
+    """Keep the dashboard fields in sync with the machine's queue."""
+    queue = machine["queue"]
+    if queue:
+        job = queue[0]
+        machine["job"] = job["order_id"]
+        machine["remaining"] = job["remaining"]
+        machine["start_at"] = iso(job["start_at"])
+        if job["start_at"] <= STATE["clock"]:
+            machine["status"] = "running"
+        else:
+            machine["status"] = "scheduled"
+        return
+
+    # No queued job. Keep "done" so the dashboard can show the last finish;
+    # otherwise the machine is simply idle.
+    if machine["status"] != "done":
+        machine["status"] = "idle"
+        machine["job"] = None
+        machine["remaining"] = 0
+        machine["start_at"] = None
+
+
+def prepare_job(job, now: datetime) -> dict:
+    """Validate one plan job and return an internal queue entry.
+
+    This never changes any state. Callers validate every job first and only
+    then apply the whole plan, so ``POST /schedule`` is all-or-nothing.
+    """
+    if not isinstance(job, dict):
+        raise RequestError("each job must be an object")
+
+    machine_id = job.get("machine_id")
+    if not isinstance(machine_id, str) or machine_id not in MACHINES:
+        raise RequestError(f"unknown machine {machine_id}", 404)
+
+    order_id = job.get("order_id")
+    if not isinstance(order_id, str) or not order_id.strip():
+        raise RequestError("order_id is required")
+
+    units = positive_int(job.get("units"), "units")
+    start = parse_hour(job.get("start_at"), "start_at")
+    if start < now:
+        raise RequestError(f"job for {order_id} starts in the past")
+
+    units_per_hour = MACHINES[machine_id]["units_per_hour"]
+    duration = math.ceil(units / units_per_hour)
+    end = start + timedelta(hours=duration)
+
+    work = FACTORY["work_hours"]
+    work_start = int(work["start"])
+    work_end = int(work["end"])
+    if start.date() != end.date():
+        raise RequestError(f"job for {order_id} crosses a workday")
+    work_start_at = datetime.combine(start.date(), dt_time(work_start))
+    work_end_at = datetime.combine(start.date(), dt_time(work_end))
+    if start < work_start_at or end > work_end_at:
+        raise RequestError(
+            f"job for {order_id} is outside work hours "
+            f"{work_start:02d}:00-{work_end:02d}:00"
+        )
+
+    end_at = job.get("end_at")
+    if end_at is not None and parse_hour(end_at, "end_at") != end:
+        raise RequestError(
+            f"job for {order_id} end_at does not match its units"
+        )
+
+    return {
+        "order_id": order_id,
+        "machine_id": machine_id,
+        "units": units,
+        "remaining": units,
+        "start_at": start,
+        "end_at": end,
+    }
+
+
+def check_overlaps(prepared: list[dict]) -> None:
+    """Reject overlapping jobs on the same machine.
+
+    Checks the plan against itself and against jobs already queued or
+    running. This only reads state.
+    """
+    by_machine: dict[str, list[dict]] = {}
+    for job in prepared:
+        by_machine.setdefault(job["machine_id"], []).append(job)
+
+    for machine_id, jobs in by_machine.items():
+        jobs.sort(key=lambda item: item["start_at"])
+        for first, second in zip(jobs, jobs[1:]):
+            if second["start_at"] < first["end_at"]:
+                raise RequestError(f"jobs overlap on {machine_id}")
+
+        for existing in MACHINES[machine_id]["queue"]:
+            for job in jobs:
+                if (
+                    job["start_at"] < existing["end_at"]
+                    and existing["start_at"] < job["end_at"]
+                ):
+                    raise RequestError(
+                        f"job for {job['order_id']} overlaps a queued job "
+                        f"on {machine_id}"
+                    )
+
+
+@app.errorhandler(RequestError)
+def handle_request_error(error: RequestError):
+    return jsonify({"error": error.message}), error.status
+
+
 @app.get("/")
 def index():
     return jsonify(
@@ -111,11 +288,13 @@ def index():
                 "GET /clock",
                 "GET /approvals",
                 "GET /history",
+                "GET /schedule",
                 "GET /dashboard",
                 "POST /clock",
                 "POST /solar",
                 "POST /solar/sync",
                 "POST /approve/<approval_id>",
+                "POST /schedule",
                 "POST /machines/<id>/start",
                 "POST /tick",
                 "POST /reset",
@@ -152,7 +331,12 @@ def get_clock():
 def get_approvals():
     """The approvals registered by the manager, newest last."""
     items = [
-        {"approval_id": approval_id, "approved_at": info["approved_at"]}
+        {
+            "approval_id": approval_id,
+            "plan_id": info["plan_id"],
+            "approved_at": info["approved_at"],
+            "used": bool(info["used"]),
+        }
         for approval_id, info in STATE["approvals"].items()
     ]
     return jsonify({"approvals": items[-10:]})
@@ -162,6 +346,26 @@ def get_approvals():
 def get_history():
     """The last jobs that finished."""
     return jsonify({"history": STATE["history"][-10:]})
+
+
+@app.get("/schedule")
+def get_schedule():
+    """Each machine's current job and queue."""
+    machines = []
+    for machine in MACHINES.values():
+        queue = [job_public(job) for job in machine["queue"]]
+        current = None
+        if machine["queue"] and machine["queue"][0]["start_at"] <= STATE["clock"]:
+            current = job_public(machine["queue"][0])
+        machines.append(
+            {
+                "id": machine["id"],
+                "status": machine["status"],
+                "current": current,
+                "queue": queue,
+            }
+        )
+    return jsonify({"clock": iso(STATE["clock"]), "machines": machines})
 
 
 @app.get("/dashboard")
@@ -235,68 +439,150 @@ def sync_solar():
 
 @app.post("/approve/<approval_id>")
 def approve(approval_id):
-    """Register a manager approval.
+    """Register a manager approval for one plan.
 
     This route is called by the Telegram bot when the manager presses
-    Approve. The agent is never given a tool that calls it.
+    Approve. The agent is never given a tool that calls it. The controller
+    refuses the request when it has no MANAGER_KEY, because it could not
+    enforce the approval boundary.
     """
-    STATE["approvals"][approval_id] = {"approved_at": iso(STATE["clock"])}
-    return jsonify({"approval_id": approval_id, "approved": True})
+    key = manager_key()
+    if not key:
+        return (
+            jsonify({"error": "controller is missing MANAGER_KEY; approval is disabled"}),
+            503,
+        )
+
+    if request.headers.get("X-Manager-Key") != key:
+        return jsonify({"error": "missing or wrong X-Manager-Key"}), 403
+
+    data = request.get_json(silent=True) or {}
+    plan_id = data.get("plan_id")
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        return jsonify({"error": "plan_id is required"}), 400
+
+    if approval_id in STATE["approvals"]:
+        return jsonify({"error": f"approval {approval_id} already exists"}), 409
+
+    STATE["approvals"][approval_id] = {
+        "plan_id": plan_id,
+        "approved_at": iso(STATE["clock"]),
+        "used": False,
+    }
+    return jsonify({"approval_id": approval_id, "plan_id": plan_id, "approved": True})
+
+
+@app.post("/schedule")
+def schedule():
+    """Validate a whole plan and queue its jobs.
+
+    The request must name an unused approval whose plan_id matches the
+    plan. Every job is validated before anything changes, so a bad plan
+    leaves the factory untouched and the approval unused.
+    """
+    if not manager_key():
+        return (
+            jsonify({"error": "controller is missing MANAGER_KEY; scheduling is disabled"}),
+            503,
+        )
+
+    data = request.get_json(silent=True) or {}
+    approval_id = data.get("approval_id")
+    approval = (
+        STATE["approvals"].get(approval_id)
+        if isinstance(approval_id, str)
+        else None
+    )
+    if approval is None:
+        return jsonify({"error": "approval_id is missing or was not approved"}), 403
+    if approval["used"]:
+        return jsonify({"error": f"approval {approval_id} was already used"}), 409
+
+    plan = data.get("plan")
+    if not isinstance(plan, dict):
+        return jsonify({"error": "plan must be an object"}), 400
+
+    plan_id = plan.get("plan_id")
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        return jsonify({"error": "plan.plan_id is required"}), 400
+    if plan_id != approval["plan_id"]:
+        return jsonify({"error": "plan_id does not match the approval"}), 400
+
+    jobs = plan.get("jobs")
+    if not isinstance(jobs, list):
+        return jsonify({"error": "plan.jobs must be a list"}), 400
+
+    # Validate everything before changing anything.
+    prepared = [prepare_job(job, STATE["clock"]) for job in jobs]
+    check_overlaps(prepared)
+
+    # All-or-nothing: from here on the plan is known to be valid.
+    approval["used"] = True
+    for job in prepared:
+        MACHINES[job["machine_id"]]["queue"].append(job)
+    for machine in MACHINES.values():
+        machine["queue"].sort(key=lambda item: item["start_at"])
+        refresh_machine_view(machine)
+
+    return jsonify(
+        {
+            "scheduled": True,
+            "plan_id": plan_id,
+            "approval_id": approval_id,
+            "clock": iso(STATE["clock"]),
+            "machines": [machine_public(m) for m in MACHINES.values()],
+        }
+    )
 
 
 @app.post("/machines/<machine_id>/start")
 def start_machine(machine_id):
-    """Start a job on one machine.
+    """Start one job on one machine through a manager approval.
 
-    The request must include an approval_id that was registered through
-    POST /approve. Without it the factory refuses with HTTP 403.
+    This is a legacy manual path. It uses the same approval rules as
+    ``POST /schedule``: the approval must exist, be unused, and be tied to
+    the same plan_id.
     """
     data = request.get_json(silent=True) or {}
     approval_id = data.get("approval_id")
-    order_id = data.get("order_id")
-    units = data.get("units")
-
-    if not approval_id or approval_id not in STATE["approvals"]:
+    approval = (
+        STATE["approvals"].get(approval_id)
+        if isinstance(approval_id, str)
+        else None
+    )
+    if approval is None:
         return (
             jsonify(
                 {"error": "approval_id is missing or was not approved by the manager"}
             ),
             403,
         )
+    if approval["used"]:
+        return jsonify({"error": f"approval {approval_id} was already used"}), 409
 
-    if machine_id not in MACHINES:
-        return jsonify({"error": f"unknown machine {machine_id}"}), 404
+    plan_id = data.get("plan_id")
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        return jsonify({"error": "plan_id is required"}), 400
+    if plan_id != approval["plan_id"]:
+        return jsonify({"error": "plan_id does not match the approval"}), 400
 
-    try:
-        units = int(units)
-    except (TypeError, ValueError):
-        return jsonify({"error": "units must be a positive integer"}), 400
-    if units <= 0:
-        return jsonify({"error": "units must be a positive integer"}), 400
-    if not order_id:
-        return jsonify({"error": "order_id is required"}), 400
+    job_data = {
+        "machine_id": machine_id,
+        "order_id": data.get("order_id"),
+        "units": data.get("units"),
+        "start_at": data.get("start_at") or iso(STATE["clock"]),
+    }
+    if data.get("end_at") is not None:
+        job_data["end_at"] = data.get("end_at")
+    job = prepare_job(job_data, STATE["clock"])
 
     machine = MACHINES[machine_id]
-    if machine["status"] in ("running", "scheduled"):
+    if machine["queue"]:
         return jsonify({"error": f"{machine_id} is busy"}), 409
 
-    start_at = data.get("start_at")
-    if start_at:
-        try:
-            start_moment = datetime.fromisoformat(start_at)
-        except ValueError:
-            return jsonify({"error": "start_at must look like 2026-12-05T10:00"}), 400
-    else:
-        start_moment = STATE["clock"]
-
-    machine.update(
-        {
-            "status": "scheduled" if start_moment > STATE["clock"] else "running",
-            "job": order_id,
-            "remaining": units,
-            "start_at": iso(start_moment),
-        }
-    )
+    approval["used"] = True
+    machine["queue"].append(job)
+    refresh_machine_view(machine)
     return jsonify({"machine": machine_public(machine)})
 
 
@@ -314,34 +600,38 @@ def tick():
     for _ in range(hours):
         # 1. Machines that are running produce for the hour that starts now.
         for machine in MACHINES.values():
-            if machine["status"] != "running":
+            if not machine["queue"]:
                 continue
-            produced = min(machine["units_per_hour"], machine["remaining"])
-            machine["remaining"] -= produced
-            if machine["remaining"] <= 0:
-                machine["remaining"] = 0
-                machine["status"] = "done"
+            job = machine["queue"][0]
+            if job["start_at"] > STATE["clock"] or job["remaining"] <= 0:
+                continue
+
+            produced = min(machine["units_per_hour"], job["remaining"])
+            job["remaining"] -= produced
+            if job["remaining"] <= 0:
+                job["remaining"] = 0
                 STATE["history"].append(
                     {
-                        "order_id": machine["job"],
+                        "order_id": job["order_id"],
                         "machine_id": machine["id"],
                         # The hour that just ran ends one hour after the
                         # clock value we started this iteration with.
                         "finished_at": iso(STATE["clock"] + timedelta(hours=1)),
                     }
                 )
+                machine["queue"].pop(0)
+                machine["status"] = "done"
+                machine["job"] = job["order_id"]
+                machine["remaining"] = 0
+                machine["start_at"] = iso(job["start_at"])
 
         # 2. Advance the clock by one hour.
         STATE["clock"] += timedelta(hours=1)
 
-        # 3. Activate jobs whose start time has arrived.
+        # 3. Activate jobs whose start time has arrived and keep the
+        #    dashboard view in sync.
         for machine in MACHINES.values():
-            if machine["status"] != "scheduled":
-                continue
-            if machine["start_at"] and datetime.fromisoformat(
-                machine["start_at"]
-            ) <= STATE["clock"]:
-                machine["status"] = "running"
+            refresh_machine_view(machine)
 
     return jsonify(
         {
@@ -355,8 +645,20 @@ def tick():
 
 @app.post("/reset")
 def reset():
-    """Put the factory back to its starting state. Used by tests and demos."""
-    STATE["clock"] = START_CLOCK
+    """Put the factory back to its starting state. Used by tests and demos.
+
+    An optional body ``{"clock": "2026-12-16T08:00"}`` sets the start time.
+    """
+    data = request.get_json(silent=True) or {}
+    reset_clock = START_CLOCK
+    value = data.get("clock")
+    if value is not None:
+        try:
+            reset_clock = datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            return jsonify({"error": "clock must look like 2026-12-16T08:00"}), 400
+
+    STATE["clock"] = reset_clock
     STATE["solar_kw"] = 0.0
     STATE["approvals"].clear()
     STATE["history"].clear()
@@ -367,6 +669,7 @@ def reset():
                 "job": None,
                 "remaining": 0,
                 "start_at": None,
+                "queue": [],
             }
         )
     return jsonify({"reset": True, "clock": iso(STATE["clock"])})

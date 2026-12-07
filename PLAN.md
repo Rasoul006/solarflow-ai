@@ -19,7 +19,7 @@
 | Code snapshot commit | **`008c51b`** (`main`, before this plan) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | Solar module done. Scheduler, batch controller, database, agent, and bot starting. The live API key is not available yet; D starts on the tool layer without it. |
+| Current phase | Solar module and batch controller done. The batch controller is ready on `task/batch-controller` (not merged). Scheduler, database, agent, and bot starting. The live API key is not available yet; D starts on the tool layer without it. |
 
 ---
 
@@ -135,10 +135,10 @@ Verified locally on 7 December 2026 by running the test scripts.
 | Real solar forecast | **Done** | `src/solar.py`: Open-Meteo call, W/m² → kW, 3-hour cache, zero-output fallback |
 | Solar tests | **Done** | `./venv/bin/python src/test_solar.py` → 10 checks pass |
 | Controller, base routes | **Done** | `GET /config`, `/machines`, `/meter`, `/clock`, `/approvals`, `/history`, `/dashboard` |
-| Controller tests | **Done** | `./venv/bin/python src/test_controller.py` → 18 checks pass |
+| Controller tests | **Done (branch)** | `./venv/bin/python src/test_controller.py` → 60 checks pass on `task/batch-controller` |
 | Dashboard solar sync | **Done** | Auto-calls `POST /solar/sync` on load, clock jump, and reset; manual slider pauses sync until reset |
-| Batch scheduling and queue | **Not started** | No `POST /schedule`, no per-machine queue |
-| Manager approval enforcement | **Partial** | `/approve` exists but accepts any caller and stores no plan ID or single-use state |
+| Batch scheduling and queue | **Done (branch)** | `POST /schedule` validates the whole plan atomically; per-machine queue executes through `POST /tick`; `GET /schedule` shows it |
+| Manager approval enforcement | **Done (branch)** | `X-Manager-Key`, plan-bound single-use approvals, replay → 409, atomic `/schedule` leaves the approval unused on failure |
 | Scheduler / baseline | **Not started** | `src/scheduler.py` does not exist |
 | Database | **Prototype only** | One `orders` table; `INSERT OR REPLACE` silently overwrites; no plans or events |
 | Real LLM agent | **Placeholder / key blocked** | `src/agent.py` contains example JSON text, not Python; D can build the tool layer and a no-key test before the live key exists |
@@ -471,10 +471,10 @@ Current routes are implemented. "Target" means the owner must add or change it.
 | POST | `/clock` | Done | Set simulated clock; manual use only |
 | POST | `/solar` | Done | Set solar meter; manual use only |
 | POST | `/solar/sync` | Done | Set meter from real forecast |
-| POST | `/reset` | **Target** | Reset; optional body `{"clock":"2026-12-16T08:00"}` |
-| POST | `/approve/<approval_id>` | **Target** | Require `X-Manager-Key`, body `{"plan_id":"PLAN-..."}` |
-| POST | `/schedule` | **Target** | Validate whole plan, then queue it |
-| GET | `/schedule` | **Target** | Show loaded queues |
+| POST | `/reset` | **Done (branch)** | Reset; optional body `{"clock":"2026-12-16T08:00"}` |
+| POST | `/approve/<approval_id>` | **Done (branch)** | Require `X-Manager-Key`, body `{"plan_id":"PLAN-..."}` |
+| POST | `/schedule` | **Done (branch)** | Validate whole plan, then queue it |
+| GET | `/schedule` | **Done (branch)** | Show loaded queues |
 | POST | `/tick` | Done | Advance N hours and execute production |
 | POST | `/machines/<id>/start` | Legacy | Single-job manual path; keep the same approval rules |
 
@@ -700,36 +700,36 @@ valid, unused manager approval, and the factory executes a per-machine queue.
 
 #### Tasks
 
-- [ ] Add `MANAGER_KEY` handling. Read it from the environment on each request.
+- [x] Add `MANAGER_KEY` handling. Read it from the environment on each request.
       If it is not set, return 503 for approval and scheduling routes.
       Never log the key.
-- [ ] Change `POST /reset` to accept an optional
+- [x] Change `POST /reset` to accept an optional
       `{"clock": "2026-12-16T08:00"}`; keep the no-body reset working.
-- [ ] Change `POST /approve/<approval_id>`:
-  - [ ] require header `X-Manager-Key`;
-  - [ ] require body `{"plan_id": "PLAN-..."}`;
-  - [ ] store `{plan_id, approved_at, used: false}`;
-  - [ ] return 403 for a missing/wrong key, 400 for a missing plan ID.
-- [ ] Add `POST /schedule`:
-  - [ ] require a valid, unused approval;
-  - [ ] require `approval.plan_id == plan.plan_id`;
-  - [ ] validate every job: known machine, positive integer units, start on
+- [x] Change `POST /approve/<approval_id>`:
+  - [x] require header `X-Manager-Key`;
+  - [x] require body `{"plan_id": "PLAN-..."}`;
+  - [x] store `{plan_id, approved_at, used: false}`;
+  - [x] return 403 for a missing/wrong key, 400 for a missing plan ID.
+- [x] Add `POST /schedule`:
+  - [x] require a valid, unused approval;
+  - [x] require `approval.plan_id == plan.plan_id`;
+  - [x] validate every job: known machine, positive integer units, start on
         the hour, not in the past, inside 06:00–20:00, end by 20:00, no
         overlap with another job in the plan, the existing queue, or a
         running job;
-  - [ ] validate all jobs before changing anything;
-  - [ ] on success, mark the approval used and load the queue;
-  - [ ] return 400/403/409 with a clear error and no state change.
-- [ ] Build a per-machine queue. `POST /tick` must:
-  - [ ] start jobs whose start time has arrived;
-  - [ ] produce units at `units_per_hour`, capped by remaining units;
-  - [ ] finish jobs, add history, and start the next queued job on that machine;
-  - [ ] keep the existing clock and meter behavior.
-- [ ] Add `GET /schedule` returning each machine's queue and current job.
-- [ ] Keep `/machines/<id>/start` as a legacy manual path, but apply the same
+  - [x] validate all jobs before changing anything;
+  - [x] on success, mark the approval used and load the queue;
+  - [x] return 400/403/409 with a clear error and no state change.
+- [x] Build a per-machine queue. `POST /tick` must:
+  - [x] start jobs whose start time has arrived;
+  - [x] produce units at `units_per_hour`, capped by remaining units;
+  - [x] finish jobs, add history, and start the next queued job on that machine;
+  - [x] keep the existing clock and meter behavior.
+- [x] Add `GET /schedule` returning each machine's queue and current job.
+- [x] Keep `/machines/<id>/start` as a legacy manual path, but apply the same
       approval rules. New demo flow uses `/schedule`.
-- [ ] Update the existing 18 tests for the manager key and new behavior.
-- [ ] Add tests for: no key, wrong key, reused approval, plan-ID mismatch,
+- [x] Update the existing 18 tests for the manager key and new behavior.
+- [x] Add tests for: no key, wrong key, reused approval, plan-ID mismatch,
       one bad job in a good plan (atomicity), overlap, past start, outside work
       hours, NaN/non-integer units, and queue execution in order.
 
@@ -1233,6 +1233,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 6 Dec 2026 | Team | `task/solar-forecast` | Real Open-Meteo forecast, cache, fallback, `/solar/sync`, dashboard auto-sync; merged to `main` at `008c51b` |
 | 7 Dec 2026 | Team | `main` | Added this living plan with status, contracts, workstreams, and submission checklist |
 | 7 Dec 2026 | Team | `main` | Reordered first tasks: A scheduler first; D builds tool layer + no-key test; live key smoke deferred until key available (escalate by 9 Dec) |
+| 7 Dec 2026 | Member B | `task/batch-controller` | Batch controller: `MANAGER_KEY` enforcement, plan-bound single-use approvals, atomic `POST /schedule`, per-machine queue + `/tick`, `GET /schedule`, clock-aware `/reset`; 60 controller checks pass |
 |  |  |  |  |
 |  |  |  |  |
 |  |  |  |  |
