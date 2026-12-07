@@ -19,7 +19,7 @@
 | Code snapshot commit | **`008c51b`** (`main`, before this plan) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | Solar module done. Scheduler, batch controller, database, agent, and bot starting. The live API key is not available yet; D starts on the tool layer without it. |
+| Current phase | Solar module and scheduler done (code + tests). Batch controller, database, agent tool layer, and bot next. The live API key is not available yet; D starts on the tool layer without it. |
 
 ---
 
@@ -139,7 +139,7 @@ Verified locally on 7 December 2026 by running the test scripts.
 | Dashboard solar sync | **Done** | Auto-calls `POST /solar/sync` on load, clock jump, and reset; manual slider pauses sync until reset |
 | Batch scheduling and queue | **Not started** | No `POST /schedule`, no per-machine queue |
 | Manager approval enforcement | **Partial** | `/approve` exists but accepts any caller and stores no plan ID or single-use state |
-| Scheduler / baseline | **Not started** | `src/scheduler.py` does not exist |
+| Scheduler / baseline | **Done (code + tests)** | `src/scheduler.py` and `src/test_scheduler.py`; `./venv/bin/python src/test_scheduler.py` → 72 checks pass; data statement and impact write-up still pending |
 | Database | **Prototype only** | One `orders` table; `INSERT OR REPLACE` silently overwrites; no plans or events |
 | Real LLM agent | **Placeholder / key blocked** | `src/agent.py` contains example JSON text, not Python; D can build the tool layer and a no-key test before the live key exists |
 | Telegram bot | **Prototype with a disqualification risk** | Fake fallback plan in `telegram_bot.py`; claims success even when the controller call fails |
@@ -174,8 +174,9 @@ The live key test is deferred, not cancelled. Start in this order:
 | 4 | D | Agent tool layer + scripted no-key test | No |
 | Later | D | Live-key smoke test | **Yes** |
 
-A, B, C, and D can work in parallel today. D's live-key test runs the moment a
-key exists and must pass before the first end-to-end run.
+**Status 7 December:** step 1 is complete — the scheduler and its 72 checks
+pass. Steps 2–4 can start now. D's live-key test runs the moment a key exists
+and must pass before the first end-to-end run.
 
 ### Smoke checks that must keep working
 
@@ -622,8 +623,9 @@ git pull origin main
 git checkout -b task/<your-task>
 ```
 
-**Starting order on 7 December:** A, B, and C start in parallel. D starts on
-the agent tool layer and a scripted no-key test. The live key test is deferred
+**Status 7 December:** A's scheduler is complete (72 checks pass). B, C, and D
+can start in parallel now: B on the approval test, C on the database, and D on
+the agent tool layer + scripted no-key test. The live key test is deferred
 until a key exists and must pass before the first end-to-end run (escalate if
 none by 9 December).
 
@@ -642,22 +644,22 @@ JSON in section 7.1, for both `solarflow` and `baseline`.
 
 #### Tasks
 
-- [ ] Create `src/scheduler.py` with `build_plan(...)` and a small
+- [x] Create `src/scheduler.py` with `build_plan(...)` and a small
       `__main__` demo that prints one plan.
-- [ ] Implement the solarflow greedy planner:
-  - [ ] sort orders by deadline, then priority;
-  - [ ] find a free slot on a machine inside work hours and after `now`;
-  - [ ] split long orders at 20:00 and continue the next workday;
-  - [ ] prefer high-solar hours, then cheap tariff periods;
-  - [ ] never overlap jobs on the same machine;
-  - [ ] schedule every unit of every feasible order.
-- [ ] Implement `baseline` with the same rules but earliest-slot, M1→M4.
-- [ ] Compute per-order and total solar kWh, grid kWh, cost, CO₂, on-time/late.
-- [ ] Put impossible orders in `infeasible` with the earliest achievable finish.
-- [ ] Add assumptions to the plan, including the solar-allocation rule.
-- [ ] Write `src/test_scheduler.py` using only fixed local inputs. **No network,
+- [x] Implement the solarflow greedy planner:
+  - [x] sort orders by deadline, then priority;
+  - [x] find a free slot on a machine inside work hours and after `now`;
+  - [x] split long orders at 20:00 and continue the next workday;
+  - [x] prefer high-solar hours, then cheap tariff periods;
+  - [x] never overlap jobs on the same machine;
+  - [x] schedule every unit of every feasible order.
+- [x] Implement `baseline` with the same rules but earliest-slot, M1→M4.
+- [x] Compute per-order and total solar kWh, grid kWh, cost, CO₂, on-time/late.
+- [x] Put impossible orders in `infeasible` with the earliest achievable finish.
+- [x] Add assumptions to the plan, including the solar-allocation rule.
+- [x] Write `src/test_scheduler.py` using only fixed local inputs. **No network,
       no LLM, no database.**
-- [ ] Add tests for: two simple orders; long job split across days; zero solar;
+- [x] Add tests for: two simple orders; long job split across days; zero solar;
       impossible deadline; overlap prevention; baseline differs from solarflow;
       totals add up.
 - [ ] Write the data source statement (see section 11.2).
@@ -677,6 +679,12 @@ cd ~/solarflow-ai
 - Every job ends by 20:00 and starts at or after `now`.
 - The number of scheduled units equals the order's units for feasible orders.
 - `baseline` and `solarflow` use the same orders, factory, and solar data.
+
+**Verified 7 December 2026:** `./venv/bin/python src/test_scheduler.py` → 72
+checks pass. Real-data dry run with `--now 2026-12-05T08:00` scheduled all 8
+sample orders; solarflow used 588.33 kWh solar / 453.67 kWh grid / 30.36 JOD /
+208.00 kg CO₂, while baseline used 333.94 kWh solar / 723.06 kWh grid /
+47.33 JOD / 331.52 kg CO₂. These are simulation outputs, not measurements.
 
 #### Reporting
 
@@ -996,8 +1004,8 @@ runs the full test set on `main` before merging the next branch.
 
 | Date | Milestone |
 |---|---|
-| **Mon 7 Dec** | Everyone creates a branch. A writes the scheduler signature + first test. B writes the failing 403 test. C designs the DB schema. D builds the tool layer + scripted no-key test. Live key test deferred; escalate if no key by 9 Dec. |
-| **Tue 8 Dec** | A pushes scheduler; C pushes database. Merge both. |
+| **Mon 7 Dec** | Everyone creates a branch. A completes the scheduler + 72-check test suite. B writes the failing 403 test. C designs the DB schema. D builds the tool layer + scripted no-key test. Live key test deferred; escalate if no key by 9 Dec. |
+| **Tue 8 Dec** | Merge the scheduler; C pushes database. Merge both. |
 | **Wed 9 Dec** | B pushes controller. Merge. Start integration. D has the tool layer + scripted test; run the live-key smoke test if a key exists. **Key checkpoint: escalate today if still blocked.** |
 | **Thu 10 Dec** | D pushes agent; C pushes Telegram. Merge. First full end-to-end run. This requires the live key; do not fake it. |
 | **Fri 11 Dec** | Fix integration bugs only. No new features. |
@@ -1233,6 +1241,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 6 Dec 2026 | Team | `task/solar-forecast` | Real Open-Meteo forecast, cache, fallback, `/solar/sync`, dashboard auto-sync; merged to `main` at `008c51b` |
 | 7 Dec 2026 | Team | `main` | Added this living plan with status, contracts, workstreams, and submission checklist |
 | 7 Dec 2026 | Team | `main` | Reordered first tasks: A scheduler first; D builds tool layer + no-key test; live key smoke deferred until key available (escalate by 9 Dec) |
+| 7 Dec 2026 | A | `task/scheduler` | Added `src/scheduler.py` + `src/test_scheduler.py`; 72 checks pass; solarflow vs baseline dry run completed |
 |  |  |  |  |
 |  |  |  |  |
 |  |  |  |  |
