@@ -19,7 +19,7 @@
 | Code snapshot commit | **`008c51b`** (`main`, before this plan) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | Solar module done. Planning, batch controller, database, agent, and bot still to build. |
+| Current phase | Solar module done. Scheduler, batch controller, database, agent, and bot starting. The live API key is not available yet; D starts on the tool layer without it. |
 
 ---
 
@@ -141,16 +141,18 @@ Verified locally on 7 December 2026 by running the test scripts.
 | Manager approval enforcement | **Partial** | `/approve` exists but accepts any caller and stores no plan ID or single-use state |
 | Scheduler / baseline | **Not started** | `src/scheduler.py` does not exist |
 | Database | **Prototype only** | One `orders` table; `INSERT OR REPLACE` silently overwrites; no plans or events |
-| Real LLM agent | **Placeholder** | `src/agent.py` contains example JSON text, not Python |
+| Real LLM agent | **Placeholder / key blocked** | `src/agent.py` contains example JSON text, not Python; D can build the tool layer and a no-key test before the live key exists |
 | Telegram bot | **Prototype with a disqualification risk** | Fake fallback plan in `telegram_bot.py`; claims success even when the controller call fails |
 | README | **Placeholder** | One line |
 | Technical description / data statement / video | **Not started** | — |
 
 ### Known blockers
 
-1. **`ANTHROPIC_API_KEY` is still a 19-character placeholder.** The real agent
-   cannot run. Member D must test a real key on 7 December and report
-   immediately if it fails. Do not wait until 11 December.
+1. **`ANTHROPIC_API_KEY` is still a placeholder and no live key is available
+   yet.** The real agent cannot call the LLM. Do not fake it. Member D starts
+   with the tool layer and a scripted no-key test, then runs the live-key smoke
+   test as soon as a key exists. If there is no key by **9 December**, escalate
+   to the team lead that day.
 2. **The old Telegram token is in Git history.** Rotate it with BotFather
    before building the bot. Put the new token only in `.env`. The old token
    must be treated as public.
@@ -159,6 +161,21 @@ Verified locally on 7 December 2026 by running the test scripts.
    correct date. Do not hand-edit dates during the demo.
 4. **No end-to-end path exists yet.** Scheduler → agent → approval → queue →
    tick has never run together.
+
+### Starting order (7 December)
+
+The live key test is deferred, not cancelled. Start in this order:
+
+| Order | Member | First task | Needs live key? |
+|---|---|---|---|
+| 1 | A | Scheduler skeleton + first deterministic test | No |
+| 2 | B | Failing 403 approval test | No |
+| 3 | C | Database foundation + temp-DB tests | No |
+| 4 | D | Agent tool layer + scripted no-key test | No |
+| Later | D | Live-key smoke test | **Yes** |
+
+A, B, C, and D can work in parallel today. D's live-key test runs the moment a
+key exists and must pass before the first end-to-end run.
 
 ### Smoke checks that must keep working
 
@@ -605,6 +622,11 @@ git pull origin main
 git checkout -b task/<your-task>
 ```
 
+**Starting order on 7 December:** A, B, and C start in parallel. D starts on
+the agent tool layer and a scripted no-key test. The live key test is deferred
+until a key exists and must pass before the first end-to-end run (escalate if
+none by 9 December).
+
 ### Member A — Scheduler and baseline
 
 **Branch:** `task/scheduler`
@@ -857,25 +879,40 @@ cd ~/solarflow-ai
 **Depends on:** Member A's scheduler, Member C's database, Member B's controller
 **Blocks:** Member C's Telegram integration and the demo
 
-#### Step 0 — De-risk the API key today (7 December)
+#### Step 0 — Build the tool layer without the key (start 7 December)
 
-Do this before writing the full agent:
+The live key is not available yet. Do not wait and do not fake an LLM response.
 
-1. Get a real Anthropic API key with about $5 of credit.
-2. Put it in `.env` only.
-3. Run a tiny 20-line tool-calling test with one tool: `get_clock` from the
-   controller.
-4. Confirm the model returns a tool call and a final answer.
-5. If it does not work, tell the team **immediately**. Do not wait until
-   11 December.
+1. Replace the placeholder `src/agent.py` with real Python: tool schemas, a
+   `run_tool(name, arguments)` dispatcher, and an injectable LLM client.
+2. Implement and test the controller tools `get_clock()` and
+   `get_factory_config()` with real HTTP calls.
+3. Write `src/test_agent.py` with a scripted fake client. The test must prove
+   the tool executed, its result went back to the model loop, and the tool list
+   contains no approve, schedule, or machine-start tool.
+4. Add the DB and scheduler tools (`list_orders`, `add_order`,
+   `run_scheduler`, `propose_plan`) after Members A and C merge. Do not invent
+   data for them.
+5. Keep the live Anthropic call behind the injectable client. Tests must not
+   need a key or the internet.
 
-Record the model name in `.env` as `ANTHROPIC_MODEL` and in the docs. Do not
-hard-code a guessed model ID.
+#### Step 1 — Live-key smoke test (as soon as a key is available)
+
+1. Get a real Anthropic API key with about $5 of credit. Put it in `.env` only.
+2. Set `ANTHROPIC_MODEL` in `.env` to a model that is actually available in the
+   Anthropic console. Do not guess an ID.
+3. Run one real tool-calling request with `get_clock` against the controller.
+4. Confirm the model returns a tool call and a final answer that uses the
+   returned clock value.
+5. If it fails, tell the team **immediately**. If no key exists by
+   **9 December**, escalate that day. The first end-to-end run on 10 December
+   is blocked without this test.
 
 #### Tasks
 
-- [ ] Replace the placeholder `src/agent.py` with a real tool-calling loop using
-      the Anthropic SDK. Max 8 tool rounds and a timeout.
+- [ ] Replace the placeholder `src/agent.py` with the tool layer, dispatcher,
+      and injectable LLM client. The runtime uses the Anthropic SDK; tests use
+      a scripted client. Max 8 tool rounds and a timeout.
 - [ ] System prompt rules:
   - [ ] use tools for facts; never invent orders, machines, or solar values;
   - [ ] never do arithmetic; copy numbers from tool results;
@@ -912,6 +949,8 @@ hard-code a guessed model ID.
 
 #### Manual smoke commands
 
+These require the live key. Run them after Step 1 succeeds.
+
 ```bash
 cd ~/solarflow-ai
 ./venv/bin/python src/agent.py "What orders are active?"
@@ -926,7 +965,10 @@ cd ~/solarflow-ai
 ./venv/bin/python src/test_agent.py
 ```
 
-- A real key produces a real tool call and a real reply.
+- The scripted no-key test passes before a live key exists.
+- With a real key, the live smoke test produces a real tool call and a real
+  reply.
+- The live-key smoke test passes before the 10 December end-to-end run.
 - The agent asks for missing quantity/deadline instead of guessing.
 - `propose_plan` saves a pending plan and returns a `PLAN-...` ID.
 - The agent cannot approve, schedule, or start anything.
@@ -954,10 +996,10 @@ runs the full test set on `main` before merging the next branch.
 
 | Date | Milestone |
 |---|---|
-| **Mon 7 Dec** | Everyone creates a branch. D tests the real API key. A writes the scheduler signature + first test. B writes the failing 403 test. C designs the DB schema. |
+| **Mon 7 Dec** | Everyone creates a branch. A writes the scheduler signature + first test. B writes the failing 403 test. C designs the DB schema. D builds the tool layer + scripted no-key test. Live key test deferred; escalate if no key by 9 Dec. |
 | **Tue 8 Dec** | A pushes scheduler; C pushes database. Merge both. |
-| **Wed 9 Dec** | B pushes controller. Merge. Start integration. D has a working tool-calling loop. |
-| **Thu 10 Dec** | D pushes agent; C pushes Telegram. Merge. First full end-to-end run. |
+| **Wed 9 Dec** | B pushes controller. Merge. Start integration. D has the tool layer + scripted test; run the live-key smoke test if a key exists. **Key checkpoint: escalate today if still blocked.** |
+| **Thu 10 Dec** | D pushes agent; C pushes Telegram. Merge. First full end-to-end run. This requires the live key; do not fake it. |
 | **Fri 11 Dec** | Fix integration bugs only. No new features. |
 | **Sat 12 Dec** | Odd inputs: missing quantity, impossible deadline, huge order, controller offline, LLM timeout. Fresh-clone test. |
 | **Sun 13 Dec** | README, technical description, data statement, video, non-builder test. |
@@ -1026,6 +1068,7 @@ A deliverable is done only when all of these are true:
 - [ ] Telegram token rotated; old token no longer works.
 - [ ] `.env` is not in the repo or the video.
 - [ ] Every impact number is labelled "simulation".
+- [ ] Live LLM smoke test passed with a real key.
 - [ ] Fresh-clone test passed.
 - [ ] Submitted on 14 December.
 
@@ -1037,7 +1080,7 @@ A deliverable is done only when all of these are true:
 
 | Risk | Impact | Mitigation | Owner |
 |---|---|---|---|
-| Anthropic key is a placeholder | No real agent, disqualification | Test a real key on 7 Dec; escalate same day | D |
+| Anthropic key not available yet | No real agent, disqualification | D builds the tool layer + no-key test now; run the live smoke test as soon as a key exists; escalate if none by 9 Dec; never fake | D |
 | Old Telegram token in Git history | Account takeover / leaked bot | Rotate with BotFather; new token only in `.env` | C |
 | Fake fallback remains in bot | Judges see fake results → disqualification | Delete it; fail loudly; test the failure path | C |
 | Sample deadlines are 5–9 Dec | Demo looks late | `seed.py --start 2026-12-16T08:00` + reset clock | C |
@@ -1079,6 +1122,8 @@ Use these facts, then re-check the links and prices before submission:
 | 7 Dec 2026 | Scheduler emits one shared Plan JSON | Lets A, B, C, D work independently |
 | 7 Dec 2026 | Controller state stays in memory | Simpler; reset before each demo |
 | 7 Dec 2026 | Plan is a living document | Team works separately; one source of truth |
+| 7 Dec 2026 | First tasks reordered: A scheduler first; D builds the tool layer without a key | No live API key today; keep moving without fake LLM output |
+| 7 Dec 2026 | Live-key test deferred until a key exists; checkpoint 9 Dec | The key is a hard dependency for the real agent and the end-to-end demo |
 
 ---
 
@@ -1187,6 +1232,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 |---|---|---|---|
 | 6 Dec 2026 | Team | `task/solar-forecast` | Real Open-Meteo forecast, cache, fallback, `/solar/sync`, dashboard auto-sync; merged to `main` at `008c51b` |
 | 7 Dec 2026 | Team | `main` | Added this living plan with status, contracts, workstreams, and submission checklist |
+| 7 Dec 2026 | Team | `main` | Reordered first tasks: A scheduler first; D builds tool layer + no-key test; live key smoke deferred until key available (escalate by 9 Dec) |
 |  |  |  |  |
 |  |  |  |  |
 |  |  |  |  |
