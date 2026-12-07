@@ -1,0 +1,362 @@
+"""Deterministic tests for the SolarFlow scheduler.
+
+Run from the project root:
+
+    ./venv/bin/python src/test_scheduler.py
+
+The tests use fixed data only. They never call Open-Meteo, the controller, the
+database, or an LLM.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+from scheduler import build_plan
+
+NOW = datetime(2026, 12, 7, 8, 0)
+
+FACTORY = {
+    "work_hours": {"start": 6, "end": 20},
+    "solar": {"peak_kw": 80, "loss_factor": 0.8},
+    "machines": [
+        {"id": "M1", "power_kw": 10, "units_per_hour": 50},
+        {"id": "M2", "power_kw": 15, "units_per_hour": 70},
+    ],
+}
+
+FACTORY_ONE_MACHINE = {
+    "work_hours": {"start": 6, "end": 20},
+    "solar": {"peak_kw": 80, "loss_factor": 0.8},
+    "machines": [{"id": "M1", "power_kw": 10, "units_per_hour": 50}],
+}
+
+TARIFF = {
+    "currency": "JOD",
+    "periods": [
+        {"name": "off_peak", "start": "05:00", "end": "14:00", "price_fils": 59},
+        {"name": "partial_peak", "start": "14:00", "end": "17:00", "price_fils": 69},
+        {"name": "peak", "start": "17:00", "end": "23:00", "price_fils": 79},
+        {"name": "partial_peak", "start": "23:00", "end": "05:00", "price_fils": 69},
+    ],
+    "emission_factor_kg_per_kwh": 0.4585,
+}
+
+ORDERS = [
+    {
+        "id": "ORD-1",
+        "units": 100,
+        "deadline": "2026-12-07T18:00",
+        "priority": 1,
+    },
+    {
+        "id": "ORD-2",
+        "units": 50,
+        "deadline": "2026-12-08T12:00",
+        "priority": 2,
+    },
+]
+
+
+def check(label: str, condition: bool, detail: object = "") -> None:
+    if condition:
+        print(f"PASS  {label}")
+    else:
+        raise AssertionError(f"FAIL  {label}  {detail}")
+
+
+def solar_curve(date_str: str, midday_kw: float = 20.0) -> list[dict]:
+    return [
+        {
+            "time": f"{date_str}T{hour:02d}:00",
+            "solar_kw": midday_kw if 11 <= hour <= 15 else 0.0,
+        }
+        for hour in range(24)
+    ]
+
+
+def solar_map(*dates: str, midday_kw: float = 20.0) -> dict:
+    return {date: solar_curve(date, midday_kw) for date in dates}
+
+
+def parse(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+def jobs_for(plan: dict, order_id: str) -> list[dict]:
+    return [job for job in plan["jobs"] if job["order_id"] == order_id]
+
+
+def scheduled_units(plan: dict, order_id: str) -> int:
+    return sum(job["units"] for job in jobs_for(plan, order_id))
+
+
+def check_no_overlap(plan: dict) -> None:
+    by_machine: dict[str, list[tuple[datetime, datetime]]] = {}
+    for job in plan["jobs"]:
+        by_machine.setdefault(job["machine_id"], []).append(
+            (parse(job["start_at"]), parse(job["end_at"]))
+        )
+
+    for machine_id, intervals in by_machine.items():
+        intervals.sort()
+        for index in range(1, len(intervals)):
+            previous_end = intervals[index - 1][1]
+            current_start = intervals[index][0]
+            check(
+                f"{machine_id} jobs do not overlap at {current_start}",
+                current_start >= previous_end,
+                f"previous ended {previous_end}",
+            )
+
+
+def check_job_bounds(plan: dict) -> None:
+    for job in plan["jobs"]:
+        start = parse(job["start_at"])
+        end = parse(job["end_at"])
+        check(
+            f"{job['order_id']} on {job['machine_id']} starts inside work hours",
+            start.hour >= 6,
+            start,
+        )
+        check(
+            f"{job['order_id']} on {job['machine_id']} ends by 20:00",
+            end.hour <= 20 and (end.hour < 20 or end.minute == 0),
+            end,
+        )
+        check(
+            f"{job['order_id']} job has positive units",
+            job["units"] > 0,
+            job,
+        )
+        check(
+            f"{job['order_id']} job end is after start",
+            end > start,
+            (start, end),
+        )
+
+
+def test_contract_and_solar_preference() -> None:
+    plan = build_plan(
+        ORDERS,
+        FACTORY,
+        solar_map("2026-12-07", "2026-12-08"),
+        TARIFF,
+        NOW,
+        "solarflow",
+    )
+
+    check("plan contains the required keys", set(plan) == {
+        "jobs", "orders", "totals", "infeasible", "assumptions"
+    })
+    check("jobs were produced", len(plan["jobs"]) > 0)
+    check("ORD-1 is fully scheduled", scheduled_units(plan, "ORD-1") == 100)
+    check("ORD-2 is fully scheduled", scheduled_units(plan, "ORD-2") == 50)
+    check("no order is infeasible", plan["infeasible"] == [])
+    check("both orders are on time", plan["totals"]["on_time"] == 2)
+    check("no order is late", plan["totals"]["late"] == 0)
+
+    check_no_overlap(plan)
+    check_job_bounds(plan)
+
+    for order in plan["orders"]:
+        deadline = parse(order["deadline"])
+        finish = parse(order["finish_at"])
+        check(
+            f"{order['id']} finishes by its deadline",
+            finish <= deadline,
+            (finish, deadline),
+        )
+
+    # With solar at 11:00-15:00, a solar-first plan should not start ORD-1 at
+    # 08:00 when the deadline leaves room for midday.
+    ord1_starts = [parse(job["start_at"]) for job in jobs_for(plan, "ORD-1")]
+    check(
+        "solarflow delays ORD-1 into the sunny window",
+        all(start.hour >= 11 for start in ord1_starts),
+        ord1_starts,
+    )
+
+    row_sum = round(sum(order["solar_kwh"] for order in plan["orders"]), 2)
+    check(
+        "total solar equals the order rows",
+        abs(row_sum - plan["totals"]["solar_kwh"]) < 0.01,
+        (row_sum, plan["totals"]["solar_kwh"]),
+    )
+    check(
+        "solarflow uses some solar",
+        plan["totals"]["solar_kwh"] > 0,
+        plan["totals"],
+    )
+
+
+def test_baseline_starts_earliest() -> None:
+    solar = solar_map("2026-12-07", "2026-12-08")
+    solarflow = build_plan(ORDERS, FACTORY, solar, TARIFF, NOW, "solarflow")
+    baseline = build_plan(ORDERS, FACTORY, solar, TARIFF, NOW, "baseline")
+
+    check("baseline produces jobs", len(baseline["jobs"]) > 0)
+    check_no_overlap(baseline)
+    check_job_bounds(baseline)
+    check("ORD-1 is fully scheduled in baseline", scheduled_units(baseline, "ORD-1") == 100)
+    check("ORD-2 is fully scheduled in baseline", scheduled_units(baseline, "ORD-2") == 50)
+
+    first_job = sorted(baseline["jobs"], key=lambda job: job["start_at"])[0]
+    check(
+        "baseline starts at the earliest work hour",
+        first_job["start_at"] == "2026-12-07T08:00",
+        first_job,
+    )
+    check(
+        "baseline starts on the first machine",
+        first_job["machine_id"] == "M1",
+        first_job,
+    )
+    check(
+        "baseline costs at least as much as solarflow",
+        baseline["totals"]["cost_jod"] >= solarflow["totals"]["cost_jod"],
+        (baseline["totals"], solarflow["totals"]),
+    )
+    check(
+        "baseline uses less solar than solarflow",
+        baseline["totals"]["solar_kwh"] < solarflow["totals"]["solar_kwh"],
+        (baseline["totals"], solarflow["totals"]),
+    )
+
+
+def test_long_order_splits_across_days() -> None:
+    order = {
+        "id": "BIG",
+        "units": 800,
+        "deadline": "2026-12-08T18:00",
+        "priority": 1,
+    }
+    plan = build_plan(
+        [order],
+        FACTORY_ONE_MACHINE,
+        solar_map("2026-12-07", "2026-12-08"),
+        TARIFF,
+        NOW,
+        "solarflow",
+    )
+
+    check("long order is fully scheduled", scheduled_units(plan, "BIG") == 800)
+    check("long order has no infeasible entry", plan["infeasible"] == [])
+    check("long order uses more than one job", len(jobs_for(plan, "BIG")) >= 2)
+
+    dates = {job["start_at"][:10] for job in jobs_for(plan, "BIG")}
+    check("long order spans at least two days", len(dates) >= 2, dates)
+    check_no_overlap(plan)
+    check_job_bounds(plan)
+    check(
+        "long order finishes by its deadline",
+        parse(plan["orders"][0]["finish_at"]) <= parse(order["deadline"]),
+        plan["orders"][0],
+    )
+
+
+def test_impossible_deadline() -> None:
+    order = {
+        "id": "TOO-LATE",
+        "units": 500,
+        "deadline": "2026-12-07T09:00",
+        "priority": 1,
+    }
+    plan = build_plan(
+        [order],
+        FACTORY_ONE_MACHINE,
+        solar_map("2026-12-07"),
+        TARIFF,
+        NOW,
+        "solarflow",
+    )
+
+    check("impossible order is not scheduled", plan["orders"] == [])
+    check("impossible order is listed", len(plan["infeasible"]) == 1)
+    item = plan["infeasible"][0]
+    check("infeasible entry names the order", item["order_id"] == "TOO-LATE", item)
+    check(
+        "infeasible entry explains the deadline",
+        "deadline" in item["reason"],
+        item,
+    )
+    check(
+        "earliest finish is computed",
+        item["earliest_finish"] == "2026-12-07T18:00",
+        item,
+    )
+    check("no jobs are produced", plan["jobs"] == [])
+
+
+def test_zero_solar_still_schedules() -> None:
+    order = {
+        "id": "NO-SUN",
+        "units": 100,
+        "deadline": "2026-12-07T18:00",
+        "priority": 1,
+    }
+    plan = build_plan(
+        [order],
+        FACTORY_ONE_MACHINE,
+        solar_map("2026-12-07", midday_kw=0.0),
+        TARIFF,
+        NOW,
+        "solarflow",
+    )
+
+    check("zero-solar order is scheduled", scheduled_units(plan, "NO-SUN") == 100)
+    check("zero-solar plan has no solar", plan["totals"]["solar_kwh"] == 0.0)
+    check("zero-solar plan uses grid", plan["totals"]["grid_kwh"] > 0)
+    check("zero-solar plan has a cost", plan["totals"]["cost_jod"] > 0)
+    check("zero-solar plan has emissions", plan["totals"]["co2_kg"] > 0)
+
+
+def test_missing_solar_is_declared() -> None:
+    order = {
+        "id": "NO-DATA",
+        "units": 50,
+        "deadline": "2026-12-07T18:00",
+        "priority": 1,
+    }
+    plan = build_plan(
+        [order],
+        FACTORY_ONE_MACHINE,
+        {},
+        TARIFF,
+        NOW,
+        "solarflow",
+    )
+
+    check("missing-solar order is still scheduled", scheduled_units(plan, "NO-DATA") == 50)
+    check(
+        "missing solar date is named in assumptions",
+        any("2026-12-07" in line and "missing" in line for line in plan["assumptions"]),
+        plan["assumptions"],
+    )
+
+
+def test_empty_orders() -> None:
+    plan = build_plan([], FACTORY, {}, TARIFF, NOW, "solarflow")
+
+    check("empty plan has no jobs", plan["jobs"] == [])
+    check("empty plan has no orders", plan["orders"] == [])
+    check("empty plan has zero totals", all(
+        value == 0 for value in plan["totals"].values()
+    ))
+    check("empty plan has no infeasible entries", plan["infeasible"] == [])
+    check("empty plan still explains assumptions", len(plan["assumptions"]) > 0)
+
+
+def main() -> None:
+    test_contract_and_solar_preference()
+    test_baseline_starts_earliest()
+    test_long_order_splits_across_days()
+    test_impossible_deadline()
+    test_zero_solar_still_schedules()
+    test_missing_solar_is_declared()
+    test_empty_orders()
+    print("\nAll scheduler tests passed.")
+
+
+if __name__ == "__main__":
+    main()
