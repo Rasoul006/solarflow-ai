@@ -16,7 +16,7 @@
 | Team repo | <https://github.com/Rasoul006/solarflow-ai> |
 | Local path | `~/solarflow-ai` |
 | Snapshot date | **7 December 2026** |
-| Code snapshot commit | **`0f698e7`** (`main`, scheduler + batch controller merged) |
+| Code snapshot commit | **`1ed61b3`** (`main`, scheduler + batch controller + database merged) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
 | Current phase | Solar module, scheduler, batch controller, and database done (code + tests, merged). Agent tool layer and bot next. The live API key is not available yet; D starts on the tool layer without it. |
@@ -1250,6 +1250,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Member B | `task/batch-controller` | Batch controller: `MANAGER_KEY` enforcement, plan-bound single-use approvals, atomic `POST /schedule`, per-machine queue + `/tick`, `GET /schedule`, clock-aware `/reset`; 59 controller checks pass |
 | 7 Dec 2026 | Team | `main` | Merged `task/batch-controller` into `main` at `0f698e7`; controller, scheduler, and solar tests pass |
 | 7 Dec 2026 | C | `task/database` | Added `src/database.py`, `src/seed.py`, `src/test_database.py`; 50 checks pass; temp DB only |
+| 7 Dec 2026 | Team | `main` | Merged `task/database` into `main` at `1ed61b3`; database, scheduler, and controller tests pass |
 |  |  |  |  |
 |  |  |  |  |
 |  |  |  |  |
