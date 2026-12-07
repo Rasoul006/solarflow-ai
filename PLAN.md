@@ -16,10 +16,10 @@
 | Team repo | <https://github.com/Rasoul006/solarflow-ai> |
 | Local path | `~/solarflow-ai` |
 | Snapshot date | **7 December 2026** |
-| Code snapshot commit | **`d0273ea`** (`main`, scheduler merged) |
+| Code snapshot commit | **`0f698e7`** (`main`, scheduler + batch controller merged) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | Solar module and scheduler done (code + tests, scheduler merged). Batch controller done on `task/batch-controller` (not merged). Database, agent, and bot next. The live API key is not available yet; D starts on the tool layer without it. |
+| Current phase | Solar module, scheduler, and batch controller done (code + tests, merged). Database, agent, and bot next. The live API key is not available yet; D starts on the tool layer without it. |
 
 ---
 
@@ -135,10 +135,10 @@ Verified locally on 7 December 2026 by running the test scripts.
 | Real solar forecast | **Done** | `src/solar.py`: Open-Meteo call, W/m² → kW, 3-hour cache, zero-output fallback |
 | Solar tests | **Done** | `./venv/bin/python src/test_solar.py` → 10 checks pass |
 | Controller, base routes | **Done** | `GET /config`, `/machines`, `/meter`, `/clock`, `/approvals`, `/history`, `/dashboard` |
-| Controller tests | **Done (branch)** | `./venv/bin/python src/test_controller.py` → 60 checks pass on `task/batch-controller` |
+| Controller tests | **Done** | `./venv/bin/python src/test_controller.py` → 59 checks pass on `main` |
 | Dashboard solar sync | **Done** | Auto-calls `POST /solar/sync` on load, clock jump, and reset; manual slider pauses sync until reset |
-| Batch scheduling and queue | **Done (branch)** | `POST /schedule` validates the whole plan atomically; per-machine queue executes through `POST /tick`; `GET /schedule` shows it |
-| Manager approval enforcement | **Done (branch)** | `X-Manager-Key`, plan-bound single-use approvals, replay → 409, atomic `/schedule` leaves the approval unused on failure |
+| Batch scheduling and queue | **Done** | `POST /schedule` validates the whole plan atomically; per-machine queue executes through `POST /tick`; `GET /schedule` shows it |
+| Manager approval enforcement | **Done** | `X-Manager-Key`, plan-bound single-use approvals, replay → 409, atomic `/schedule` leaves the approval unused on failure |
 | Scheduler / baseline | **Done (code + tests)** | `src/scheduler.py` and `src/test_scheduler.py`; `./venv/bin/python src/test_scheduler.py` → 72 checks pass; data statement and impact write-up still pending |
 | Database | **Prototype only** | One `orders` table; `INSERT OR REPLACE` silently overwrites; no plans or events |
 | Real LLM agent | **Placeholder / key blocked** | `src/agent.py` contains example JSON text, not Python; D can build the tool layer and a no-key test before the live key exists |
@@ -174,9 +174,10 @@ The live key test is deferred, not cancelled. Start in this order:
 | 4 | D | Agent tool layer + scripted no-key test | No |
 | Later | D | Live-key smoke test | **Yes** |
 
-**Status 7 December:** step 1 is complete — the scheduler and its 72 checks
-pass. Steps 2–4 can start now. D's live-key test runs the moment a key exists
-and must pass before the first end-to-end run.
+**Status 7 December:** steps 1–2 are complete — the scheduler (72 checks) and
+batch controller (59 checks) are merged. Steps 3–4 can start now. D's live-key
+test runs the moment a key exists and must pass before the first end-to-end
+run.
 
 ### Smoke checks that must keep working
 
@@ -472,10 +473,10 @@ Current routes are implemented. "Target" means the owner must add or change it.
 | POST | `/clock` | Done | Set simulated clock; manual use only |
 | POST | `/solar` | Done | Set solar meter; manual use only |
 | POST | `/solar/sync` | Done | Set meter from real forecast |
-| POST | `/reset` | **Done (branch)** | Reset; optional body `{"clock":"2026-12-16T08:00"}` |
-| POST | `/approve/<approval_id>` | **Done (branch)** | Require `X-Manager-Key`, body `{"plan_id":"PLAN-..."}` |
-| POST | `/schedule` | **Done (branch)** | Validate whole plan, then queue it |
-| GET | `/schedule` | **Done (branch)** | Show loaded queues |
+| POST | `/reset` | **Done** | Reset; optional body `{"clock":"2026-12-16T08:00"}` |
+| POST | `/approve/<approval_id>` | **Done** | Require `X-Manager-Key`, body `{"plan_id":"PLAN-..."}` |
+| POST | `/schedule` | **Done** | Validate whole plan, then queue it |
+| GET | `/schedule` | **Done** | Show loaded queues |
 | POST | `/tick` | Done | Advance N hours and execute production |
 | POST | `/machines/<id>/start` | Legacy | Single-job manual path; keep the same approval rules |
 
@@ -623,11 +624,11 @@ git pull origin main
 git checkout -b task/<your-task>
 ```
 
-**Status 7 December:** A's scheduler is complete (72 checks pass). B, C, and D
-can start in parallel now: B on the approval test, C on the database, and D on
-the agent tool layer + scripted no-key test. The live key test is deferred
-until a key exists and must pass before the first end-to-end run (escalate if
-none by 9 December).
+**Status 7 December:** A's scheduler (72 checks) and B's batch controller
+(59 checks) are complete and merged. C and D can start now: C on the database,
+and D on the agent tool layer + scripted no-key test. The live key test is
+deferred until a key exists and must pass before the first end-to-end run
+(escalate if none by 9 December).
 
 ### Member A — Scheduler and baseline
 
@@ -695,7 +696,7 @@ is impossible under the current rules, do not hide it; report it.
 
 ### Member B — Batch controller, queue, and approval enforcement
 
-**Branch:** `task/batch-controller`
+**Branch:** `task/batch-controller` (merged into `main` at `0f698e7`)
 **Own:** `src/controller.py`, `src/test_controller.py`
 **Also writes:** architecture diagram, safety section, 403 evidence clip
 **Depends on:** the contracts only; can start immediately
@@ -992,7 +993,7 @@ cd ~/solarflow-ai
 
 1. **Member A `task/scheduler`** — independent, merge when tests pass.
 2. **Member C `task/database`** — independent, merge when tests pass.
-3. **Member B `task/batch-controller`** — merge after the contracts are stable.
+3. **Member B `task/batch-controller`** — merged 7 December at `0f698e7`.
 4. **Member D `task/agent`** — needs scheduler + database + controller.
 5. **Member C `task/telegram`** — needs the agent contract and B's endpoints.
 6. **Docs/video branch** — final numbers only, after the full run.
@@ -1005,8 +1006,8 @@ runs the full test set on `main` before merging the next branch.
 | Date | Milestone |
 |---|---|
 | **Mon 7 Dec** | Everyone creates a branch. A completes the scheduler + 72-check test suite. B writes the failing 403 test. C designs the DB schema. D builds the tool layer + scripted no-key test. Live key test deferred; escalate if no key by 9 Dec. |
-| **Tue 8 Dec** | Merge the scheduler; C pushes database. Merge both. |
-| **Wed 9 Dec** | B pushes controller. Merge. Start integration. D has the tool layer + scripted test; run the live-key smoke test if a key exists. **Key checkpoint: escalate today if still blocked.** |
+| **Tue 8 Dec** | Scheduler and batch controller are already merged; C pushes database. Merge it. |
+| **Wed 9 Dec** | Start integration. D has the tool layer + scripted test; run the live-key smoke test if a key exists. **Key checkpoint: escalate today if still blocked.** |
 | **Thu 10 Dec** | D pushes agent; C pushes Telegram. Merge. First full end-to-end run. This requires the live key; do not fake it. |
 | **Fri 11 Dec** | Fix integration bugs only. No new features. |
 | **Sat 12 Dec** | Odd inputs: missing quantity, impossible deadline, huge order, controller offline, LLM timeout. Fresh-clone test. |
@@ -1243,7 +1244,8 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Team | `main` | Reordered first tasks: A scheduler first; D builds tool layer + no-key test; live key smoke deferred until key available (escalate by 9 Dec) |
 | 7 Dec 2026 | A | `task/scheduler` | Added `src/scheduler.py` + `src/test_scheduler.py`; 72 checks pass; solarflow vs baseline dry run completed |
 | 7 Dec 2026 | Team | `main` | Merged `task/scheduler` into `main` at `d0273ea`; scheduler and existing controller/solar tests pass |
-| 7 Dec 2026 | Member B | `task/batch-controller` | Batch controller: `MANAGER_KEY` enforcement, plan-bound single-use approvals, atomic `POST /schedule`, per-machine queue + `/tick`, `GET /schedule`, clock-aware `/reset`; 60 controller checks pass |
+| 7 Dec 2026 | Member B | `task/batch-controller` | Batch controller: `MANAGER_KEY` enforcement, plan-bound single-use approvals, atomic `POST /schedule`, per-machine queue + `/tick`, `GET /schedule`, clock-aware `/reset`; 59 controller checks pass |
+| 7 Dec 2026 | Team | `main` | Merged `task/batch-controller` into `main` at `0f698e7`; controller, scheduler, and solar tests pass |
 |  |  |  |  |
 |  |  |  |  |
 |  |  |  |  |
