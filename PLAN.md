@@ -16,7 +16,7 @@
 | Team repo | <https://github.com/Rasoul006/solarflow-ai> |
 | Local path | `~/solarflow-ai` |
 | Snapshot date | **7 December 2026** |
-| Code snapshot commit | **`008c51b`** (`main`, before this plan) |
+| Code snapshot commit | **`d0273ea`** (`main`, scheduler merged) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
 | Current phase | Solar module and scheduler done (code + tests). Batch controller, database, agent tool layer, and bot next. The live API key is not available yet; D starts on the tool layer without it. |
@@ -1242,6 +1242,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Team | `main` | Added this living plan with status, contracts, workstreams, and submission checklist |
 | 7 Dec 2026 | Team | `main` | Reordered first tasks: A scheduler first; D builds tool layer + no-key test; live key smoke deferred until key available (escalate by 9 Dec) |
 | 7 Dec 2026 | A | `task/scheduler` | Added `src/scheduler.py` + `src/test_scheduler.py`; 72 checks pass; solarflow vs baseline dry run completed |
+| 7 Dec 2026 | Team | `main` | Merged `task/scheduler` into `main` at `d0273ea`; scheduler and existing controller/solar tests pass |
 |  |  |  |  |
 |  |  |  |  |
 |  |  |  |  |
