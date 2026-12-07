@@ -3,4 +3,5 @@ venv/
 __pycache__/
 *.pyc
 data/solarflow.db
+data/solar_curve.json
 reports/
