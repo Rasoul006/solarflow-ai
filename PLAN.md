@@ -1117,6 +1117,8 @@ A deliverable is done only when all of these are true:
 | Sample deadlines are 5–9 Dec | Demo looks late | `seed.py --start 2026-12-16T08:00` + reset clock | C |
 | Controller state is in memory | Restart loses queue/approvals | Reset and seed before every demo; do not restart mid-run | B |
 | Open-Meteo unavailable | Zero solar, weak comparison | Pre-fetch cache; keep fallback; say "fallback" on screen | A |
+| Scheduler solar score can prefer a longer low-power block | More machine-hours and a wasted partial hour; weak comparison | A reviews the score (normalise solar per slot or prefer fewer machine-hours) and adds a fixed-input test | A |
+| Stale `data/solarflow.db` from the old schema | Seed crashes with a raw SQLite error | C adds a schema guard; lead archives and reseeds before the demo | C / Lead |
 | Forecast horizon for 16–17 Dec | No real curve | Fetch on the demo day; cache; do not fake values | A |
 | LLM latency or cost | Slow demo, surprise bill | Max tool rounds, timeout, short replies, $5 budget | D |
 | LLM does arithmetic | Wrong claims | Tools return numbers; prompt forbids math; tests assert it | D |
@@ -1276,6 +1278,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Team | `main` | Merged `task/database` into `main` at `1ed61b3`; database, scheduler, and controller tests pass |
 | 7 Dec 2026 | D | `task/agent` | Real agent tool layer: 8 tools, injectable Anthropic client, 8-round cap, honest errors; `src/test_agent.py` → 35 checks pass with no key; `.env.example` updated; `data/solar_curve.json` git-ignored |
 | 7 Dec 2026 | Lead | `task/agent` | Unblocked local demo: generated `MANAGER_KEY` in `.env`, archived the pre-merge `data/solarflow.db`, seeded 8 orders for 2026-12-16, verified approve/schedule with the key |
+| 7 Dec 2026 | D | `task/agent` | Real no-LLM integration check: agent tools read the controller clock + real Open-Meteo, built an 11-job plan from the 8 seeded orders (0 infeasible), and stored it as `pending_approval` |
 |  |  |  |  |
 |  |  |  |  |
 |  |  |  |  |
