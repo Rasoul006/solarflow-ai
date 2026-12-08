@@ -15,11 +15,11 @@
 | Track | Green Economy & Energy |
 | Team repo | <https://github.com/Rasoul006/solarflow-ai> |
 | Local path | `~/solarflow-ai` |
-| Snapshot date | **7 December 2026** |
-| Code snapshot commit | **`f79f3a0`** (`main`, scheduler + batch controller + database merged) |
+| Snapshot date | **8 December 2026** |
+| Code snapshot commit | **`0dd75f4`** (`main`, scheduler + batch controller + database + agent merged) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | Solar module, scheduler, batch controller, and database done and merged. Agent tool layer done on `task/agent` (35 no-key checks). Telegram Part 2 next. The live API key is still unavailable; D's live-key smoke test is the only agent blocker. |
+| Current phase | Solar module, scheduler, batch controller, database, and agent tool layer merged to `main` (227 checks). Telegram Part 2 next. The live API key is still unavailable; D's live-key smoke test is the only agent blocker. |
 
 ---
 
@@ -128,7 +128,7 @@ These are mandatory. A missing item can disqualify the submission.
 
 ## 3. Current status
 
-Verified locally on 7 December 2026 by running the test scripts.
+Verified locally on 8 December 2026 by running the test scripts.
 
 | Area | Status | Evidence / notes |
 |---|---|---|
@@ -141,7 +141,7 @@ Verified locally on 7 December 2026 by running the test scripts.
 | Manager approval enforcement | **Done** | `X-Manager-Key`, plan-bound single-use approvals, replay → 409, atomic `/schedule` leaves the approval unused on failure |
 | Scheduler / baseline | **Done (code + tests)** | `src/scheduler.py` and `src/test_scheduler.py`; `./venv/bin/python src/test_scheduler.py` → 72 checks pass; data statement and impact write-up still pending |
 | Database | **Done (code + tests)** | `src/database.py`, `src/seed.py`, `src/test_database.py`; `./venv/bin/python src/test_database.py` → 51 checks pass; temp DB only |
-| Real LLM agent | **Tool layer done / key blocked** | `src/agent.py` + `src/test_agent.py` on `task/agent`; `./venv/bin/python src/test_agent.py` → 35 checks pass with a scripted fake client; live-key smoke still pending |
+| Real LLM agent | **Tool layer done / key blocked** | `src/agent.py` + `src/test_agent.py` on `main`; `./venv/bin/python src/test_agent.py` → 35 checks pass with a scripted fake client; live-key smoke still pending |
 | Telegram bot | **Prototype with a disqualification risk** | Fake fallback plan in `telegram_bot.py`; claims success even when the controller call fails |
 | README | **Placeholder** | One line |
 | Technical description / data statement / video | **Not started** | — |
@@ -149,8 +149,8 @@ Verified locally on 7 December 2026 by running the test scripts.
 ### Known blockers
 
 1. **`ANTHROPIC_API_KEY` is still a placeholder and no live key is available
-   yet.** The agent tool layer and the scripted no-key test are done on
-   `task/agent`; the real LLM cannot run without a key. Do not fake it. Run the
+   yet.** The agent tool layer and the scripted no-key test are merged to
+   `main`; the real LLM cannot run without a key. Do not fake it. Run the
    live-key smoke test as soon as a key exists. If there is no key by
    **9 December**, escalate to the team lead that day.
 2. **The old Telegram token is in Git history.** Rotate it with BotFather
@@ -174,9 +174,9 @@ The live key test is deferred, not cancelled. Start in this order:
 | 4 | D | Agent tool layer + scripted no-key test | No |
 | Later | D | Live-key smoke test | **Yes** |
 
-**Status 7 December:** steps 1–3 are complete — the scheduler (72 checks),
+**Status 8 December:** steps 1–3 are complete — the scheduler (72 checks),
 batch controller (59 checks), and database (51 checks) are merged. D's agent
-tool layer and 35-check no-key test are on `task/agent`. The live-key smoke test
+tool layer and 35-check no-key test are merged too. The live-key smoke test
 runs the moment a key exists and must pass before the first end-to-end run.
 
 ### Smoke checks that must keep working
@@ -320,7 +320,7 @@ curl -s -X POST http://127.0.0.1:5000/solar/sync
 | Dashboard solar is zero | Call `/solar/sync`; check internet; check the cache file |
 | Orders all look late | The controller clock and the seeded deadlines are on different dates |
 | `Missing TELEGRAM_BOT_TOKEN` | `.env` is missing or not loaded |
-| Agent returns JSON text | You are on an old `main`; the real agent is on `task/agent` |
+| Agent returns JSON text | Pull `main`; the real agent was merged at `0dd75f4` |
 | `403` when starting a machine | No approval, wrong manager key, or the approval was already used |
 | `503` on approve/schedule | `MANAGER_KEY` is missing from `.env` and the controller's environment |
 
@@ -625,15 +625,15 @@ git pull origin main
 git checkout -b task/<your-task>
 ```
 
-**Status 7 December:** A's scheduler (72 checks), B's batch controller
+**Status 8 December:** A's scheduler (72 checks), B's batch controller
 (59 checks), and C's database (51 checks) are complete and merged. D's agent
-tool layer + scripted no-key test (35 checks) is on `task/agent`. C starts the
+tool layer + scripted no-key test (35 checks) is merged to `main`. C starts the
 Telegram Part 2 now. The live key test is deferred until a key exists and must
 pass before the first end-to-end run (escalate if none by 9 December).
 
-### Current assignment board (7 December)
+### Current assignment board (8 December)
 
-Set after the merge review and the `task/agent` push. Only the owner edits the
+Set after the agent merge. Only the owner edits the
 listed files; the team lead verifies before merge.
 
 | Owner | Priority | Assigned fix / task | Files | Done when |
@@ -647,7 +647,7 @@ listed files; the team lead verifies before merge.
 | C | P0 | Harden `save_order`: reject floats, bools, and empty IDs | `src/database.py`, `src/test_database.py` | new tests + 51+ checks pass |
 | C | P0 | Add an actionable legacy-schema guard instead of a raw SQLite error | `src/database.py`, `src/seed.py` | legacy temp DB test passes |
 | C | P0 | Telegram Part 2: real agent, plan card, plan-bound approval, honest failures | `src/telegram_bot.py`, `src/test_telegram.py`, `README.md` | `test_telegram.py` passes |
-| D | P0 | Agent tool layer + no-key test (done on `task/agent`) | `src/agent.py`, `src/test_agent.py` | 35 checks pass |
+| D | P0 | Agent tool layer + no-key test (merged to `main`) | `src/agent.py`, `src/test_agent.py` | 35 checks pass |
 | D | P0 | Live-key smoke test as soon as a key exists | live run | real tool call + reply |
 | D | P1 | Two-page technical description and video lead | docs/video | submitted |
 | Lead | P0 | `MANAGER_KEY`, stale DB, seed for 16 Dec, `.gitignore`, PLAN hygiene, merge gate | `.env` (local), PLAN | E2E run green |
@@ -1016,7 +1016,7 @@ cd ~/solarflow-ai
 1. **Member A `task/scheduler`** — independent, merge when tests pass.
 2. **Member C `task/database`** — independent, merge when tests pass.
 3. **Member B `task/batch-controller`** — merged 7 December at `0f698e7`.
-4. **Member D `task/agent`** — needs scheduler + database + controller.
+4. **Member D `task/agent`** — merged 8 December at `0dd75f4`; needs scheduler + database + controller.
 5. **Member C `task/telegram`** — needs the agent contract and B's endpoints.
 6. **Docs/video branch** — final numbers only, after the full run.
 
@@ -1274,11 +1274,12 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Team | `main` | Merged `task/scheduler` into `main` at `d0273ea`; scheduler and existing controller/solar tests pass |
 | 7 Dec 2026 | Member B | `task/batch-controller` | Batch controller: `MANAGER_KEY` enforcement, plan-bound single-use approvals, atomic `POST /schedule`, per-machine queue + `/tick`, `GET /schedule`, clock-aware `/reset`; 59 controller checks pass |
 | 7 Dec 2026 | Team | `main` | Merged `task/batch-controller` into `main` at `0f698e7`; controller, scheduler, and solar tests pass |
-| 7 Dec 2026 | C | `task/database` | Added `src/database.py`, `src/seed.py`, `src/test_database.py`; 50 checks pass; temp DB only |
+| 7 Dec 2026 | C | `task/database` | Added `src/database.py`, `src/seed.py`, `src/test_database.py`; 51 checks pass; temp DB only |
 | 7 Dec 2026 | Team | `main` | Merged `task/database` into `main` at `1ed61b3`; database, scheduler, and controller tests pass |
 | 7 Dec 2026 | D | `task/agent` | Real agent tool layer: 8 tools, injectable Anthropic client, 8-round cap, honest errors; `src/test_agent.py` → 35 checks pass with no key; `.env.example` updated; `data/solar_curve.json` git-ignored |
 | 7 Dec 2026 | Lead | `task/agent` | Unblocked local demo: generated `MANAGER_KEY` in `.env`, archived the pre-merge `data/solarflow.db`, seeded 8 orders for 2026-12-16, verified approve/schedule with the key |
 | 7 Dec 2026 | D | `task/agent` | Real no-LLM integration check: agent tools read the controller clock + real Open-Meteo, built an 11-job plan from the 8 seeded orders (0 infeasible), and stored it as `pending_approval` |
+| 8 Dec 2026 | Team | `main` | Merged `task/agent` into `main` at `0dd75f4`; 227 checks pass (agent 35, controller 59, scheduler 72, database 51, solar 10) |
 |  |  |  |  |
 |  |  |  |  |
 |  |  |  |  |
