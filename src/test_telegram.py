@@ -226,6 +226,11 @@ def run_checks() -> None:
     for expected in ("PLAN-0000abcd", "30.75", "4.25", "0.251", "1.95", "On time: 2", "M1, M2"):
         check(f"card shows {expected}", expected in card, card)
     check("card is labelled a simulation", "Simulation" in card, card)
+    warned = telegram_bot.format_plan_card(
+        "PLAN-0000abcd", {**PLAN, "solar_warning": "The real solar forecast could not be fetched for 2026-12-16"}
+    )
+    check("the card shows a solar forecast warning", "could not be fetched for 2026-12-16" in warned, warned)
+    check("a normal card has no forecast warning", "could not be fetched" not in card, card)
     keyboard = telegram_bot.decision_keyboard("PLAN-0000abcd")
     buttons = [button.callback_data for button in keyboard.inline_keyboard[0]]
     check(
@@ -333,6 +338,25 @@ def run_checks() -> None:
             os.environ["MANAGER_KEY"] = MANAGER_KEY
         check("missing key makes no HTTP call", http.calls == [], http.calls)
         check("missing key says nothing was started", "Nothing was started" in message, message)
+
+    # 7b. A plan whose orders changed afterwards is refused, not run.
+    for label, change in (
+        ("edited units", lambda: database.update_order("ORD-1", units=999)),
+        ("an edited deadline", lambda: database.update_order("ORD-2", deadline="2026-12-17T15:00")),
+        ("a cancelled order", lambda: database.update_order_status("ORD-1", "cancelled")),
+    ):
+        with temp_db():
+            plan_id = new_plan()
+            change()
+            http = FakeHttp([])
+            message = telegram_bot.approve_plan(plan_id, http=http)
+            check(f"a plan with {label} makes no HTTP call", http.calls == [], http.calls)
+            check(f"a plan with {label} is marked failed", status(plan_id) == "failed")
+            check(
+                f"a plan with {label} asks for a new plan",
+                "new plan" in message and "Nothing was started" in message,
+                message,
+            )
 
     # 8. Reject never calls the controller.
     with temp_db():

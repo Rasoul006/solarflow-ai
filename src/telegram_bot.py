@@ -25,6 +25,7 @@ import re
 import sys
 import threading
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -114,6 +115,10 @@ def format_plan_card(plan_id: str, plan: dict) -> str:
         if len(orders) > MAX_CARD_LINES:
             lines.append(f"• … and {len(orders) - MAX_CARD_LINES} more")
 
+    if plan.get("solar_warning"):
+        lines.append("")
+        lines.append(f"⚠️ {plan['solar_warning']}")
+
     infeasible = plan.get("infeasible", [])
     if infeasible:
         lines.append("")
@@ -141,6 +146,26 @@ def _fail(plan_id: str, reason: str) -> str:
     return f"⚠️ Plan {plan_id} was NOT scheduled.\nReason: {reason}\nNothing was started."
 
 
+def changed_orders(plan: dict) -> list[str]:
+    """Orders in the plan that were edited, cancelled, or planned since.
+
+    A plan is only valid for the orders exactly as they were when it was
+    made. Approving it after an edit would run old quantities or deadlines.
+    """
+    changed = []
+    for order in plan.get("orders", []):
+        current = database.get_order(order["id"])
+        if (
+            current is None
+            or current["status"] != "active"
+            or int(current["units"]) != int(order["units"])
+            or datetime.fromisoformat(current["deadline"])
+            != datetime.fromisoformat(order["deadline"])
+        ):
+            changed.append(order["id"])
+    return changed
+
+
 def approve_plan(plan_id: str, http: Any = requests) -> str:
     """Run the approval contract for one plan and return the manager message.
 
@@ -159,11 +184,19 @@ def approve_plan(plan_id: str, http: Any = requests) -> str:
         if record["status"] != "pending_approval":
             return f"ℹ️ Plan {plan_id} is already {record['status']}. Nothing new was started."
 
+        plan = record["plan"]
+        stale = changed_orders(plan)
+        if stale:
+            return _fail(
+                plan_id,
+                f"order(s) {', '.join(stale)} changed after this plan was made; "
+                "ask for a new plan",
+            )
+
         key = os.getenv("MANAGER_KEY", "").strip()
         if not key:
             return _fail(plan_id, "the bot is missing MANAGER_KEY")
 
-        plan = record["plan"]
         base = factory_url()
         approval_id = f"APR-{uuid.uuid4().hex[:12]}"
 

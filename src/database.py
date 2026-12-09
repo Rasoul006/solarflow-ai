@@ -186,6 +186,66 @@ def update_order_status(order_id: str, status: str) -> None:
         conn.commit()
 
 
+def update_order(
+    order_id: str,
+    units: int | None = None,
+    deadline: str | None = None,
+    priority: int | None = None,
+) -> dict[str, Any]:
+    """Change an active order's units, deadline, or priority.
+
+    Only ``active`` orders can change: a planned order is already queued in
+    the factory, and a done or cancelled order is history. Every change is
+    logged with its old and new values. Returns the updated order.
+    """
+    changes: dict[str, Any] = {}
+    if units is not None:
+        units = int(units)
+        if units <= 0:
+            raise ValueError("order units must be a positive integer")
+        changes["units"] = units
+    if deadline is not None:
+        try:
+            datetime.fromisoformat(str(deadline))
+        except ValueError as exc:
+            raise ValueError(f"invalid order deadline {deadline!r}") from exc
+        changes["deadline"] = str(deadline)
+    if priority is not None:
+        priority = int(priority)
+        if priority <= 0:
+            raise ValueError("order priority must be a positive integer")
+        changes["priority"] = priority
+    if not changes:
+        raise ValueError("nothing to change: give units, deadline, or priority")
+
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"unknown order: {order_id}")
+        if row["status"] != "active":
+            raise ValueError(
+                f"order {order_id} is {row['status']}; only active orders can be changed"
+            )
+
+        assignments = ", ".join(f"{field} = ?" for field in changes)
+        conn.execute(
+            f"UPDATE orders SET {assignments} WHERE id = ?",
+            (*changes.values(), order_id),
+        )
+        _log_event(
+            conn,
+            "order_updated",
+            {
+                "order_id": order_id,
+                "from": {field: row[field] for field in changes},
+                "to": changes,
+            },
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+    return dict(updated)
+
+
 def _new_plan_id() -> str:
     return f"PLAN-{uuid.uuid4().hex[:8]}"
 
