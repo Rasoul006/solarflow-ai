@@ -19,6 +19,7 @@ that was created by the manager through ``POST /approve``.
 
 from __future__ import annotations
 
+import hmac
 import json
 import math
 import os
@@ -110,6 +111,30 @@ def parse_hour(value, field: str) -> datetime:
     if moment.minute != 0 or moment.second != 0:
         raise RequestError(f"{field} must start on the hour")
     return moment
+
+
+def parse_clock(value) -> datetime:
+    """Parse a clock value for POST /clock and POST /reset.
+
+    Only naive local times are accepted; a timezone-aware value would later
+    fail every comparison with the naive plan times.
+    """
+    if not isinstance(value, str):
+        raise RequestError("clock must look like 2026-12-05T08:00")
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        raise RequestError("clock must look like 2026-12-05T08:00")
+    if moment.tzinfo is not None:
+        raise RequestError("clock must be local time without a timezone")
+    return moment
+
+
+def key_matches(supplied) -> bool:
+    """Compare the manager key in constant time."""
+    if not isinstance(supplied, str):
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), manager_key().encode("utf-8"))
 
 
 def positive_int(value, field: str) -> int:
@@ -381,10 +406,7 @@ def set_clock():
     value = data.get("clock")
     if not value:
         return jsonify({"error": "clock is required, for example 2026-12-05T08:00"}), 400
-    try:
-        STATE["clock"] = datetime.fromisoformat(value)
-    except ValueError:
-        return jsonify({"error": "clock must look like 2026-12-05T08:00"}), 400
+    STATE["clock"] = parse_clock(value)
     return jsonify({"clock": iso(STATE["clock"])})
 
 
@@ -453,7 +475,7 @@ def approve(approval_id):
             503,
         )
 
-    if request.headers.get("X-Manager-Key") != key:
+    if not key_matches(request.headers.get("X-Manager-Key")):
         return jsonify({"error": "missing or wrong X-Manager-Key"}), 403
 
     data = request.get_json(silent=True) or {}
@@ -511,6 +533,9 @@ def schedule():
     jobs = plan.get("jobs")
     if not isinstance(jobs, list):
         return jsonify({"error": "plan.jobs must be a list"}), 400
+    if not jobs:
+        # An empty plan would use up the approval without doing anything.
+        return jsonify({"error": "plan.jobs must contain at least one job"}), 400
 
     # Validate everything before changing anything.
     prepared = [prepare_job(job, STATE["clock"]) for job in jobs]
@@ -653,10 +678,7 @@ def reset():
     reset_clock = START_CLOCK
     value = data.get("clock")
     if value is not None:
-        try:
-            reset_clock = datetime.fromisoformat(value)
-        except (TypeError, ValueError):
-            return jsonify({"error": "clock must look like 2026-12-16T08:00"}), 400
+        reset_clock = parse_clock(value)
 
     STATE["clock"] = reset_clock
     STATE["solar_kw"] = 0.0

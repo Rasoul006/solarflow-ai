@@ -1,1 +1,243 @@
-# solarflow-ai
+# SolarFlow AI
+
+An energy-aware production planner for a small factory. A manager writes to a
+Telegram bot in plain language. A real LLM agent reads orders, the factory
+setup, and a **real solar forecast**, then a pure-Python scheduler builds a plan
+that uses solar power first and cheap tariff hours second, while meeting every
+deadline. Nothing runs until the manager presses **Approve**; the factory
+controller enforces that rule.
+
+RoboCraft 2.0.0 · Green Economy & Energy track.
+
+> **Simulation notice.** The factory, machines, and orders are synthetic. The
+> solar forecast (Open-Meteo), the electricity tariff (EMRC, Jordan), and the
+> CO₂ emission factor (Jordan Ministry of Environment) are real published data.
+> Every cost, energy, and CO₂ figure the system shows is a **simulation
+> output**, not a measured saving.
+
+---
+
+## What it does
+
+1. The manager asks the bot: *"Plan all active orders."*
+2. The agent (Claude, via the Anthropic API) calls real tools: list orders,
+   read the controller clock and factory config, fetch the Open-Meteo
+   forecast, run the scheduler.
+3. The scheduler places every job inside work hours (06:00–20:00), never
+   overlaps a machine, meets deadlines, and picks the hours with the lowest
+   grid cost per unit produced.
+4. The bot shows a plan card: solar kWh, grid kWh, cost (JOD), CO₂ (kg), and
+   on-time/late counts. All numbers are computed by Python.
+5. The manager presses **Approve**. Only then does the bot create an approval
+   and send the exact plan to the controller, which queues the jobs.
+6. The simulated factory runs the queue; the dashboard shows machines, the
+   meter, and finished jobs.
+
+Example result for the 8 sample orders on 16 December 2026 (simulation, real
+forecast fetched on 9 December 2026):
+
+| Strategy | Solar kWh | Grid kWh | Cost (JOD) | CO₂ (kg) | On time |
+|---|---:|---:|---:|---:|---:|
+| Baseline (start as early as possible) | 241.12 | 805.88 | 52.400 | 369.49 | 8 / 8 |
+| **SolarFlow** | **707.33** | **326.67** | **20.956** | **149.77** | 8 / 8 |
+
+Forecast-dependent: rerun on the demo day for current numbers.
+
+---
+
+## Requirements
+
+- Python 3.10 or newer
+- Internet access (Open-Meteo forecast, Anthropic API, Telegram)
+- An Anthropic API key and a Telegram bot token (from
+  [@BotFather](https://t.me/BotFather))
+
+## Setup
+
+macOS / Linux:
+
+```bash
+git clone https://github.com/Rasoul006/solarflow-ai.git
+cd solarflow-ai
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+```
+
+Windows (PowerShell):
+
+```powershell
+git clone https://github.com/Rasoul006/solarflow-ai.git
+cd solarflow-ai
+python -m venv venv
+venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+copy .env.example .env
+```
+
+Fill in `.env` (it is git-ignored; never commit it):
+
+| Variable | What it is |
+|---|---|
+| `ANTHROPIC_API_KEY` | Your Anthropic API key |
+| `ANTHROPIC_MODEL` | A model available to your key, e.g. `claude-sonnet-5-5` |
+| `TELEGRAM_BOT_TOKEN` | Your bot token from BotFather |
+| `FACTORY_URL` | Controller address, normally `http://127.0.0.1:5000` |
+| `MANAGER_KEY` | Shared secret between the bot and the controller (see below) |
+| `MANAGER_USER_ID` | Optional: your numeric Telegram user ID; only you can approve |
+
+Generate `MANAGER_KEY` once:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+The agent never reads `MANAGER_KEY`.
+
+---
+
+## Run the demo
+
+Run every command from the project root with the virtual environment active.
+Use three terminals.
+
+**Terminal 1 — factory controller** (keeps its state in memory; do not restart
+it mid-demo):
+
+```bash
+flask --app src/controller run
+```
+
+Open the dashboard: <http://127.0.0.1:5000/dashboard>
+
+**Terminal 2 — seed orders and set the clock** (the sample orders are shifted
+so the first deadline falls on the demo date; re-running never duplicates):
+
+```bash
+python src/seed.py --start 2026-12-16T08:00
+curl -X POST http://127.0.0.1:5000/reset -H "Content-Type: application/json" -d "{\"clock\":\"2026-12-16T08:00\"}"
+curl -X POST http://127.0.0.1:5000/solar/sync
+```
+
+**Terminal 3 — Telegram bot:**
+
+```bash
+python src/telegram_bot.py
+```
+
+Then in Telegram:
+
+1. Send `/start`.
+2. Send `Plan all active orders`. The agent replies and a plan card with
+   **Approve** / **Reject** buttons follows.
+3. Press **Approve**. The bot confirms what the controller queued.
+4. Advance time and watch the jobs run, from the dashboard or with:
+
+   ```bash
+   curl -X POST http://127.0.0.1:5000/tick -H "Content-Type: application/json" -d "{\"hours\":3}"
+   curl http://127.0.0.1:5000/schedule
+   curl http://127.0.0.1:5000/history
+   ```
+
+5. Compare with the baseline: send `Run the baseline plan for comparison`.
+
+Other things to try: `What orders are active?`,
+`Add order ORD-20: 300 units by 2026-12-17T16:00, priority 1`.
+The bot answers only questions about the factory, energy, and plans; it
+politely declines unrelated requests.
+
+### The approval boundary (security check)
+
+Try to queue a plan without a manager approval:
+
+```bash
+curl -i -X POST http://127.0.0.1:5000/schedule -H "Content-Type: application/json" -d "{\"approval_id\":\"missing\",\"plan\":{\"plan_id\":\"PLAN-x\",\"jobs\":[]}}"
+```
+
+Expected: `HTTP/1.1 403`. The agent's tools are read, plan, and propose only;
+it has no tool that approves, schedules, or starts a machine. Approvals need
+`MANAGER_KEY`, are tied to one plan, and work once (a replay returns 409).
+
+---
+
+## Tests
+
+Plain Python scripts (no pytest needed). None of them need an API key; only
+`test_solar.py` uses the internet.
+
+```bash
+python src/test_scheduler.py
+python src/test_controller.py
+python src/test_database.py
+python src/test_agent.py
+python src/test_telegram.py
+python src/test_solar.py
+```
+
+Each prints one `PASS` line per check and stops at the first failure.
+
+To try the live agent once from the terminal:
+
+```bash
+python src/agent.py "Plan all active orders."
+```
+
+---
+
+## How it is built
+
+```text
+Manager (Telegram)
+   │
+telegram_bot.py ──► agent.py (Anthropic tool calling)
+   │                  ├─ controller: GET /config, /clock, /schedule
+   │                  ├─ solar.py ──► Open-Meteo (real HTTP)
+   │                  ├─ database.py (SQLite)
+   │                  └─ scheduler.py (pure Python)
+   │
+   │  Approve pressed
+   ├─ POST /approve/<id>   (X-Manager-Key)
+   └─ POST /schedule       (approval + exact plan)
+          │
+controller.py (simulated factory: queue, clock, meter) ──► dashboard.html
+```
+
+| Path | Purpose |
+|---|---|
+| `src/controller.py` | Simulated factory HTTP server; enforces approvals |
+| `src/scheduler.py` | Deterministic planner and baseline |
+| `src/agent.py` | LLM agent and its tools |
+| `src/telegram_bot.py` | Telegram UI and approval flow |
+| `src/database.py`, `src/seed.py` | SQLite orders, plans, events; demo seeding |
+| `src/solar.py` | Open-Meteo forecast → PV power, with cache and fallback |
+| `src/static/dashboard.html` | Read-only factory dashboard |
+| `data/` | Factory, tariff, and sample orders |
+| `docs/` | Technical description and data source statement |
+
+The LLM never does arithmetic: all energy, cost, and CO₂ numbers come from
+Python, and the plan the manager approves is the one the scheduler computed,
+stored unchanged.
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `ModuleNotFoundError: flask` | Activate the venv, then `pip install -r requirements.txt` |
+| Port 5000 already in use | Stop the old server, or run with `--port 5001` and update `FACTORY_URL` |
+| `ANTHROPIC_API_KEY is missing` | Fill in `.env` and save the file |
+| Bot: `Missing TELEGRAM_BOT_TOKEN` / `Missing MANAGER_KEY` | Same; both are required |
+| Plan card shows the plan, but Approve fails with 503 | The controller was started without `MANAGER_KEY`; restart it after saving `.env` |
+| Approve fails with 403 | The bot and controller have different `MANAGER_KEY` values |
+| Approve fails with 400 "starts in the past" | The controller clock moved after the plan was made; ask for a new plan |
+| All orders look late or infeasible | Seed date and controller clock differ; rerun the seed and reset commands |
+| Dashboard solar is zero | Call `POST /solar/sync`; check internet. Without a forecast the system uses zero solar and says so |
+| Windows console shows `UnicodeEncodeError` | `set PYTHONIOENCODING=utf-8` (PowerShell: `$env:PYTHONIOENCODING="utf-8"`) |
+
+## Data sources
+
+See [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md). In short: Open-Meteo solar
+forecast for Irbid, EMRC medium-industry time-of-use tariff (July 2024), and
+0.4585 kg CO₂/kWh for Jordan's grid. The factory and orders are synthetic.

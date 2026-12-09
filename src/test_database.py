@@ -235,6 +235,24 @@ def main() -> None:
             )[0]
             check("failures store a reason", failed["error"] == "controller offline", dict(failed))
             check("failures keep the approval ID", failed["approval_id"] == "APR-abc123", dict(failed))
+
+            record = database.get_plan_record(plan_id)
+            check(
+                "get_plan_record returns status, approval, and error",
+                record["status"] == "failed"
+                and record["approval_id"] == "APR-abc123"
+                and record["error"] == "controller offline",
+                record,
+            )
+            check(
+                "get_plan_record returns the parsed plan",
+                record["plan"]["plan_id"] == plan_id,
+                record,
+            )
+            check(
+                "get_plan_record returns None for an unknown plan",
+                database.get_plan_record("PLAN-ffffffff") is None,
+            )
             check(
                 "updating an unknown plan is rejected",
                 "unknown plan" in error_message(

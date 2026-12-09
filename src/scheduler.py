@@ -212,13 +212,76 @@ def _capacity_before(slots: list[dict], deadline: datetime) -> int:
     )
 
 
+def _is_plan_slot(slot: dict) -> bool:
+    """True when the slot holds a job of this plan (not busy, not an estimate)."""
+    used_by = slot["used_by"]
+    return used_by is not None and not str(used_by).startswith(("estimate:", "busy:"))
+
+
 def _load_by_hour(slots: list[dict]) -> dict[datetime, float]:
-    """Existing machine load per hour, used to avoid unnecessary parallel load."""
+    """Machine load already placed in each hour.
+
+    Includes this plan's jobs and jobs already queued in the controller, so a
+    new block does not count on solar that another machine already uses.
+    """
     load = defaultdict(float)
     for slot in slots:
         if slot["used_by"] is not None and not str(slot["used_by"]).startswith("estimate:"):
             load[slot["start"]] += float(slot["machine"]["power_kw"])
     return load
+
+
+def _mark_busy(slots: list[dict], busy: list[dict] | None) -> int:
+    """Block machine-hours that the controller has already queued.
+
+    Returns how many slots were blocked.
+    """
+    if not busy:
+        return 0
+    intervals: dict[str, list[tuple[datetime, datetime, str]]] = defaultdict(list)
+    for item in busy:
+        start = _parse_datetime(item["start_at"])
+        end = _parse_datetime(item["end_at"])
+        if end <= start:
+            raise ValueError("busy intervals must end after they start")
+        intervals[str(item["machine_id"])].append(
+            (start, end, str(item.get("order_id", "queued")))
+        )
+
+    blocked = 0
+    for slot in slots:
+        for start, end, order_id in intervals.get(str(slot["machine"]["id"]), []):
+            if start < slot["end"] and slot["start"] < end:
+                slot["used_by"] = f"busy:{order_id}"
+                blocked += 1
+                break
+    return blocked
+
+
+def _estimated_block_cost(
+    block: list[dict],
+    remaining: int,
+    load: dict[datetime, float],
+) -> tuple[float, float, float, int]:
+    """Estimate grid cost, grid energy, and total energy per unit for a block.
+
+    Solar already used by other running machines in the same hour is not
+    available again. A partial last hour still uses full power, so a block
+    that wastes machine-time costs more per unit.
+    """
+    machine = block[0]["machine"]
+    power = float(machine["power_kw"])
+    uph = int(machine["units_per_hour"])
+    units = min(len(block) * uph, remaining)
+    cost_fils = 0.0
+    grid_kwh = 0.0
+    for slot in block:
+        free_solar = max(0.0, float(slot["solar_kw"]) - load[slot["start"]])
+        grid = max(0.0, power - free_solar)
+        grid_kwh += grid
+        cost_fils += grid * int(slot["price_fils"])
+    energy_kwh = power * len(block)
+    return cost_fils / units, grid_kwh / units, energy_kwh / units, units
 
 
 def _candidate_blocks(
@@ -284,10 +347,17 @@ def _reserve_slots_for_order(
                     block[0]["machine_index"],
                     -len(block),
                 )
+            cost_per_unit, grid_per_unit, energy_per_unit, units = (
+                _estimated_block_cost(block, remaining, load)
+            )
+            # Lower grid cost first. When two blocks are equally free, use
+            # less total energy so the leftover solar stays available for
+            # other orders, then prefer bigger blocks (fewer jobs).
             return (
-                -sum(float(slot["solar_kw"]) for slot in block),
-                sum(load[slot["start"]] for slot in block),
-                sum(int(slot["price_fils"]) for slot in block),
+                round(cost_per_unit, 9),
+                round(grid_per_unit, 9),
+                round(energy_per_unit, 9),
+                -units,
                 block[0]["start"],
                 block[0]["machine_index"],
             )
@@ -335,7 +405,7 @@ def _merge_jobs(slots: list[dict]) -> list[dict]:
     """Turn reserved machine-hours into contiguous jobs."""
     grouped = defaultdict(list)
     for slot in slots:
-        if slot["used_by"] is None or str(slot["used_by"]).startswith("estimate:"):
+        if not _is_plan_slot(slot):
             continue
         grouped[(slot["used_by"], slot["machine"]["id"])].append(slot)
 
@@ -420,6 +490,7 @@ def build_plan(
     tariff: dict,
     now: datetime,
     strategy: str = "solarflow",
+    busy: list[dict] | None = None,
 ) -> dict:
     """Build a deterministic production plan.
 
@@ -430,6 +501,9 @@ def build_plan(
         tariff: The dictionary loaded from data/tariff.json.
         now: The controller's simulated clock as a naive datetime.
         strategy: "solarflow" or "baseline".
+        busy: Optional jobs already queued in the controller, as dictionaries
+            with machine_id, start_at, and end_at. Those machine-hours are
+            kept free so the new plan never overlaps the existing queue.
     """
     if strategy not in ("solarflow", "baseline"):
         raise ValueError("strategy must be 'solarflow' or 'baseline'")
@@ -440,6 +514,11 @@ def build_plan(
     if strategy == "baseline":
         assumptions.append(
             "baseline uses the earliest available machine-hour and ignores solar and tariff preferences"
+        )
+    else:
+        assumptions.append(
+            "solarflow picks the block with the lowest estimated grid cost per unit, "
+            "counting solar already used by other machines in that hour"
         )
 
     missing_dates: set[str] = set()
@@ -464,6 +543,14 @@ def build_plan(
     # Extra days let us estimate an earliest finish for infeasible orders.
     horizon_end = max(max_deadline, start) + timedelta(days=30)
     slots = _build_slots(factory, solar_by_date, tariff, start, horizon_end, missing_dates)
+    blocked = _mark_busy(slots, busy)
+    if blocked:
+        assumptions.append(
+            f"{blocked} machine-hour(s) already queued in the controller were kept free"
+        )
+        assumptions.append(
+            "energy totals cover this plan's jobs only; already-queued jobs are not re-counted"
+        )
 
     scheduled_orders = []
     infeasible_orders = []

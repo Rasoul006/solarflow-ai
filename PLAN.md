@@ -15,11 +15,11 @@
 | Track | Green Economy & Energy |
 | Team repo | <https://github.com/Rasoul006/solarflow-ai> |
 | Local path | `~/solarflow-ai` |
-| Snapshot date | **8 December 2026** |
-| Code snapshot commit | **`0dd75f4`** (`main`, scheduler + batch controller + database + agent merged) |
+| Snapshot date | **9 December 2026** |
+| Code snapshot commit | **`4f3d266`** (`main`) + `task/integration-fixes` (not merged) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | Solar module, scheduler, batch controller, database, and agent tool layer merged to `main` (227 checks). Telegram Part 2 next. The live API key is still unavailable; D's live-key smoke test is the only agent blocker. |
+| Current phase | Code complete on `task/integration-fixes` (310 checks). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Left: rotate the leaked Telegram token, merge, phone test of the bot, video, fresh-clone test. |
 
 ---
 
@@ -105,9 +105,9 @@ These are mandatory. A missing item can disqualify the submission.
 |---|---|---|---|
 | 1 | Working prototype, runnable on a laptop | Everyone | Not yet end-to-end |
 | 2 | Source code in the GitHub repository | Everyone | In progress |
-| 3 | `README.md` with setup, keys, run, and demo steps | Member C | Placeholder |
-| 4 | Two-page technical description | Member D | Not started |
-| 5 | Data source statement | Member A | Not started |
+| 3 | `README.md` with setup, keys, run, and demo steps | Member C | Written (`task/integration-fixes`) |
+| 4 | Two-page technical description | Member D | Draft: `docs/TECHNICAL_DESCRIPTION.md` |
+| 5 | Data source statement | Member A | Draft: `docs/DATA_SOURCES.md` (re-check tariff and emission citations) |
 | 6 | Screen recording, **10 minutes maximum** | Member D (lead), Member B (security clip) | Not started |
 
 ### Non-negotiable rules
@@ -135,32 +135,37 @@ Verified locally on 8 December 2026 by running the test scripts.
 | Real solar forecast | **Done** | `src/solar.py`: Open-Meteo call, W/m² → kW, 3-hour cache, zero-output fallback |
 | Solar tests | **Done** | `./venv/bin/python src/test_solar.py` → 10 checks pass |
 | Controller, base routes | **Done** | `GET /config`, `/machines`, `/meter`, `/clock`, `/approvals`, `/history`, `/dashboard` |
-| Controller tests | **Done** | `./venv/bin/python src/test_controller.py` → 59 checks pass on `main` |
+| Controller tests | **Done** | `src/test_controller.py` → 59 checks on `main`, 69 on `task/integration-fixes` (bad clock values → 400, empty plan → 400, constant-time key check) |
 | Dashboard solar sync | **Done** | Auto-calls `POST /solar/sync` on load, clock jump, and reset; manual slider pauses sync until reset |
 | Batch scheduling and queue | **Done** | `POST /schedule` validates the whole plan atomically; per-machine queue executes through `POST /tick`; `GET /schedule` shows it |
 | Manager approval enforcement | **Done** | `X-Manager-Key`, plan-bound single-use approvals, replay → 409, atomic `/schedule` leaves the approval unused on failure |
-| Scheduler / baseline | **Done (code + tests)** | `src/scheduler.py` and `src/test_scheduler.py`; `./venv/bin/python src/test_scheduler.py` → 72 checks pass; data statement and impact write-up still pending |
-| Database | **Done (code + tests)** | `src/database.py`, `src/seed.py`, `src/test_database.py`; `./venv/bin/python src/test_database.py` → 51 checks pass; temp DB only |
-| Real LLM agent | **Tool layer done / key blocked** | `src/agent.py` + `src/test_agent.py` on `main`; `./venv/bin/python src/test_agent.py` → 35 checks pass with a scripted fake client; live-key smoke still pending |
-| Telegram bot | **Prototype with a disqualification risk** | Fake fallback plan in `telegram_bot.py`; claims success even when the controller call fails |
-| README | **Placeholder** | One line |
-| Technical description / data statement / video | **Not started** | — |
+| Scheduler / baseline | **Done (code + tests)** | `src/test_scheduler.py` → 82 checks on `task/integration-fixes`: lowest-grid-cost-per-unit score and `busy` queue hours; data statement and impact write-up still pending |
+| Database | **Done (code + tests)** | `src/database.py`, `src/seed.py`, `src/test_database.py` → 53 checks on `task/integration-fixes` (adds `get_plan_record`); temp DB only |
+| Real LLM agent | **Done; live smoke passed 9 Dec** | `src/test_agent.py` → 40 checks on `task/integration-fixes`, now passing on Windows too; `propose_plan` stores the scheduler's own plan, never numbers typed by the model; live smoke with `claude-haiku-5-5` passed: real tool calls, numbers copied exactly, asks for missing details, plan proposed and queued |
+| Telegram bot | **Done (branch)** | `task/integration-fixes`: fake fallback deleted, real agent, approval card, `/approve` → `/schedule`, honest failure messages, double-click lock; `src/test_telegram.py` → 57 checks. Needs a rotated token for a live run |
+| README | **Written (branch)** | Setup for macOS/Linux and Windows, `.env`, demo run, 403 check, tests, troubleshooting |
+| Technical description / data statement | **Drafts (branch)** | `docs/TECHNICAL_DESCRIPTION.md`, `docs/DATA_SOURCES.md` |
+| Video | **Not started** | Record on final `main` after the token is rotated |
 
 ### Known blockers
 
-1. **`ANTHROPIC_API_KEY` is still a placeholder and no live key is available
-   yet.** The agent tool layer and the scripted no-key test are merged to
+1. ~~**`ANTHROPIC_API_KEY` is still a placeholder.**~~ Resolved 9 December:
+   the live key works and the live smoke test passed. Original note: The agent tool layer and the scripted no-key test are merged to
    `main`; the real LLM cannot run without a key. Do not fake it. Run the
    live-key smoke test as soon as a key exists. If there is no key by
    **9 December**, escalate to the team lead that day.
-2. **The old Telegram token is in Git history.** Rotate it with BotFather
+2. **The old Telegram token is in Git history — and the token in use on
+   9 December is one of the two leaked tokens.** Rotate it with BotFather
    before building the bot. Put the new token only in `.env`. The old token
    must be treated as public.
 3. **The sample orders end on 9 December, but the quick check is 16–17
    December.** Use `src/seed.py` and `POST /reset` to move the demo to the
    correct date. Do not hand-edit dates during the demo.
-4. **No end-to-end path exists yet.** Scheduler → agent → approval → queue →
-   tick has never run together.
+4. **End-to-end without the LLM passed on 9 December** (`task/integration-fixes`):
+   a live controller over HTTP, 8 seeded orders for 2026-12-16, agent tools
+   `run_scheduler` + `propose_plan`, bot `approve_plan` → `/approve` →
+   `/schedule`, 25 jobs queued, a second plan queued around the first, and
+   `/tick` ran every job to completion on time. Only the live LLM step is left.
 
 ### Starting order (7 December)
 
@@ -281,6 +286,10 @@ demo.
 The project uses plain Python test scripts, not pytest (pytest is not
 installed).
 
+**Windows:** use `venv\Scripts\python.exe` instead of `./venv/bin/python`, and
+`venv\Scripts\flask.exe` instead of `./venv/bin/flask`. Set
+`PYTHONIOENCODING=utf-8` if the console cannot print emoji.
+
 ```bash
 cd ~/solarflow-ai
 ./venv/bin/python src/test_solar.py
@@ -288,11 +297,6 @@ cd ~/solarflow-ai
 ./venv/bin/python src/test_scheduler.py
 ./venv/bin/python src/test_database.py
 ./venv/bin/python src/test_agent.py
-```
-
-`test_telegram.py` must pass after Member C's Part 2 lands:
-
-```bash
 ./venv/bin/python src/test_telegram.py
 ```
 
@@ -538,6 +542,7 @@ get_active_orders()                               # list of dicts, status == "ac
 update_order_status(order_id, status)             # explicit update
 create_plan(plan)                                 # inserts JSON, returns plan_id
 get_plan(plan_id)                                 # dict or None
+get_plan_record(plan_id)                          # {plan_id, status, approval_id, error, plan} or None
 set_plan_status(plan_id, status, approval_id=None, error=None)
 log_event(kind, detail)
 ```
@@ -560,7 +565,7 @@ Plan statuses: `pending_approval`, `approved`, `rejected`, `scheduled`,
 ### 7.6 Scheduler API
 
 ```python
-def build_plan(orders, factory, solar_by_date, tariff, now, strategy="solarflow"):
+def build_plan(orders, factory, solar_by_date, tariff, now, strategy="solarflow", busy=None):
     ...
 ```
 
@@ -570,6 +575,9 @@ def build_plan(orders, factory, solar_by_date, tariff, now, strategy="solarflow"
 - `tariff`: dict loaded from `data/tariff.json`.
 - `now`: controller clock as a `datetime`.
 - `strategy`: `"solarflow"` or `"baseline"`.
+- `busy`: optional jobs already queued in the controller
+  (`[{"machine_id", "start_at", "end_at"}, ...]`, from `GET /schedule`). Those
+  machine-hours stay free, so a second plan never overlaps the first.
 
 Scheduling rules:
 
@@ -577,8 +585,10 @@ Scheduling rules:
 - Jobs start on the hour and must not start before `now`.
 - Never overlap two jobs on the same machine.
 - Every unit of every feasible order must be scheduled.
-- `solarflow`: prefer hours with high solar, then low tariff, while meeting
-  deadlines. Sort orders by deadline, then priority.
+- `solarflow`: sort orders by deadline, then priority. For each order pick the
+  free block with the lowest estimated grid cost per unit produced, counting
+  solar already used by other machines in that hour; ties go to less total
+  energy per unit (keeps solar for other orders), then bigger blocks.
 - `baseline`: earliest available machine, machine order M1→M4, no solar or
   tariff preference. It must use the same energy-accounting rules so the
   comparison is fair.
@@ -685,9 +695,9 @@ JSON in section 7.1, for both `solarflow` and `baseline`.
 - [x] Add tests for: two simple orders; long job split across days; zero solar;
       impossible deadline; overlap prevention; baseline differs from solarflow;
       totals add up.
-- [ ] Write the data source statement (see section 11.2).
-- [ ] Compute one baseline-vs-SolarFlow comparison and save the exact command
-      and output for Member D's technical description.
+- [x] Write the data source statement (see section 11.2) — draft in `docs/DATA_SOURCES.md`.
+- [x] Compute one baseline-vs-SolarFlow comparison and save the exact command
+      and output for Member D's technical description (changelog 9 Dec, README, technical description).
 
 #### Acceptance
 
@@ -852,36 +862,36 @@ value
 
 ##### Tasks
 
-- [ ] Delete the fake `ask_agent` fallback completely. If the real agent cannot
+- [x] Delete the fake `ask_agent` fallback completely. If the real agent cannot
       be imported, the bot must fail loudly at startup, not invent a plan.
-- [ ] Call the real agent with `await asyncio.to_thread(ask_agent, user_id, text)`.
-- [ ] Render the reply. If `pending_plan_id` is set, load the plan from the DB
+- [x] Call the real agent with `await asyncio.to_thread(ask_agent, user_id, text)`.
+- [x] Render the reply. If `pending_plan_id` is set, load the plan from the DB
       and show a short approval card:
-  - [ ] orders and machines;
-  - [ ] solar kWh and grid kWh;
-  - [ ] cost in JOD;
-  - [ ] CO₂ in kg;
-  - [ ] on-time/late counts;
-  - [ ] Approve and Reject buttons.
-- [ ] Put `plan_id` in the callback data. **Do not create the approval ID until
+  - [x] orders and machines;
+  - [x] solar kWh and grid kWh;
+  - [x] cost in JOD;
+  - [x] CO₂ in kg;
+  - [x] on-time/late counts;
+  - [x] Approve and Reject buttons.
+- [x] Put `plan_id` in the callback data. **Do not create the approval ID until
       the manager clicks Approve.**
-- [ ] On Approve:
-  - [ ] optionally check `MANAGER_USER_ID`;
-  - [ ] create `approval_id` with `uuid4`;
-  - [ ] call `/approve/<id>` with `X-Manager-Key` and `plan_id`;
-  - [ ] call `/schedule` with the exact plan;
-  - [ ] only then set the DB status to `scheduled`;
-  - [ ] tell the manager the controller's clock and what was queued.
-- [ ] On any failure: set the DB status to `failed`, and say clearly that
+- [x] On Approve:
+  - [x] optionally check `MANAGER_USER_ID`;
+  - [x] create `approval_id` with `uuid4`;
+  - [x] call `/approve/<id>` with `X-Manager-Key` and `plan_id`;
+  - [x] call `/schedule` with the exact plan;
+  - [x] only then set the DB status to `scheduled`;
+  - [x] tell the manager the controller's clock and what was queued.
+- [x] On any failure: set the DB status to `failed`, and say clearly that
       **nothing was started**. Never claim success on a failed HTTP call.
-- [ ] On Reject: set DB status to `rejected`; no controller call.
-- [ ] Use `asyncio.to_thread` for blocking HTTP calls too, so the bot does not
+- [x] On Reject: set DB status to `rejected`; no controller call.
+- [x] Use `asyncio.to_thread` for blocking HTTP calls too, so the bot does not
       freeze.
-- [ ] Write `src/test_telegram.py` with a test double for `ask_agent` and a
+- [x] Write `src/test_telegram.py` with a test double for `ask_agent` and a
       stub HTTP layer. The test inserts a pending plan, simulates Approve,
       and asserts the call order, the key header, and the failure message.
       This test double is test-only; it must not exist in production code.
-- [ ] Write `README.md`: requirements, `.env` keys, seed command, start
+- [x] Write `README.md`: requirements, `.env` keys, seed command, start
       controller, start bot, demo case, troubleshooting, and "simulation"
       labels.
 
@@ -959,8 +969,9 @@ The live key is not available yet. Do not wait and do not fake an LLM response.
   - [x] `get_solar_forecast(date)` — real `solar.py`;
   - [x] `run_scheduler()` — gather active orders, config, forecast for the
         needed dates, tariff; call Member A's `build_plan`;
-  - [x] `propose_plan(plan)` — add `plan_id`, save in DB as
-        `pending_approval`, return the ID;
+  - [x] `propose_plan(strategy)` — take the plan `run_scheduler` just
+        computed, add `plan_id`, save in DB as `pending_approval`, return the
+        ID (the model never passes plan numbers);
   - [x] `create_report(plan_id)` — optional CSV in `reports/`.
 - [x] Return exactly `{"reply": str, "pending_plan_id": str | None}`.
 - [x] On LLM/network/timeout errors, return an honest apology. Never fall back
@@ -971,9 +982,9 @@ The live key is not available yet. Do not wait and do not fake an LLM response.
       tool call → tool result → final answer. Assert the tool executed, the
       numbers came from the tool, and no arithmetic happened in the model
       layer. No live API in tests.
-- [ ] Run the manual smoke commands below with a real key.
+- [x] Run the manual smoke commands below with a real key (9 Dec, `claude-haiku-5-5`).
 - [x] Update `.env.example` with the new variable names (empty values only).
-- [ ] Write the two-page technical description:
+- [x] Write the two-page technical description (draft in `docs/`):
       problem, architecture, tools, approval boundary, data, baseline vs
       SolarFlow, limitations, simulation label.
 - [ ] Lead the video script and recording; keep it under 10 minutes.
@@ -1001,7 +1012,8 @@ cd ~/solarflow-ai
   reply.
 - The live-key smoke test passes before the 10 December end-to-end run.
 - The agent asks for missing quantity/deadline instead of guessing.
-- `propose_plan` saves a pending plan and returns a `PLAN-...` ID.
+- `propose_plan` saves the plan `run_scheduler` computed in the same request
+  (not a plan typed by the model) and returns a `PLAN-...` ID.
 - The agent cannot approve, schedule, or start anything.
 - No hard-coded plan or fake tool output exists anywhere in the runtime path.
 - The technical description is exactly two pages and labels results as a
@@ -1117,14 +1129,15 @@ A deliverable is done only when all of these are true:
 | Sample deadlines are 5–9 Dec | Demo looks late | `seed.py --start 2026-12-16T08:00` + reset clock | C |
 | Controller state is in memory | Restart loses queue/approvals | Reset and seed before every demo; do not restart mid-run | B |
 | Open-Meteo unavailable | Zero solar, weak comparison | Pre-fetch cache; keep fallback; say "fallback" on screen | A |
-| Scheduler solar score can prefer a longer low-power block | More machine-hours and a wasted partial hour; weak comparison | A reviews the score (normalise solar per slot or prefer fewer machine-hours) and adds a fixed-input test | A |
+| ~~Scheduler solar score can prefer a longer low-power block~~ | Fixed on `task/integration-fixes`: score is grid cost per unit, with fixed-input tests | — | A |
 | Stale `data/solarflow.db` from the old schema | Seed crashes with a raw SQLite error | C adds a schema guard; lead archives and reseeds before the demo | C / Lead |
 | Forecast horizon for 16–17 Dec | No real curve | Fetch on the demo day; cache; do not fake values | A |
 | LLM latency or cost | Slow demo, surprise bill | Max tool rounds, timeout, short replies, $5 budget | D |
 | LLM does arithmetic | Wrong claims | Tools return numbers; prompt forbids math; tests assert it | D |
 | Scope creep | Nothing finishes | Cut list in section 9 | Everyone |
 | Merge conflicts | Lost time | Own files only; pull `main` before push | Everyone |
-| `telegram_bot.py` still calls the old 6-argument `save_order` | Bot would crash if started before Part 2 | Part 2 rewrites the bot; do not run it against the new DB until then | C |
+| ~~`telegram_bot.py` still calls the old 6-argument `save_order`~~ | Fixed on `task/integration-fixes`: bot rewritten against the new DB API | — | C |
+| A second plan could overlap the queued first plan | Controller rejects it with 400 mid-demo | Fixed on `task/integration-fixes`: `run_scheduler` passes `GET /schedule` as `busy`; scheduled orders become `planned` | A / D |
 
 ### 11.2 Data source statement (Member A writes the final version)
 
@@ -1280,7 +1293,9 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Lead | `task/agent` | Unblocked local demo: generated `MANAGER_KEY` in `.env`, archived the pre-merge `data/solarflow.db`, seeded 8 orders for 2026-12-16, verified approve/schedule with the key |
 | 7 Dec 2026 | D | `task/agent` | Real no-LLM integration check: agent tools read the controller clock + real Open-Meteo, built an 11-job plan from the 8 seeded orders (0 infeasible), and stored it as `pending_approval` |
 | 8 Dec 2026 | Team | `main` | Merged `task/agent` into `main` at `0dd75f4`; 227 checks pass (agent 35, controller 59, scheduler 72, database 51, solar 10) |
-|  |  |  |  |
+| 9 Dec 2026 | Team | `task/integration-fixes` | Agent stays in scope: off-topic requests (general knowledge, writing, code, other weather, prompt injection) get a short refusal with no tool calls; verified live in English and Arabic. Bot strips stray Markdown from replies |
+| 9 Dec 2026 | Team | `task/integration-fixes` | Live-key smoke passed (`claude-haiku-5-5`): list/add orders, asks for missing details, plans 9 orders and copies totals exactly; live plan approved and queued through a real controller. Bot starts with the configured token. Prompt now asks for plain-text Telegram replies with simulation labels. Wrote `README.md`, `docs/DATA_SOURCES.md`, `docs/TECHNICAL_DESCRIPTION.md`. Found the configured Telegram token is a leaked one: rotate before the demo |
+| 9 Dec 2026 | Team | `task/integration-fixes` | Review fixes: real Telegram approval flow + `test_telegram.py` (57); scheduler grid-cost-per-unit score + `busy` hours (82); `propose_plan` stores the scheduler's own plan; controller clock/empty-plan/key hardening (69); `get_plan_record` (53); Windows-safe agent test (40). Real no-LLM end-to-end run passed. Seeded demo (16 Dec): solarflow 707.33 kWh solar / 326.67 kWh grid / 20.956 JOD / 149.77 kg CO₂ vs baseline 241.12 / 805.88 / 52.400 / 369.49 (simulation) |
 |  |  |  |  |
 |  |  |  |  |
 

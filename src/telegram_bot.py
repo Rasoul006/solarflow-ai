@@ -1,143 +1,335 @@
+"""Telegram UI and human approval flow for SolarFlow AI.
+
+The manager writes in plain language. The real agent (``agent.ask_agent``)
+answers and may propose a plan. The bot shows the plan's Python-computed
+numbers with Approve and Reject buttons.
+
+Only when the manager presses Approve does the bot create an approval ID,
+register it with the controller using ``MANAGER_KEY``, and send the exact
+stored plan to ``POST /schedule``. The agent never sees the key and has no
+tool that approves or schedules.
+
+There is no fallback agent. If the real agent cannot be imported, the bot
+fails at startup instead of inventing a plan.
+
+Run from the project root (needs a real ``.env``)::
+
+    python src/telegram_bot.py
+"""
+
+from __future__ import annotations
+
+import asyncio
 import os
-import time
+import re
+import sys
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
 import requests
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
-    CommandHandler,
-    MessageHandler,
     CallbackQueryHandler,
+    CommandHandler,
     ContextTypes,
+    MessageHandler,
     filters,
 )
-from database import init_db, save_order
 
-# محاولة استيراد الوكيل الحقيقي (agent.py) إذا كان موجوداً
-try:
-    from agent import ask_agent
-except ImportError:
-    # دالة مؤقتة للتجربة فقط لحين إضافة ملف agent.py من الفريق
-    def ask_agent(user_id: int, message: str) -> dict:
-        return {
-            "reply": (
-                f"🤖 (Temporary reply - agent.py not connected yet)\n"
-                f"I received: \"{message}\"\n\n"
-                "📋 Sample Plan:\n"
-                "• Order: ORD-101 (200 units)\n"
-                "• Machine: M1 (10:00 - 14:00)\n"
-                "• Solar: 40 kWh | Grid: 0 kWh | Cost: 0.00 JOD\n\n"
-                "Do you approve?"
-            ),
-            "needs_approval": True,
-            "approval_data": {
-                "order_id": "ORD-101",
-                "machine_id": "M1",
-                "units": 200,
-                "deadline": "Tomorrow 4 PM",
-            },
-        }
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
+import database
+from agent import ask_agent  # No fallback: a missing agent must fail loudly.
 
 load_dotenv()
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-FACTORY_URL = os.getenv("FACTORY_URL", "http://127.0.0.1:5000")
 
-# حفظ الخطط التي تنتظر ضغطة المدير
-PENDING_APPROVALS = {}
+DEFAULT_FACTORY_URL = "http://127.0.0.1:5000"
+HTTP_TIMEOUT = 10.0
+TELEGRAM_LIMIT = 4000  # Telegram allows 4096 characters per message.
+MAX_CARD_LINES = 8
+SIMULATION_LABEL = "Simulation: synthetic factory, real solar forecast and tariff."
 
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "👋 Hi! I'm SolarFlow AI.\n"
-        "Send me any message in plain English (add order, edit order, cancel, or ask about orders)."
-    )
+# One decision at a time, so a double click cannot approve a plan twice.
+DECISION_LOCK = threading.Lock()
 
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """نقل رسالة المدير كما هي إلى الوكيل، وعرض رد الوكيل كما هو"""
-    user_id = update.effective_user.id
-    user_text = update.message.text
+def factory_url() -> str:
+    return os.getenv("FACTORY_URL", DEFAULT_FACTORY_URL).rstrip("/")
 
-    # 1. إرسال الرسالة للوكيل وانتظار رده
-    result = ask_agent(user_id, user_text)
-    reply_text = result.get("reply", "Sorry, I could not process that.")
 
-    # 2. إذا كان الرد عادياً (سؤال، عرض طلبيات، تحية...) -> أرسله فقط
-    if not result.get("needs_approval"):
-        await update.message.reply_text(reply_text)
-        return
+def is_manager(user_id: int) -> bool:
+    """True when MANAGER_USER_ID is unset or matches the Telegram user."""
+    allowed = os.getenv("MANAGER_USER_ID", "").strip()
+    return not allowed or str(user_id) == allowed
 
-    # 3. إذا كان الرد خطة تحتاج موافقة -> أضف زرّي الموافقة والرفض
-    approval_id = f"APR-{int(time.time()) % 10000}"
-    PENDING_APPROVALS[approval_id] = result["approval_data"]
 
-    keyboard = InlineKeyboardMarkup(
+def _short(text: str) -> str:
+    return text if len(text) <= TELEGRAM_LIMIT else text[: TELEGRAM_LIMIT - 1] + "…"
+
+
+def plain_text(text: str) -> str:
+    """Strip Markdown that Telegram would show as raw symbols.
+
+    The agent is asked for plain text, but a model can still slip in
+    ``**bold**`` or ``# headings``. This is a display safety net only.
+    """
+    text = text.replace("**", "").replace("__", "")
+    text = re.sub(r"^\s{0,3}#{1,6}\s+", "", text, flags=re.MULTILINE)
+    return text
+
+
+def _hm(value: str) -> str:
+    """2026-12-16T10:00 -> 12-16 10:00 for compact cards."""
+    return value[5:].replace("T", " ") if isinstance(value, str) else str(value)
+
+
+def format_plan_card(plan_id: str, plan: dict) -> str:
+    """A short approval card. Every number is copied from the stored plan."""
+    totals = plan.get("totals", {})
+    jobs = plan.get("jobs", [])
+    orders = plan.get("orders", [])
+    machines = sorted({job["machine_id"] for job in jobs})
+
+    lines = [
+        f"📋 Plan {plan_id}",
+        f"Orders: {len(orders)} | Jobs: {len(jobs)} | Machines: {', '.join(machines) or '-'}",
+        f"☀️ Solar: {totals.get('solar_kwh', 0)} kWh | 🔌 Grid: {totals.get('grid_kwh', 0)} kWh",
+        f"💰 Cost: {totals.get('cost_jod', 0)} JOD | 🌍 CO₂: {totals.get('co2_kg', 0)} kg",
+        f"⏱ On time: {totals.get('on_time', 0)} | Late: {totals.get('late', 0)}",
+    ]
+
+    if orders:
+        lines.append("")
+        for order in orders[:MAX_CARD_LINES]:
+            lines.append(
+                f"• {order['id']}: {order['units']} units, done {_hm(order['finish_at'])} "
+                f"(deadline {_hm(order['deadline'])})"
+            )
+        if len(orders) > MAX_CARD_LINES:
+            lines.append(f"• … and {len(orders) - MAX_CARD_LINES} more")
+
+    infeasible = plan.get("infeasible", [])
+    if infeasible:
+        lines.append("")
+        lines.append("⚠️ Cannot meet deadline (not in this plan):")
+        for item in infeasible[:MAX_CARD_LINES]:
+            lines.append(f"• {item['order_id']}: {item['reason']}")
+
+    lines.append("")
+    lines.append(SIMULATION_LABEL)
+    return _short("\n".join(lines))
+
+
+def _controller_error(response: Any) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    message = body.get("error") if isinstance(body, dict) else None
+    return f"HTTP {response.status_code}: {message or 'no details'}"
+
+
+def _fail(plan_id: str, reason: str) -> str:
+    database.set_plan_status(plan_id, "failed", error=reason)
+    database.log_event("approval_failed", {"plan_id": plan_id, "reason": reason})
+    return f"⚠️ Plan {plan_id} was NOT scheduled.\nReason: {reason}\nNothing was started."
+
+
+def approve_plan(plan_id: str, http: Any = requests) -> str:
+    """Run the approval contract for one plan and return the manager message.
+
+    1. The plan must exist and still be pending_approval.
+    2. Create an approval ID now, after the manager's click.
+    3. POST /approve/<id> with X-Manager-Key and the plan ID.
+    4. POST /schedule with the approval ID and the exact stored plan.
+    5. Only then mark the plan scheduled and its orders planned.
+
+    Any failure marks the plan failed and says that nothing was started.
+    """
+    with DECISION_LOCK:
+        record = database.get_plan_record(plan_id)
+        if record is None:
+            return f"⚠️ Plan {plan_id} was not found. Nothing was started."
+        if record["status"] != "pending_approval":
+            return f"ℹ️ Plan {plan_id} is already {record['status']}. Nothing new was started."
+
+        key = os.getenv("MANAGER_KEY", "").strip()
+        if not key:
+            return _fail(plan_id, "the bot is missing MANAGER_KEY")
+
+        plan = record["plan"]
+        base = factory_url()
+        approval_id = f"APR-{uuid.uuid4().hex[:12]}"
+
+        try:
+            response = http.post(
+                f"{base}/approve/{approval_id}",
+                json={"plan_id": plan_id},
+                headers={"X-Manager-Key": key},
+                timeout=HTTP_TIMEOUT,
+            )
+        except requests.exceptions.RequestException as error:
+            return _fail(plan_id, f"factory controller unreachable ({type(error).__name__})")
+        if response.status_code != 200:
+            return _fail(plan_id, f"controller refused the approval ({_controller_error(response)})")
+
+        database.set_plan_status(plan_id, "approved", approval_id=approval_id)
+
+        try:
+            response = http.post(
+                f"{base}/schedule",
+                json={"approval_id": approval_id, "plan": plan},
+                timeout=HTTP_TIMEOUT,
+            )
+        except requests.exceptions.RequestException as error:
+            return _fail(plan_id, f"factory controller unreachable ({type(error).__name__})")
+        if response.status_code != 200:
+            return _fail(plan_id, f"controller rejected the plan ({_controller_error(response)})")
+
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        clock = body.get("clock", "unknown") if isinstance(body, dict) else "unknown"
+
+        database.set_plan_status(plan_id, "scheduled")
+        for order in plan.get("orders", []):
+            try:
+                database.update_order_status(order["id"], "planned")
+            except ValueError:
+                pass  # The order is not in the DB; the plan is still queued.
+
+    jobs = plan.get("jobs", [])
+    lines = [
+        f"✅ Plan {plan_id} approved and queued by the factory controller.",
+        f"Approval: {approval_id} | Controller clock: {_hm(clock)}",
+        f"{len(jobs)} job(s) queued:",
+    ]
+    for job in jobs[:MAX_CARD_LINES]:
+        lines.append(
+            f"• {job['machine_id']} {job['order_id']} {job['units']}u "
+            f"{_hm(job['start_at'])}–{job['end_at'][11:]}"
+        )
+    if len(jobs) > MAX_CARD_LINES:
+        lines.append(f"• … and {len(jobs) - MAX_CARD_LINES} more")
+    lines.append("Machines start at their queued times as the simulated clock advances.")
+    return _short("\n".join(lines))
+
+
+def reject_plan(plan_id: str) -> str:
+    """Mark a pending plan rejected. The controller is never called."""
+    with DECISION_LOCK:
+        record = database.get_plan_record(plan_id)
+        if record is None:
+            return f"⚠️ Plan {plan_id} was not found. Nothing was started."
+        if record["status"] != "pending_approval":
+            return f"ℹ️ Plan {plan_id} is already {record['status']}. Nothing changed."
+        database.set_plan_status(plan_id, "rejected")
+    return f"❌ Plan {plan_id} rejected. No machines were started."
+
+
+def decision_keyboard(plan_id: str) -> InlineKeyboardMarkup:
+    # The approval ID does not exist yet; only the plan ID goes in the button.
+    return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("✅ Approve & Start", callback_data=f"approve:{approval_id}"),
-                InlineKeyboardButton("❌ Reject", callback_data=f"reject:{approval_id}"),
+                InlineKeyboardButton("✅ Approve", callback_data=f"approve:{plan_id}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"reject:{plan_id}"),
             ]
         ]
     )
-    await update.message.reply_text(reply_text, reply_markup=keyboard)
 
 
-async def handle_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """معالجة ضغطة المدير على زر الموافقة أو الرفض"""
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "👋 Hi! I'm SolarFlow AI.\n"
+        "Ask me in plain English, for example:\n"
+        "• What orders are active?\n"
+        "• Add order ORD-20: 300 units by 2026-12-17T16:00, priority 1\n"
+        "• Plan all active orders\n\n"
+        "I only propose plans. Nothing starts until you press Approve.\n"
+        + SIMULATION_LABEL
+    )
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Send the manager's text to the real agent and show its answer."""
+    user_id = update.effective_user.id
+    text = update.message.text or ""
+
+    try:
+        result = await asyncio.to_thread(ask_agent, user_id, text)
+    except Exception as error:  # Configuration errors such as a missing key.
+        await update.message.reply_text(
+            f"⚠️ The agent could not run ({type(error).__name__}: {error}). "
+            "Nothing was scheduled."
+        )
+        return
+
+    await update.message.reply_text(_short(plain_text(result.get("reply") or "(no reply)")))
+
+    plan_id = result.get("pending_plan_id")
+    if not plan_id:
+        return
+    plan = await asyncio.to_thread(database.get_plan, plan_id)
+    if plan is None:
+        await update.message.reply_text(
+            f"⚠️ Plan {plan_id} could not be loaded. Nothing was scheduled."
+        )
+        return
+    await update.message.reply_text(
+        format_plan_card(plan_id, plan),
+        reply_markup=decision_keyboard(plan_id),
+    )
+
+
+async def handle_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle the Approve or Reject button."""
     query = update.callback_query
     await query.answer()
 
-    action, approval_id = query.data.split(":", 1)
-    job = PENDING_APPROVALS.pop(approval_id, None)
-
-    if not job:
-        await query.edit_message_text("⚠️ This request has expired or was already handled.")
+    action, _, plan_id = (query.data or "").partition(":")
+    if action not in ("approve", "reject") or not plan_id:
+        await query.edit_message_text("⚠️ Unknown button. Nothing was started.")
         return
 
-    if action == "reject":
-        save_order(job["order_id"], job["units"], job["deadline"], job["machine_id"], "rejected", approval_id)
-        await query.edit_message_text(f"❌ Plan Rejected ({approval_id}). No machines were started.")
+    if not is_manager(update.effective_user.id):
+        await query.edit_message_text(
+            "⛔ Only the factory manager can approve or reject plans. Nothing was started."
+        )
         return
 
     if action == "approve":
-        save_order(job["order_id"], job["units"], job["deadline"], job["machine_id"], "approved", approval_id)
-        try:
-            requests.post(f"{FACTORY_URL}/approve/{approval_id}", timeout=5).raise_for_status()
-            requests.post(
-                f"{FACTORY_URL}/machines/{job['machine_id']}/start",
-                json={
-                    "approval_id": approval_id,
-                    "order_id": job["order_id"],
-                    "units": job["units"],
-                },
-                timeout=5,
-            ).raise_for_status()
-
-            await query.edit_message_text(
-                f"✅ Approved & Started!\n"
-                f"Order: {job['order_id']} | Machine: {job['machine_id']} | Approval: {approval_id}"
-            )
-        except requests.exceptions.RequestException:
-            await query.edit_message_text(
-                f"✅ Approved & Saved ({job['order_id']}).\n"
-                "⚠️ Factory controller is offline, so the start command was not sent."
-            )
+        outcome = await asyncio.to_thread(approve_plan, plan_id)
+    else:
+        outcome = await asyncio.to_thread(reject_plan, plan_id)
+    await query.edit_message_text(outcome)
 
 
-def main():
-    if not TOKEN:
-        raise ValueError("Missing TELEGRAM_BOT_TOKEN in .env")
-
-    init_db()
-    app = Application.builder().token(TOKEN).build()
-
+def build_application(token: str) -> Application:
+    app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(CallbackQueryHandler(handle_decision))
+    return app
 
-    print("Bot is running...")
-    app.run_polling()
+
+def main() -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("Missing TELEGRAM_BOT_TOKEN in .env")
+    if not os.getenv("MANAGER_KEY", "").strip():
+        raise SystemExit("Missing MANAGER_KEY in .env; approvals cannot be enforced")
+
+    database.init_db()
+    print("SolarFlow bot is running. Press Ctrl+C to stop.")
+    build_application(token).run_polling()
 
 
 if __name__ == "__main__":

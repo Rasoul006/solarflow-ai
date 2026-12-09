@@ -379,6 +379,117 @@ def test_empty_orders() -> None:
     check("empty plan still explains assumptions", len(plan["assumptions"]) > 0)
 
 
+def test_busy_hours_are_kept_free() -> None:
+    order = {
+        "id": "SECOND",
+        "units": 100,
+        "deadline": "2026-12-07T18:00",
+        "priority": 1,
+    }
+    busy = [
+        {
+            "machine_id": "M1",
+            "order_id": "FIRST",
+            "start_at": "2026-12-07T11:00",
+            "end_at": "2026-12-07T14:00",
+        }
+    ]
+    plan = build_plan(
+        [order],
+        FACTORY_ONE_MACHINE,
+        solar_map("2026-12-07"),
+        TARIFF,
+        NOW,
+        "solarflow",
+        busy=busy,
+    )
+
+    check("order is scheduled around the queue", scheduled_units(plan, "SECOND") == 100, plan)
+    busy_start = parse("2026-12-07T11:00")
+    busy_end = parse("2026-12-07T14:00")
+    check(
+        "no job overlaps an already-queued job",
+        all(
+            parse(job["end_at"]) <= busy_start or parse(job["start_at"]) >= busy_end
+            for job in plan["jobs"]
+        ),
+        plan["jobs"],
+    )
+    check(
+        "busy hours are declared in assumptions",
+        any("already queued" in line for line in plan["assumptions"]),
+        plan["assumptions"],
+    )
+
+    whole_day = [
+        {
+            "machine_id": "M1",
+            "order_id": "FIRST",
+            "start_at": "2026-12-07T06:00",
+            "end_at": "2026-12-07T20:00",
+        }
+    ]
+    plan = build_plan(
+        [order],
+        FACTORY_ONE_MACHINE,
+        solar_map("2026-12-07"),
+        TARIFF,
+        NOW,
+        "solarflow",
+        busy=whole_day,
+    )
+    check("a fully busy day makes the order infeasible", plan["jobs"] == [], plan["jobs"])
+    check(
+        "the infeasible order is reported",
+        [item["order_id"] for item in plan["infeasible"]] == ["SECOND"],
+        plan["infeasible"],
+    )
+
+
+def test_score_prefers_fewer_machine_hours() -> None:
+    # SLOW is listed first and draws the same power for one fifth of the
+    # output. Covering 50 units on it uses five sunny hours of solar; M1
+    # needs one. Both are grid-free, so the planner must keep the extra
+    # solar for other orders and pick M1.
+    factory = {
+        "work_hours": {"start": 6, "end": 20},
+        "solar": {"peak_kw": 80, "loss_factor": 0.8},
+        "machines": [
+            {"id": "SLOW", "power_kw": 10, "units_per_hour": 10},
+            {"id": "M1", "power_kw": 10, "units_per_hour": 50},
+        ],
+    }
+    order = {"id": "SMALL", "units": 50, "deadline": "2026-12-07T18:00", "priority": 1}
+    plan = build_plan([order], factory, solar_map("2026-12-07"), TARIFF, NOW, "solarflow")
+
+    check("small order runs on the efficient machine", [job["machine_id"] for job in plan["jobs"]] == ["M1"], plan["jobs"])
+    check("small order uses one machine-hour", plan["jobs"][0]["end_at"] == "2026-12-07T12:00", plan["jobs"])
+    check("small order is grid-free", plan["totals"]["grid_kwh"] == 0.0, plan["totals"])
+
+
+def test_score_counts_solar_already_used() -> None:
+    # 10 kW of sun from 11:00 to 15:00 covers one 10 kW machine. Two orders
+    # should not stack in the same sunny hour when another sunny hour is free.
+    factory = {
+        "work_hours": {"start": 6, "end": 20},
+        "solar": {"peak_kw": 80, "loss_factor": 0.8},
+        "machines": [
+            {"id": "M1", "power_kw": 10, "units_per_hour": 50},
+            {"id": "M2", "power_kw": 10, "units_per_hour": 50},
+        ],
+    }
+    orders = [
+        {"id": "A", "units": 50, "deadline": "2026-12-07T18:00", "priority": 1},
+        {"id": "B", "units": 50, "deadline": "2026-12-07T18:00", "priority": 2},
+    ]
+    plan = build_plan(
+        orders, factory, solar_map("2026-12-07", midday_kw=10.0), TARIFF, NOW, "solarflow"
+    )
+    starts = sorted(job["start_at"] for job in plan["jobs"])
+    check("two small orders run in different sunny hours", len(set(starts)) == 2, plan["jobs"])
+    check("both orders are grid-free", plan["totals"]["grid_kwh"] == 0.0, plan["totals"])
+
+
 def main() -> None:
     test_contract_and_solar_preference()
     test_baseline_starts_earliest()
@@ -388,6 +499,9 @@ def main() -> None:
     test_zero_solar_still_schedules()
     test_missing_solar_is_declared()
     test_empty_orders()
+    test_busy_hours_are_kept_free()
+    test_score_prefers_fewer_machine_hours()
+    test_score_counts_solar_already_used()
     print("\nAll scheduler tests passed.")
 
 
