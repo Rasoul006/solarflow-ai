@@ -16,10 +16,10 @@
 | Team repo | <https://github.com/Rasoul006/solarflow-ai> |
 | Local path | `~/solarflow-ai` |
 | Snapshot date | **9 December 2026** |
-| Code snapshot commit | **`652983b`** (`main`, integration fixes merged) |
+| Code snapshot commit | **`95df218`** (`main`, integration fixes + order edits merged) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | Code complete on `main` (312 checks). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Telegram token rotated. Left: revoke the second leaked token (@SolarFlowAI_Bot), phone test of the bot, check data citations, video, fresh-clone test. |
+| Current phase | Code complete on `main` (343 checks). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Telegram token rotated. Left: revoke the second leaked token (@SolarFlowAI_Bot), phone test of the bot, check data citations, video, fresh-clone test. |
 
 ---
 
@@ -1295,6 +1295,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Lead | `task/agent` | Unblocked local demo: generated `MANAGER_KEY` in `.env`, archived the pre-merge `data/solarflow.db`, seeded 8 orders for 2026-12-16, verified approve/schedule with the key |
 | 7 Dec 2026 | D | `task/agent` | Real no-LLM integration check: agent tools read the controller clock + real Open-Meteo, built an 11-job plan from the 8 seeded orders (0 infeasible), and stored it as `pending_approval` |
 | 8 Dec 2026 | Team | `main` | Merged `task/agent` into `main` at `0dd75f4`; 227 checks pass (agent 35, controller 59, scheduler 72, database 51, solar 10) |
+| 9 Dec 2026 | Team | `main` | Merged `task/order-edits` into `main` at `95df218`; 343 checks pass (scheduler 82, controller 69, database 62, agent 62, telegram 69, solar 9) |
 | 9 Dec 2026 | Team | `task/order-edits` | Agent tools `update_order` and `cancel_order` (active orders only, every edit logged with old/new values) + `database.update_order`; bot refuses a plan whose orders changed after it was made; forecast failure is retried once, then shown as a warning in the plan, card, and reply instead of silent zeros. Verified live in Arabic and English (relative dates use the simulated clock). Checks: database 62, agent 62, telegram 69 |
 | 9 Dec 2026 | Team | `main` | Merged `task/integration-fixes` into `main` at `652983b`; 312 checks pass (scheduler 82, controller 69, database 53, agent 41, telegram 58, solar 9). @SolarFlow_AI_bot token rotated |
 | 9 Dec 2026 | Team | `task/integration-fixes` | Agent stays in scope: off-topic requests (general knowledge, writing, code, other weather, prompt injection) get a short refusal with no tool calls; verified live in English and Arabic. Bot strips stray Markdown from replies |
