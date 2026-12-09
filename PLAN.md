@@ -544,6 +544,7 @@ update_order_status(order_id, status)             # explicit update
 create_plan(plan)                                 # inserts JSON, returns plan_id
 get_plan(plan_id)                                 # dict or None
 get_plan_record(plan_id)                          # {plan_id, status, approval_id, error, plan} or None
+update_order(order_id, units=None, deadline=None, priority=None)  # active orders only; logs old/new
 set_plan_status(plan_id, status, approval_id=None, error=None)
 log_event(kind, detail)
 ```
@@ -1294,6 +1295,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Lead | `task/agent` | Unblocked local demo: generated `MANAGER_KEY` in `.env`, archived the pre-merge `data/solarflow.db`, seeded 8 orders for 2026-12-16, verified approve/schedule with the key |
 | 7 Dec 2026 | D | `task/agent` | Real no-LLM integration check: agent tools read the controller clock + real Open-Meteo, built an 11-job plan from the 8 seeded orders (0 infeasible), and stored it as `pending_approval` |
 | 8 Dec 2026 | Team | `main` | Merged `task/agent` into `main` at `0dd75f4`; 227 checks pass (agent 35, controller 59, scheduler 72, database 51, solar 10) |
+| 9 Dec 2026 | Team | `task/order-edits` | Agent tools `update_order` and `cancel_order` (active orders only, every edit logged with old/new values) + `database.update_order`; bot refuses a plan whose orders changed after it was made; forecast failure is retried once, then shown as a warning in the plan, card, and reply instead of silent zeros. Verified live in Arabic and English (relative dates use the simulated clock). Checks: database 62, agent 62, telegram 69 |
 | 9 Dec 2026 | Team | `main` | Merged `task/integration-fixes` into `main` at `652983b`; 312 checks pass (scheduler 82, controller 69, database 53, agent 41, telegram 58, solar 9). @SolarFlow_AI_bot token rotated |
 | 9 Dec 2026 | Team | `task/integration-fixes` | Agent stays in scope: off-topic requests (general knowledge, writing, code, other weather, prompt injection) get a short refusal with no tool calls; verified live in English and Arabic. Bot strips stray Markdown from replies |
 | 9 Dec 2026 | Team | `task/integration-fixes` | Live-key smoke passed (`claude-haiku-5-5`): list/add orders, asks for missing details, plans 9 orders and copies totals exactly; live plan approved and queued through a real controller. Bot starts with the configured token. Prompt now asks for plain-text Telegram replies with simulation labels. Wrote `README.md`, `docs/DATA_SOURCES.md`, `docs/TECHNICAL_DESCRIPTION.md`. Found the configured Telegram token is a leaked one: rotate before the demo |

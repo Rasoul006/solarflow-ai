@@ -26,7 +26,8 @@ RoboCraft 2.0.0 · Green Economy & Energy track.
 3. The scheduler places every job inside work hours (06:00–20:00), never
    overlaps a machine, meets deadlines, and picks the hours with the lowest
    grid cost per unit produced.
-4. The bot shows a plan card: solar kWh, grid kWh, cost (JOD), CO₂ (kg), and
+4. The bot shows a plan card (with a warning if the real forecast was
+   unavailable for a date, which then counts as zero solar): solar kWh, grid kWh, cost (JOD), CO₂ (kg), and
    on-time/late counts. All numbers are computed by Python.
 5. The manager presses **Approve**. Only then does the bot create an approval
    and send the exact plan to the controller, which queues the jobs.
@@ -143,7 +144,9 @@ Then in Telegram:
 5. Compare with the baseline: send `Run the baseline plan for comparison`.
 
 Other things to try: `What orders are active?`,
-`Add order ORD-20: 300 units by 2026-12-17T16:00, priority 1`.
+`Add order ORD-20: 300 units by 2026-12-17T16:00, priority 1`,
+`ORD-3 should be 1200 units`, `Cancel ORD-6`. Only orders that are not yet
+queued can be changed; a plan made before a change can no longer be approved.
 The bot answers only questions about the factory, energy, and plans; it
 politely declines unrelated requests.
 

@@ -176,6 +176,8 @@ def main() -> None:
         {
             "list_orders",
             "add_order",
+            "update_order",
+            "cancel_order",
             "get_factory_config",
             "get_clock",
             "get_solar_forecast",
@@ -333,6 +335,59 @@ def main() -> None:
         )
         check("duplicate orders are rejected", "already exists" in duplicate.get("error", ""), duplicate)
 
+    # 6b. update_order and cancel_order change only active orders.
+    with temp_db():
+        context = make_context()
+        database.save_order("ORD-1", 100, "2026-12-16T18:00", 1)
+        database.save_order("ORD-2", 200, "2026-12-17T18:00", 2)
+
+        result = run_tool("update_order", {"order_id": "ORD-1", "units": 150}, context)
+        check("update_order reports the change", result.get("updated") is True, result)
+        check(
+            "update_order shows before and after",
+            result["before"] == {"units": 100} and result["after"] == {"units": 150},
+            result,
+        )
+        check("update_order saves the change", database.get_order("ORD-1")["units"] == 150)
+
+        result = run_tool(
+            "update_order",
+            {"order_id": "ORD-1", "deadline": "2026-12-17T09:00:00", "priority": 3},
+            context,
+        )
+        stored = database.get_order("ORD-1")
+        check(
+            "update_order normalises the deadline and sets priority",
+            stored["deadline"] == "2026-12-17T09:00" and stored["priority"] == 3,
+            stored,
+        )
+
+        for label, arguments, expected in (
+            ("no fields", {"order_id": "ORD-1"}, "nothing to change"),
+            ("float units", {"order_id": "ORD-1", "units": 1.5}, "positive integer"),
+            ("bad deadline", {"order_id": "ORD-1", "deadline": "tomorrow"}, "deadline"),
+            ("unknown order", {"order_id": "ORD-404", "units": 5}, "unknown order"),
+        ):
+            result = run_tool("update_order", arguments, context)
+            check(f"update_order rejects {label}", expected in result.get("error", ""), result)
+
+        result = run_tool("cancel_order", {"order_id": "ORD-2"}, context)
+        check("cancel_order cancels an active order", result.get("cancelled") is True, result)
+        check(
+            "a cancelled order leaves the active list",
+            [order["id"] for order in database.get_active_orders()] == ["ORD-1"],
+        )
+        result = run_tool("cancel_order", {"order_id": "ORD-2"}, context)
+        check("an order cannot be cancelled twice", "only active" in result.get("error", ""), result)
+        result = run_tool("update_order", {"order_id": "ORD-2", "units": 5}, context)
+        check("a cancelled order cannot be edited", "only active" in result.get("error", ""), result)
+
+        database.update_order_status("ORD-1", "planned")
+        result = run_tool("cancel_order", {"order_id": "ORD-1"}, context)
+        check("a planned order cannot be cancelled from chat", "only active" in result.get("error", ""), result)
+        result = run_tool("cancel_order", {"order_id": "ORD-404"}, context)
+        check("cancel_order rejects an unknown order", "unknown order" in result.get("error", ""), result)
+
     # 7. get_solar_forecast returns the injected real-forecast shape.
     forecast = run_tool(
         "get_solar_forecast", {"date": "2026-12-16"}, make_context()
@@ -351,6 +406,51 @@ def main() -> None:
         check("run_scheduler returns jobs", bool(plan.get("jobs")), plan)
         check("the order is in the plan", plan["orders"][0]["id"] == "ORD-1", plan.get("orders"))
         check("energy totals are computed", plan["totals"]["grid_kwh"] > 0, plan.get("totals"))
+
+    # 8b. A failed forecast is retried once, then declared, never hidden.
+    def fallback_curve(date_str, peak_kw=80.0, loss_factor=0.8, force_refresh=False):
+        attempts.append(force_refresh)
+        curve = solar.SolarCurve(
+            [{"time": f"{date_str}T{hour:02d}:00", "solar_kw": 0.0} for hour in range(24)]
+        )
+        curve.source = "fallback"
+        return curve
+
+    def flaky_curve(date_str, peak_kw=80.0, loss_factor=0.8, force_refresh=False):
+        attempts.append(force_refresh)
+        if not force_refresh:
+            curve = zero_curve(date_str, peak_kw, loss_factor)
+            curve.source = "fallback"
+            return curve
+        return make_curve(date_str, peak_kw, loss_factor)
+
+    with temp_db():
+        database.save_order("ORD-1", 50, "2026-12-16T18:00", 1)
+
+        attempts = []
+        plan = run_tool("run_scheduler", {}, make_context(solar_curve=flaky_curve))
+        check("a failed forecast is retried with a fresh request", attempts == [False, True], attempts)
+        check("a successful retry gives no warning", "solar_warning" not in plan, plan.get("solar_warning"))
+        check("a successful retry uses the real curve", plan["totals"]["solar_kwh"] > 0, plan["totals"])
+
+        attempts = []
+        plan = run_tool("run_scheduler", {}, make_context(solar_curve=fallback_curve))
+        check("a forecast that keeps failing is tried twice", attempts == [False, True], attempts)
+        check(
+            "the plan warns that the forecast was unavailable",
+            "2026-12-16" in plan.get("solar_warning", ""),
+            plan.get("solar_warning"),
+        )
+        check(
+            "the plan records each date's forecast source",
+            plan["solar_sources"] == {"2026-12-16": "fallback"},
+            plan.get("solar_sources"),
+        )
+        check(
+            "the scheduler's assumptions name the missing date",
+            any("2026-12-16" in line and "missing" in line for line in plan["assumptions"]),
+            plan["assumptions"],
+        )
 
     # 9. propose_plan stores the plan run_scheduler computed, never numbers
     #    typed by the model.

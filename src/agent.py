@@ -71,6 +71,15 @@ Rules you must follow:
   costs, or CO2 numbers.
 - Never do arithmetic yourself. Copy numbers exactly from tool results.
 - Use get_clock for the simulated time and list_orders for the active orders.
+- When the manager wants to change an order (quantity, deadline, or
+  priority), call update_order with only the fields that change. When the
+  manager wants to drop an order, call cancel_order. If it is unclear which
+  order is meant, call list_orders and ask. Afterwards, say exactly what
+  changed, copied from the tool result, and that any plan proposed earlier
+  must be made again.
+- Only active orders can be changed or cancelled. An order that is already
+  planned is queued in the factory; explain that it cannot be changed from
+  the chat in this prototype.
 - To make a plan, call run_scheduler (strategy "solarflow" unless the manager
   asks for the baseline). Then call propose_plan with the same strategy. The
   tool stores the plan that run_scheduler computed and adds the plan ID; you
@@ -78,6 +87,8 @@ Rules you must follow:
 - After propose_plan, reply with the plan ID and the key totals copied from the
   tool result: solar kWh, grid kWh, cost in JOD, CO2 in kg, and on-time/late.
 - If run_scheduler lists infeasible orders, mention them and the reason.
+- If the plan has a solar_warning, tell the manager plainly that the real
+  forecast was unavailable for those dates and they count as zero solar.
 - You may propose a plan. You cannot approve it, schedule it, or start a
   machine. The manager approves in Telegram. Never claim that anything was
   approved or started.
@@ -120,6 +131,45 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
             },
             "required": ["order_id", "units", "deadline", "priority"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "update_order",
+        "description": (
+            "Change an active order's units, deadline, or priority. Give only "
+            "the fields that change. Planned, done, or cancelled orders cannot change."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string", "description": "The order to change."},
+                "units": {"type": "integer", "description": "New positive unit count."},
+                "deadline": {
+                    "type": "string",
+                    "description": "New local deadline, for example 2026-12-18T17:00.",
+                },
+                "priority": {
+                    "type": "integer",
+                    "description": "New positive priority; 1 is the highest.",
+                },
+            },
+            "required": ["order_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cancel_order",
+        "description": (
+            "Cancel an active order so it is no longer planned. Planned orders "
+            "are already queued in the factory and cannot be cancelled here."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string", "description": "The order to cancel."}
+            },
+            "required": ["order_id"],
             "additionalProperties": False,
         },
     },
@@ -320,6 +370,42 @@ def tool_add_order(arguments: dict, context: AgentContext) -> dict:
     return {"saved": True, "order": database.get_order(order_id)}
 
 
+def tool_update_order(arguments: dict, context: AgentContext) -> dict:
+    order_id = _order_id(arguments.get("order_id"))
+    changes: dict[str, Any] = {}
+    if arguments.get("units") is not None:
+        changes["units"] = _positive_int(arguments["units"], "units")
+    if arguments.get("deadline") is not None:
+        changes["deadline"] = _deadline(arguments["deadline"])
+    if arguments.get("priority") is not None:
+        changes["priority"] = _positive_int(arguments["priority"], "priority")
+    if not changes:
+        raise ValueError("nothing to change: give units, deadline, or priority")
+
+    before = database.get_order(order_id)
+    after = database.update_order(order_id, **changes)
+    return {
+        "updated": True,
+        "order_id": order_id,
+        "before": {field: before[field] for field in changes},
+        "after": {field: after[field] for field in changes},
+        "order": after,
+    }
+
+
+def tool_cancel_order(arguments: dict, context: AgentContext) -> dict:
+    order_id = _order_id(arguments.get("order_id"))
+    order = database.get_order(order_id)
+    if order is None:
+        raise ValueError(f"unknown order: {order_id}")
+    if order["status"] != "active":
+        raise ValueError(
+            f"order {order_id} is {order['status']}; only active orders can be cancelled"
+        )
+    database.update_order_status(order_id, "cancelled")
+    return {"cancelled": True, "order": database.get_order(order_id)}
+
+
 def tool_get_factory_config(arguments: dict, context: AgentContext) -> dict:
     return {"factory": context.get_json(f"{context.factory_url}/config")}
 
@@ -361,14 +447,25 @@ def _solar_by_date(
     loss_factor = float(solar_config.get("loss_factor", 0.8))
 
     curves: dict[str, list] = {}
+    sources: dict[str, str] = {}
     day = now.date()
     while day <= last_date:
         date_str = day.isoformat()
-        curves[date_str] = list(
-            context.solar_curve(date_str, peak_kw=peak_kw, loss_factor=loss_factor)
-        )
+        curve = context.solar_curve(date_str, peak_kw=peak_kw, loss_factor=loss_factor)
+        if getattr(curve, "source", "") == "fallback":
+            # One retry rides out a short network problem.
+            curve = context.solar_curve(
+                date_str, peak_kw=peak_kw, loss_factor=loss_factor, force_refresh=True
+            )
+        source = getattr(curve, "source", "unknown")
+        sources[date_str] = source
+        if source != "fallback":
+            curves[date_str] = list(curve)
+        # A fallback curve is left out on purpose: the scheduler then treats
+        # the date as zero solar AND says so in the plan's assumptions,
+        # instead of presenting the zeros as a real forecast.
         day += timedelta(days=1)
-    return curves
+    return curves, sources
 
 
 def tool_run_scheduler(arguments: dict, context: AgentContext) -> dict:
@@ -381,7 +478,7 @@ def tool_run_scheduler(arguments: dict, context: AgentContext) -> dict:
     if not orders:
         return {"error": "There are no active orders to schedule."}
 
-    solar_by_date = _solar_by_date(orders, now, factory, context)
+    solar_by_date, solar_sources = _solar_by_date(orders, now, factory, context)
     plan = scheduler.build_plan(
         orders,
         factory,
@@ -391,6 +488,13 @@ def tool_run_scheduler(arguments: dict, context: AgentContext) -> dict:
         strategy,
         busy=_busy_jobs(context),
     )
+    plan["solar_sources"] = solar_sources
+    unavailable = sorted(day for day, source in solar_sources.items() if source == "fallback")
+    if unavailable:
+        plan["solar_warning"] = (
+            "The real solar forecast could not be fetched for "
+            f"{', '.join(unavailable)}; those dates count as zero solar."
+        )
     context.last_plans[strategy] = copy.deepcopy(plan)
     return plan
 
@@ -487,6 +591,8 @@ def tool_create_report(arguments: dict, context: AgentContext) -> dict:
 TOOL_HANDLERS: dict[str, Callable[[dict, AgentContext], dict]] = {
     "list_orders": tool_list_orders,
     "add_order": tool_add_order,
+    "update_order": tool_update_order,
+    "cancel_order": tool_cancel_order,
     "get_factory_config": tool_get_factory_config,
     "get_clock": tool_get_clock,
     "get_solar_forecast": tool_get_solar_forecast,

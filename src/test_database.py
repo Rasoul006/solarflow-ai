@@ -149,6 +149,60 @@ def main() -> None:
                 ),
             )
 
+            # --- Editing an order ----------------------------------------
+            updated = database.update_order("ORD-B", units=250, priority=2)
+            check(
+                "update_order changes units and priority",
+                updated["units"] == 250 and updated["priority"] == 2,
+                updated,
+            )
+            check(
+                "update_order keeps fields that were not given",
+                updated["deadline"] == "2026-12-17T18:00" and updated["status"] == "active",
+                updated,
+            )
+            database.update_order("ORD-B", deadline="2026-12-18T12:00")
+            check(
+                "update_order changes the deadline",
+                database.get_order("ORD-B")["deadline"] == "2026-12-18T12:00",
+            )
+            check(
+                "update_order needs at least one change",
+                "nothing to change" in error_message(lambda: database.update_order("ORD-B")),
+            )
+            check(
+                "update_order rejects bad units",
+                "positive" in error_message(lambda: database.update_order("ORD-B", units=0)),
+            )
+            check(
+                "update_order rejects a bad deadline",
+                "deadline" in error_message(lambda: database.update_order("ORD-B", deadline="soon")),
+            )
+            check(
+                "update_order rejects an unknown order",
+                "unknown order" in error_message(lambda: database.update_order("NOPE", units=5)),
+            )
+            check(
+                "update_order refuses orders that are not active",
+                "only active" in error_message(lambda: database.update_order("ORD-C", units=5)),
+            )
+            edit_events = [
+                json.loads(row["detail"])
+                for row in query(
+                    db_path,
+                    "SELECT detail FROM events WHERE kind = 'order_updated' ORDER BY id",
+                )
+            ]
+            check(
+                "every edit is logged with old and new values",
+                edit_events[0] == {
+                    "order_id": "ORD-B",
+                    "from": {"units": 200, "priority": 1},
+                    "to": {"units": 250, "priority": 2},
+                },
+                edit_events,
+            )
+
             order_events = query(
                 db_path,
                 "SELECT detail FROM events WHERE kind = 'order_status' ORDER BY id",
