@@ -16,10 +16,10 @@
 | Team repo | <https://github.com/Rasoul006/solarflow-ai> |
 | Local path | `~/solarflow-ai` |
 | Snapshot date | **9 December 2026** |
-| Code snapshot commit | **`4f3d266`** (`main`) + `task/integration-fixes` (not merged) |
+| Code snapshot commit | **`652983b`** (`main`, integration fixes merged) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | Code complete on `task/integration-fixes` (310 checks). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Left: rotate the leaked Telegram token, merge, phone test of the bot, video, fresh-clone test. |
+| Current phase | Code complete on `main` (312 checks). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Telegram token rotated. Left: revoke the second leaked token (@SolarFlowAI_Bot), phone test of the bot, check data citations, video, fresh-clone test. |
 
 ---
 
@@ -154,8 +154,9 @@ Verified locally on 8 December 2026 by running the test scripts.
    `main`; the real LLM cannot run without a key. Do not fake it. Run the
    live-key smoke test as soon as a key exists. If there is no key by
    **9 December**, escalate to the team lead that day.
-2. **The old Telegram token is in Git history — and the token in use on
-   9 December is one of the two leaked tokens.** Rotate it with BotFather
+2. **Telegram tokens in Git history.** The @SolarFlow_AI_bot token was
+   rotated on 9 December (old one verified dead). The second leaked token, for
+   the older bot @SolarFlowAI_Bot, still works: revoke it or delete that bot. Rotate it with BotFather
    before building the bot. Put the new token only in `.env`. The old token
    must be treated as public.
 3. **The sample orders end on 9 December, but the quick check is 16–17
@@ -1029,7 +1030,7 @@ cd ~/solarflow-ai
 2. **Member C `task/database`** — independent, merge when tests pass.
 3. **Member B `task/batch-controller`** — merged 7 December at `0f698e7`.
 4. **Member D `task/agent`** — merged 8 December at `0dd75f4`; needs scheduler + database + controller.
-5. **Member C `task/telegram`** — needs the agent contract and B's endpoints.
+5. **`task/integration-fixes`** (Telegram flow, review fixes, docs) — merged 9 December at `652983b`.
 6. **Docs/video branch** — final numbers only, after the full run.
 
 Do not merge your own branch. Push it and tell the team lead. The team lead
@@ -1293,6 +1294,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Lead | `task/agent` | Unblocked local demo: generated `MANAGER_KEY` in `.env`, archived the pre-merge `data/solarflow.db`, seeded 8 orders for 2026-12-16, verified approve/schedule with the key |
 | 7 Dec 2026 | D | `task/agent` | Real no-LLM integration check: agent tools read the controller clock + real Open-Meteo, built an 11-job plan from the 8 seeded orders (0 infeasible), and stored it as `pending_approval` |
 | 8 Dec 2026 | Team | `main` | Merged `task/agent` into `main` at `0dd75f4`; 227 checks pass (agent 35, controller 59, scheduler 72, database 51, solar 10) |
+| 9 Dec 2026 | Team | `main` | Merged `task/integration-fixes` into `main` at `652983b`; 312 checks pass (scheduler 82, controller 69, database 53, agent 41, telegram 58, solar 9). @SolarFlow_AI_bot token rotated |
 | 9 Dec 2026 | Team | `task/integration-fixes` | Agent stays in scope: off-topic requests (general knowledge, writing, code, other weather, prompt injection) get a short refusal with no tool calls; verified live in English and Arabic. Bot strips stray Markdown from replies |
 | 9 Dec 2026 | Team | `task/integration-fixes` | Live-key smoke passed (`claude-haiku-5-5`): list/add orders, asks for missing details, plans 9 orders and copies totals exactly; live plan approved and queued through a real controller. Bot starts with the configured token. Prompt now asks for plain-text Telegram replies with simulation labels. Wrote `README.md`, `docs/DATA_SOURCES.md`, `docs/TECHNICAL_DESCRIPTION.md`. Found the configured Telegram token is a leaked one: rotate before the demo |
 | 9 Dec 2026 | Team | `task/integration-fixes` | Review fixes: real Telegram approval flow + `test_telegram.py` (57); scheduler grid-cost-per-unit score + `busy` hours (82); `propose_plan` stores the scheduler's own plan; controller clock/empty-plan/key hardening (69); `get_plan_record` (53); Windows-safe agent test (40). Real no-LLM end-to-end run passed. Seeded demo (16 Dec): solarflow 707.33 kWh solar / 326.67 kWh grid / 20.956 JOD / 149.77 kg CO₂ vs baseline 241.12 / 805.88 / 52.400 / 369.49 (simulation) |
