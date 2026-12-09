@@ -384,6 +384,36 @@ def main():
         all(item["queue"] == [] for item in client.get("/schedule").get_json()["machines"]),
     )
 
+    # 15. Bad clock values are a clear 400, never a server error.
+    for label, body in (
+        ("non-string clock", {"clock": 123}),
+        ("timezone-aware clock", {"clock": "2026-12-16T08:00+02:00"}),
+        ("malformed clock", {"clock": "tomorrow"}),
+    ):
+        response = client.post("/clock", json=body)
+        check(f"POST /clock rejects a {label} with 400", response.status_code == 400, response.text)
+        response = client.post("/reset", json=body)
+        check(f"POST /reset rejects a {label} with 400", response.status_code == 400, response.text)
+    check(
+        "a rejected clock leaves the clock unchanged",
+        client.get("/clock").get_json()["clock"] == "2026-12-16T08:00",
+        client.get("/clock").get_json(),
+    )
+
+    # 16. An empty plan is refused and does not use up the approval.
+    approve("APR-EMPTY", "PLAN-0000000e")
+    response = schedule("APR-EMPTY", {"plan_id": "PLAN-0000000e", "jobs": []})
+    check("empty plan is 400", response.status_code == 400, response.text)
+    check("empty plan leaves the approval unused", used("APR-EMPTY") is False)
+
+    # 17. An empty key header is a 403, not a crash.
+    response = client.post(
+        "/approve/APR-EMPTYKEY",
+        json={"plan_id": "PLAN-0000000f"},
+        headers={"X-Manager-Key": ""},
+    )
+    check("empty key header is 403", response.status_code == 403, response.text)
+
     print("\nAll controller tests passed.")
 
 

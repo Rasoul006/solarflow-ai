@@ -1,0 +1,403 @@
+"""Tests for the Telegram approval flow.
+
+Run from the project root:
+
+    python src/test_telegram.py
+
+No Telegram connection, LLM, or controller is needed. The HTTP layer and the
+agent are test doubles that exist only in this file; the bot itself has no
+fallback. The database is a temporary file.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+import requests
+
+import agent
+import database
+import telegram_bot
+
+MANAGER_KEY = "test-manager-key-never-shown"
+
+PLAN = {
+    "jobs": [
+        {
+            "machine_id": "M1",
+            "order_id": "ORD-1",
+            "units": 100,
+            "start_at": "2026-12-16T11:00",
+            "end_at": "2026-12-16T13:00",
+        },
+        {
+            "machine_id": "M2",
+            "order_id": "ORD-2",
+            "units": 70,
+            "start_at": "2026-12-16T12:00",
+            "end_at": "2026-12-16T13:00",
+        },
+    ],
+    "orders": [
+        {
+            "id": "ORD-1",
+            "units": 100,
+            "deadline": "2026-12-16T18:00",
+            "finish_at": "2026-12-16T13:00",
+            "status": "on_time",
+            "solar_kwh": 18.5,
+            "grid_kwh": 1.5,
+            "cost_jod": 0.089,
+            "co2_kg": 0.69,
+        },
+        {
+            "id": "ORD-2",
+            "units": 70,
+            "deadline": "2026-12-17T12:00",
+            "finish_at": "2026-12-16T13:00",
+            "status": "on_time",
+            "solar_kwh": 12.25,
+            "grid_kwh": 2.75,
+            "cost_jod": 0.162,
+            "co2_kg": 1.26,
+        },
+    ],
+    "totals": {
+        "solar_kwh": 30.75,
+        "grid_kwh": 4.25,
+        "cost_jod": 0.251,
+        "co2_kg": 1.95,
+        "on_time": 2,
+        "late": 0,
+    },
+    "infeasible": [],
+    "assumptions": [],
+}
+
+
+def check(label: str, condition: bool, detail: object = "") -> None:
+    if condition:
+        print(f"PASS  {label}")
+    else:
+        raise AssertionError(f"FAIL  {label}  {detail}")
+
+
+class FakeResponse:
+    def __init__(self, status_code: int, body: dict):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self) -> dict:
+        return self._body
+
+
+class FakeHttp:
+    """Records every POST and replies from a script, in order."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls: list[dict] = []
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        self.calls.append({"url": url, "json": json, "headers": headers or {}})
+        if not self.replies:
+            raise AssertionError(f"unexpected POST {url}")
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def ok_approve() -> FakeResponse:
+    return FakeResponse(200, {"approved": True})
+
+
+def ok_schedule() -> FakeResponse:
+    return FakeResponse(200, {"scheduled": True, "clock": "2026-12-16T08:00"})
+
+
+@contextmanager
+def temp_db():
+    previous = os.environ.get("SOLARFLOW_DB")
+    with tempfile.TemporaryDirectory() as directory:
+        os.environ["SOLARFLOW_DB"] = str(Path(directory) / "test.db")
+        try:
+            database.init_db()
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop("SOLARFLOW_DB", None)
+            else:
+                os.environ["SOLARFLOW_DB"] = previous
+
+
+def new_plan() -> str:
+    for order in PLAN["orders"]:
+        if database.get_order(order["id"]) is None:
+            database.save_order(order["id"], order["units"], order["deadline"], 1)
+    return database.create_plan(dict(PLAN))
+
+
+def status(plan_id: str) -> str:
+    return database.get_plan_record(plan_id)["status"]
+
+
+# --- Minimal Telegram stand-ins for the async handlers ---------------------
+
+
+class FakeUser:
+    def __init__(self, user_id: int):
+        self.id = user_id
+
+
+class FakeMessage:
+    def __init__(self, text: str = ""):
+        self.text = text
+        self.sent: list[dict] = []
+
+    async def reply_text(self, text, reply_markup=None):
+        self.sent.append({"text": text, "reply_markup": reply_markup})
+
+
+class FakeQuery:
+    def __init__(self, data: str):
+        self.data = data
+        self.answered = False
+        self.edited: list[str] = []
+
+    async def answer(self):
+        self.answered = True
+
+    async def edit_message_text(self, text):
+        self.edited.append(text)
+
+
+class FakeUpdate:
+    def __init__(self, user_id: int, message=None, query=None):
+        self.effective_user = FakeUser(user_id)
+        self.message = message
+        self.callback_query = query
+
+
+def main() -> None:
+    previous_env = {
+        name: os.environ.get(name)
+        for name in ("MANAGER_KEY", "MANAGER_USER_ID", "FACTORY_URL")
+    }
+    os.environ["MANAGER_KEY"] = MANAGER_KEY
+    os.environ["FACTORY_URL"] = "http://factory.test"
+    os.environ.pop("MANAGER_USER_ID", None)
+
+    try:
+        run_checks()
+    finally:
+        for name, value in previous_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    print("\nAll telegram tests passed.")
+
+
+def run_checks() -> None:
+    # 0. The bot uses the real agent and has no fake fallback.
+    check("the bot imports the real ask_agent", telegram_bot.ask_agent is agent.ask_agent)
+    source = Path(telegram_bot.__file__).read_text(encoding="utf-8")
+    check(
+        "no sample-plan fallback or old approval shape in the bot",
+        "Sample Plan" not in source and "needs_approval" not in source and "except ImportError" not in source,
+    )
+
+    # 0b. Markdown that Telegram would show raw is stripped from replies.
+    cleaned = telegram_bot.plain_text("## Plan\n- **Solar** is __strong__ at noon\n#ORD-1 stays")
+    check(
+        "bold, underline, and heading marks are stripped",
+        cleaned == "Plan\n- Solar is strong at noon\n#ORD-1 stays",
+        cleaned,
+    )
+
+    # 1. The card shows the plan's own numbers and the simulation label.
+    card = telegram_bot.format_plan_card("PLAN-0000abcd", PLAN)
+    for expected in ("PLAN-0000abcd", "30.75", "4.25", "0.251", "1.95", "On time: 2", "M1, M2"):
+        check(f"card shows {expected}", expected in card, card)
+    check("card is labelled a simulation", "Simulation" in card, card)
+    keyboard = telegram_bot.decision_keyboard("PLAN-0000abcd")
+    buttons = [button.callback_data for button in keyboard.inline_keyboard[0]]
+    check(
+        "buttons carry the plan ID, not an approval ID",
+        buttons == ["approve:PLAN-0000abcd", "reject:PLAN-0000abcd"],
+        buttons,
+    )
+
+    # 2. Approve: /approve then /schedule, once each, with the key header.
+    with temp_db():
+        plan_id = new_plan()
+        http = FakeHttp([ok_approve(), ok_schedule()])
+        message = telegram_bot.approve_plan(plan_id, http=http)
+
+        urls = [call["url"] for call in http.calls]
+        check("approve makes exactly two calls", len(urls) == 2, urls)
+        check(
+            "first call registers the approval",
+            urls[0].startswith("http://factory.test/approve/APR-"),
+            urls,
+        )
+        check("second call schedules the plan", urls[1] == "http://factory.test/schedule", urls)
+        approval_id = urls[0].rsplit("/", 1)[1]
+        check("approval ID has the contract format", len(approval_id) == 16, approval_id)
+        check(
+            "approve sends the manager key header",
+            http.calls[0]["headers"].get("X-Manager-Key") == MANAGER_KEY,
+        )
+        check(
+            "approve sends the plan ID",
+            http.calls[0]["json"] == {"plan_id": plan_id},
+            http.calls[0]["json"],
+        )
+        check(
+            "schedule never sends the key",
+            "X-Manager-Key" not in http.calls[1]["headers"],
+        )
+        sent = http.calls[1]["json"]
+        check("schedule uses the same approval ID", sent["approval_id"] == approval_id, sent)
+        check(
+            "schedule sends the exact stored plan",
+            sent["plan"] == database.get_plan(plan_id),
+            sent["plan"],
+        )
+        record = database.get_plan_record(plan_id)
+        check("plan is scheduled only after the controller agreed", record["status"] == "scheduled", record)
+        check("plan keeps its approval ID", record["approval_id"] == approval_id, record)
+        check(
+            "queued orders are marked planned",
+            all(database.get_order(o["id"])["status"] == "planned" for o in PLAN["orders"]),
+        )
+        check("manager is told the plan was queued", "queued" in message and plan_id in message, message)
+        check("the key never appears in the message", MANAGER_KEY not in message)
+
+        # 3. A second click does nothing.
+        http = FakeHttp([])
+        message = telegram_bot.approve_plan(plan_id, http=http)
+        check("a replayed click makes no HTTP call", http.calls == [], http.calls)
+        check("a replayed click says nothing new started", "already scheduled" in message, message)
+
+    # 4. The controller rejects the plan: failed, and nothing was started.
+    with temp_db():
+        plan_id = new_plan()
+        http = FakeHttp([ok_approve(), FakeResponse(400, {"error": "jobs overlap on M1"})])
+        message = telegram_bot.approve_plan(plan_id, http=http)
+        check("rejected schedule marks the plan failed", status(plan_id) == "failed")
+        check("rejected schedule says nothing was started", "Nothing was started" in message, message)
+        check("rejected schedule shows the controller reason", "jobs overlap on M1" in message, message)
+        check("rejected schedule never claims success", "✅" not in message, message)
+        check(
+            "rejected schedule leaves orders active",
+            database.get_order("ORD-1")["status"] == "active",
+        )
+        check(
+            "the failure reason is stored",
+            "jobs overlap" in database.get_plan_record(plan_id)["error"],
+        )
+
+    # 5. The controller is offline.
+    with temp_db():
+        plan_id = new_plan()
+        http = FakeHttp([requests.exceptions.ConnectionError("refused")])
+        message = telegram_bot.approve_plan(plan_id, http=http)
+        check("offline controller marks the plan failed", status(plan_id) == "failed")
+        check("offline controller says nothing was started", "Nothing was started" in message, message)
+        check("offline controller stops after one call", len(http.calls) == 1, http.calls)
+
+    # 6. The approval itself is refused (wrong key): /schedule is never called.
+    with temp_db():
+        plan_id = new_plan()
+        http = FakeHttp([FakeResponse(403, {"error": "missing or wrong X-Manager-Key"})])
+        message = telegram_bot.approve_plan(plan_id, http=http)
+        check("refused approval marks the plan failed", status(plan_id) == "failed")
+        check("refused approval never calls /schedule", len(http.calls) == 1, http.calls)
+        check("refused approval says nothing was started", "Nothing was started" in message, message)
+
+    # 7. Without MANAGER_KEY the bot refuses before any HTTP call.
+    with temp_db():
+        plan_id = new_plan()
+        os.environ.pop("MANAGER_KEY", None)
+        try:
+            http = FakeHttp([])
+            message = telegram_bot.approve_plan(plan_id, http=http)
+        finally:
+            os.environ["MANAGER_KEY"] = MANAGER_KEY
+        check("missing key makes no HTTP call", http.calls == [], http.calls)
+        check("missing key says nothing was started", "Nothing was started" in message, message)
+
+    # 8. Reject never calls the controller.
+    with temp_db():
+        plan_id = new_plan()
+        message = telegram_bot.reject_plan(plan_id)
+        check("reject marks the plan rejected", status(plan_id) == "rejected")
+        check("reject says no machines started", "No machines were started" in message, message)
+        http = FakeHttp([])
+        message = telegram_bot.approve_plan(plan_id, http=http)
+        check("a rejected plan cannot be approved later", http.calls == [], message)
+
+    # 9. Unknown plans are refused.
+    with temp_db():
+        http = FakeHttp([])
+        message = telegram_bot.approve_plan("PLAN-ffffffff", http=http)
+        check("unknown plan makes no HTTP call", http.calls == [], http.calls)
+        check("unknown plan says nothing was started", "Nothing was started" in message, message)
+
+    # 10. Only the configured manager may press the buttons.
+    with temp_db():
+        plan_id = new_plan()
+        os.environ["MANAGER_USER_ID"] = "111"
+        try:
+            check("the configured manager is allowed", telegram_bot.is_manager(111))
+            check("another user is not", not telegram_bot.is_manager(222))
+            query = FakeQuery(f"approve:{plan_id}")
+            asyncio.run(telegram_bot.handle_decision(FakeUpdate(222, query=query), None))
+        finally:
+            os.environ.pop("MANAGER_USER_ID", None)
+        check("the button press is acknowledged", query.answered)
+        check("a non-manager is refused", "Only the factory manager" in query.edited[-1], query.edited)
+        check("a non-manager leaves the plan pending", status(plan_id) == "pending_approval")
+
+    # 11. The message handler shows the agent reply and a card with buttons.
+    with temp_db():
+        plan_id = new_plan()
+        original = telegram_bot.ask_agent
+        telegram_bot.ask_agent = lambda user_id, text: {
+            "reply": "**Here** is the plan.",
+            "pending_plan_id": plan_id,
+        }
+        try:
+            message = FakeMessage("Plan all active orders")
+            asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=message), None))
+        finally:
+            telegram_bot.ask_agent = original
+        check("the agent reply is sent first", message.sent[0]["text"] == "Here is the plan.", message.sent)
+        check("a plan card follows", plan_id in message.sent[1]["text"], message.sent)
+        check("the card has Approve/Reject buttons", message.sent[1]["reply_markup"] is not None)
+        check("showing the card does not approve anything", status(plan_id) == "pending_approval")
+
+    # 12. An agent failure is reported honestly.
+    def broken(user_id, text):
+        raise RuntimeError("ANTHROPIC_API_KEY is missing")
+
+    original = telegram_bot.ask_agent
+    telegram_bot.ask_agent = broken
+    try:
+        message = FakeMessage("Plan all active orders")
+        asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=message), None))
+    finally:
+        telegram_bot.ask_agent = original
+    check("an agent failure sends one message", len(message.sent) == 1, message.sent)
+    check("an agent failure says nothing was scheduled", "Nothing was scheduled" in message.sent[0]["text"], message.sent)
+
+
+if __name__ == "__main__":
+    main()

@@ -231,6 +231,28 @@ def get_plan(plan_id: str) -> dict[str, Any] | None:
         return json.loads(row["plan_json"]) if row is not None else None
 
 
+def get_plan_record(plan_id: str) -> dict[str, Any] | None:
+    """Return a plan with its status, approval ID, and error, or ``None``.
+
+    The result is ``{"plan_id", "status", "approval_id", "error", "plan"}``,
+    where ``plan`` is the parsed Plan JSON.
+    """
+    with closing(_connect()) as conn:
+        row = conn.execute(
+            "SELECT id, plan_json, status, approval_id, error FROM plans WHERE id = ?",
+            (plan_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "plan_id": row["id"],
+        "status": row["status"],
+        "approval_id": row["approval_id"],
+        "error": row["error"],
+        "plan": json.loads(row["plan_json"]),
+    }
+
+
 def set_plan_status(
     plan_id: str,
     status: str,
