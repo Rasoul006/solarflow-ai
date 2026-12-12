@@ -1,12 +1,15 @@
 """Seed the sample orders into the SolarFlow database.
 
-The sample orders in ``data/orders.json`` end on 9 December. The competition
-quick check is on 16-17 December, so ``--start`` shifts every deadline by the
-same whole number of days, keeping their relative spacing.
+The sample orders in ``data/orders.json`` are dated 5-9 December 2026.
+``--start`` shifts every deadline by the same whole number of days, keeping
+their relative spacing, so the first deadline falls at least
+``MIN_LEAD_HOURS`` after the start. ``--start now`` uses the real current
+hour, matching the controller's clock.
 
 Run from the project root::
 
-    ./venv/bin/python src/seed.py --start 2026-12-16T08:00
+    python src/seed.py --start now
+    python src/seed.py --start 2026-12-16T08:00
 
 Seeding twice is safe: existing order IDs are skipped, never duplicated.
 """
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -25,6 +29,18 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ORDERS_PATH = PROJECT_ROOT / "data" / "orders.json"
 
 DEADLINE_FORMAT = "%Y-%m-%dT%H:%M"
+# The first sample order needs a few working hours, so its shifted deadline
+# must leave at least this much time after the start.
+MIN_LEAD_HOURS = 10
+
+
+def resolve_start(start: str | datetime) -> datetime:
+    """Turn "now" or an ISO time into a datetime on the hour."""
+    if isinstance(start, datetime):
+        return start
+    if str(start).strip().lower() == "now":
+        return datetime.now().replace(minute=0, second=0, microsecond=0)
+    return datetime.fromisoformat(str(start))
 
 
 def load_orders(path: Path = ORDERS_PATH) -> list[dict[str, Any]]:
@@ -39,21 +55,21 @@ def load_orders(path: Path = ORDERS_PATH) -> list[dict[str, Any]]:
 def shift_orders(
     orders: list[dict[str, Any]], start: str | datetime
 ) -> tuple[list[dict[str, Any]], int]:
-    """Shift all deadlines by whole days so the earliest lands on ``start``.
+    """Shift all deadlines by whole days, keeping their spacing.
 
-    Returns the shifted orders and the number of days applied. A start earlier
-    than the first sample deadline shifts backwards by the same rule.
+    Uses the smallest whole-day shift that puts the earliest deadline at
+    least ``MIN_LEAD_HOURS`` after ``start`` (which may be "now"). Returns the
+    shifted orders and the number of days applied; the shift can be negative.
     """
     if not orders:
         return [], 0
 
-    start_date = (
-        start.date() if isinstance(start, datetime) else datetime.fromisoformat(str(start)).date()
-    )
+    start_at = resolve_start(start)
     earliest = min(
         datetime.fromisoformat(order["deadline"]) for order in orders
     )
-    days = (start_date - earliest.date()).days
+    needed = start_at + timedelta(hours=MIN_LEAD_HOURS) - earliest
+    days = math.ceil(needed.total_seconds() / 86400)
     delta = timedelta(days=days)
 
     shifted = []
@@ -114,8 +130,8 @@ def main() -> None:
     parser.add_argument(
         "--start",
         help=(
-            "Shift all deadlines by whole days so the earliest lands on this "
-            "date, for example 2026-12-16T08:00"
+            "now, or a start time such as 2026-12-16T08:00; deadlines shift by "
+            "whole days so the first one is at least 10 hours later"
         ),
     )
     args = parser.parse_args()

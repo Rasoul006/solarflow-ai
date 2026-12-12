@@ -44,7 +44,8 @@ python src/cli.py
 ```
 
 This one command starts the simulated factory, loads the 8 sample orders,
-sets the clock to 16 December 2026 08:00, fetches the real solar forecast,
+sets the simulated clock to the real current hour (the orders' deadlines
+move to the coming days), fetches the real solar forecast,
 and opens a chat. It also prints the dashboard address
 (<http://127.0.0.1:5000/dashboard>) to watch the factory in a browser.
 
@@ -61,13 +62,13 @@ and opens a chat. It also prints the dashboard address
 
 **More inputs to try** (English or Arabic):
 `What orders are active?` ·
-`Add order ORD-20: 300 units by 2026-12-17T16:00, priority 1` ·
+`Add order ORD-20: 300 units by tomorrow 16:00, priority 2` ·
 `ORD-3 should be 1200 units` · `Cancel ORD-6` ·
 `Run the baseline plan for comparison` · `خطط كل الطلبيات` ·
 an off-topic question (it politely declines).
 
 **An order that cannot meet its deadline** (shows the alternatives step):
-`Add order ORD-RUSH: 4000 units by 2026-12-16T19:00, priority 1`. The agent
+`Add order ORD-RUSH: 4000 units by tomorrow 10:00, priority 1`. The agent
 re-plans everything, finds the order impossible, compares alternatives
 (deliver it late while every other order stays on time, or put it first and
 let lower-priority orders slip), recommends one, and asks you to approve.
@@ -186,14 +187,22 @@ flask --app src/controller run
 
 Open the dashboard: <http://127.0.0.1:5000/dashboard>
 
-**Terminal 2 — seed orders and set the clock** (the sample orders are shifted
-so the first deadline falls on the demo date; re-running never duplicates):
+**Terminal 2 — seed orders** (the controller's clock already starts at the
+real current hour; the sample deadlines shift by whole days to the coming
+days; re-running never duplicates):
 
 ```bash
-python src/seed.py --start 2026-12-16T08:00
-curl -X POST http://127.0.0.1:5000/reset -H "Content-Type: application/json" -d "{\"clock\":\"2026-12-16T08:00\"}"
+python src/seed.py --start now
 curl -X POST http://127.0.0.1:5000/solar/sync
 ```
+
+To use a fixed date instead (for a repeatable recording), pass the same time
+to both: `python src/seed.py --start 2026-12-16T08:00` and
+`curl -X POST http://127.0.0.1:5000/reset -H "Content-Type: application/json" -d "{\"clock\":\"2026-12-16T08:00\"}"`.
+The terminal demo takes `python src/cli.py --start 2026-12-16T08:00`.
+
+The dashboard's **Go to date and time** moves the simulated clock forward
+(machines produce through every hour); **Reset** returns to the start.
 
 **Terminal 3 — Telegram bot:**
 
@@ -218,7 +227,7 @@ Then in Telegram:
 5. Compare with the baseline: send `Run the baseline plan for comparison`.
 
 Other things to try: `What orders are active?`,
-`Add order ORD-20: 300 units by 2026-12-17T16:00, priority 1`,
+`Add order ORD-20: 300 units by tomorrow 16:00, priority 2`,
 `ORD-3 should be 1200 units`, `Cancel ORD-6`. Only orders that are not yet
 queued can be changed; a plan made before a change can no longer be approved.
 The bot answers only questions about the factory, energy, and plans; it

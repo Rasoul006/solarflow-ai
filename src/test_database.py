@@ -16,7 +16,7 @@ import re
 import sqlite3
 import tempfile
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import database
@@ -372,6 +372,20 @@ def main() -> None:
             check(
                 "the earliest deadline lands on the start date",
                 min(order["deadline"] for order in shifted).startswith("2026-12-16"),
+            )
+            late_start, late_days = seed.shift_orders(samples, "2026-12-16T15:00")
+            check(
+                "an afternoon start moves the first deadline to the next day",
+                late_days == 12 and min(o["deadline"] for o in late_start).startswith("2026-12-17"),
+                (late_days, min(o["deadline"] for o in late_start)),
+            )
+            now_shifted, _ = seed.shift_orders(samples, "now")
+            earliest_now = datetime.fromisoformat(min(o["deadline"] for o in now_shifted))
+            check(
+                "seeding from now keeps the first deadline at least 10 hours ahead",
+                earliest_now - datetime.now() >= timedelta(hours=seed.MIN_LEAD_HOURS - 1)
+                and earliest_now - datetime.now() < timedelta(hours=seed.MIN_LEAD_HOURS + 24),
+                earliest_now,
             )
 
             # --- Seeding twice ------------------------------------------

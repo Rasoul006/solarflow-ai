@@ -75,11 +75,18 @@ MACHINES = {
     for machine in FACTORY["machines"]
 }
 
-# The whole simulated world lives here. The demo starts at 08:00 on
-# 5 December 2026. Use POST /reset to go back to this state.
-START_CLOCK = datetime(2026, 12, 5, 8, 0)
+def current_hour() -> datetime:
+    """The real local time, rounded down to the hour."""
+    return datetime.now().replace(minute=0, second=0, microsecond=0)
+
+
+# The whole simulated world lives here. The simulated clock starts at the
+# real current hour, so "tomorrow" means the real tomorrow and the forecast
+# is for real coming days. POST /reset with a clock moves the start; a reset
+# without one goes back to the last start.
 STATE = {
-    "clock": START_CLOCK,
+    "clock": current_hour(),
+    "start_clock": current_hour(),
     "solar_kw": 0.0,
     "approvals": {},
     "history": [],
@@ -348,8 +355,8 @@ def get_meter():
 
 @app.get("/clock")
 def get_clock():
-    """The current simulated time."""
-    return jsonify({"clock": iso(STATE["clock"])})
+    """The current simulated time and the time a reset returns to."""
+    return jsonify({"clock": iso(STATE["clock"]), "start": iso(STATE["start_clock"])})
 
 
 @app.get("/approvals")
@@ -672,13 +679,17 @@ def tick():
 def reset():
     """Put the factory back to its starting state. Used by tests and demos.
 
-    An optional body ``{"clock": "2026-12-16T08:00"}`` sets the start time.
+    An optional body ``{"clock": "2026-12-16T08:00"}`` sets a new start time,
+    or ``{"clock": "now"}`` the real current hour. Without a body the clock
+    returns to the last start time.
     """
     data = request.get_json(silent=True) or {}
-    reset_clock = START_CLOCK
     value = data.get("clock")
-    if value is not None:
-        reset_clock = parse_clock(value)
+    if value == "now":
+        STATE["start_clock"] = current_hour()
+    elif value is not None:
+        STATE["start_clock"] = parse_clock(value)
+    reset_clock = STATE["start_clock"]
 
     STATE["clock"] = reset_clock
     STATE["solar_kw"] = 0.0

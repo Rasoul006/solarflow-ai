@@ -6,7 +6,8 @@ Run from the project root::
 
 It starts the factory controller (unless one is already running), loads the
 sample orders into a fresh demo database, sets the simulated clock to the
-demo date, syncs the real solar forecast, and opens a chat with the real
+real current hour (deadlines move to the coming days), syncs the real solar
+forecast, and opens a chat with the real
 agent. When the agent proposes a plan you see its card and answer yes or
 no: that is the human approval point, enforced by the controller.
 
@@ -14,7 +15,7 @@ Only ``ANTHROPIC_API_KEY`` is required in ``.env``. ``ANTHROPIC_MODEL``
 defaults to ``claude-haiku-5-5``. If ``MANAGER_KEY`` is not set, a random key
 is made for this session and shared only with the controller started here.
 
-Options: ``--start 2026-12-16T08:00`` (demo clock), ``--port 5000``,
+Options: ``--start 2026-12-16T08:00`` (a fixed demo clock instead of now), ``--port 5000``,
 ``--keep`` (keep the demo database from the last run).
 """
 
@@ -44,7 +45,7 @@ import seed
 from agent import ask_agent  # The real agent; there is no fallback.
 
 DEFAULT_MODEL = "claude-haiku-5-5"
-DEFAULT_START = "2026-12-16T08:00"
+DEFAULT_START = "now"
 DEMO_DB = ROOT_DIR / "data" / "demo.db"
 HTTP_TIMEOUT = 10.0
 YES = {"y", "yes", "approve", "نعم", "اي", "أي", "ايه", "موافق"}
@@ -279,7 +280,7 @@ def _utf8_console() -> None:
 def main(argv: list[str] | None = None) -> int:
     _utf8_console()
     parser = argparse.ArgumentParser(description="SolarFlow AI terminal demo (no Telegram needed).")
-    parser.add_argument("--start", default=DEFAULT_START, help="demo clock, e.g. 2026-12-16T08:00")
+    parser.add_argument("--start", default=DEFAULT_START, help="now (default) or a fixed clock such as 2026-12-16T08:00")
     parser.add_argument("--port", type=int, default=5000, help="controller port")
     parser.add_argument("--keep", action="store_true", help="keep the demo database from the last run")
     args = parser.parse_args(argv)
@@ -304,8 +305,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Starting the factory controller on {base} …")
             process = start_controller(args.port, log_path)
 
+        start = seed.resolve_start(args.start).strftime("%Y-%m-%dT%H:%M")
         print("Loading sample orders and setting the demo clock …")
-        demo = reset_demo(base, args.start, fresh=not args.keep)
+        demo = reset_demo(base, start, fresh=not args.keep)
         inserted = len(demo["seeded"]["inserted"])
         source = demo["solar"].get("source", "unknown")
 
@@ -313,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
         print("SolarFlow AI — terminal demo (simulation: synthetic factory,")
         print("real Open-Meteo solar forecast, real EMRC tariff)")
         print("=" * 64)
-        print(f"Clock: {args.start} | Orders loaded: {inserted} | Solar forecast: {source}")
+        print(f"Clock: {start} | Orders loaded: {inserted} | Solar forecast: {source}")
         print(f"Model: {os.environ['ANTHROPIC_MODEL']} | Database: {os.environ['SOLARFLOW_DB']}")
         print(f"Dashboard (open in a browser): {base}/dashboard")
         if notes.get("manager_key") == "generated":

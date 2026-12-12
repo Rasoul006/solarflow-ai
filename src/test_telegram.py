@@ -420,9 +420,10 @@ def run_checks() -> None:
             asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=message), None))
         finally:
             telegram_bot.ask_agent = original
-        check("the agent reply is sent first", message.sent[0]["text"] == "Here is the plan.", message.sent)
-        check("a plan card follows", plan_id in message.sent[1]["text"], message.sent)
-        check("the card has Approve/Reject buttons", message.sent[1]["reply_markup"] is not None)
+        check("a working notice is sent first", message.sent[0]["text"] == telegram_bot.WORKING_TEXT, message.sent)
+        check("the agent reply follows", message.sent[1]["text"] == "Here is the plan.", message.sent)
+        check("a plan card follows", plan_id in message.sent[2]["text"], message.sent)
+        check("the card has Approve/Reject buttons", message.sent[2]["reply_markup"] is not None)
         check("showing the card does not approve anything", status(plan_id) == "pending_approval")
 
     # 12. An agent failure is reported honestly.
@@ -436,8 +437,77 @@ def run_checks() -> None:
         asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=message), None))
     finally:
         telegram_bot.ask_agent = original
-    check("an agent failure sends one message", len(message.sent) == 1, message.sent)
-    check("an agent failure says nothing was scheduled", "Nothing was scheduled" in message.sent[0]["text"], message.sent)
+    check("an agent failure sends the notice and one error", len(message.sent) == 2, message.sent)
+    check("an agent failure says nothing was scheduled", "Nothing was scheduled" in message.sent[1]["text"], message.sent)
+
+    # 13. A send that hits a network error is retried, and gives up cleanly.
+    from telegram.error import NetworkError, TimedOut
+
+    attempts = []
+
+    async def flaky():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise TimedOut("slow internet")
+        return "delivered"
+
+    result = asyncio.run(telegram_bot.send_with_retry(flaky, delay=0))
+    check("a timed-out send is retried until it works", result == "delivered" and len(attempts) == 3, attempts)
+
+    attempts.clear()
+
+    async def offline():
+        attempts.append(1)
+        raise NetworkError("getaddrinfo failed")
+
+    result = asyncio.run(telegram_bot.send_with_retry(offline, attempts=2, delay=0))
+    check("a send gives up after the last attempt without crashing", result is None and len(attempts) == 2, attempts)
+
+    # 14. A lost reply does not lose the plan: it stays pending.
+    with temp_db():
+        plan_id = new_plan()
+        original = telegram_bot.ask_agent
+        telegram_bot.ask_agent = lambda user_id, text: {"reply": "Here is the plan.", "pending_plan_id": plan_id}
+        previous_delay = telegram_bot.RETRY_DELAY
+        telegram_bot.RETRY_DELAY = 0
+
+        class OfflineMessage(FakeMessage):
+            async def reply_text(self, text, reply_markup=None):
+                raise NetworkError("getaddrinfo failed")
+
+        try:
+            asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=OfflineMessage("Plan")), None))
+            crashed = False
+        except Exception:
+            crashed = True
+        finally:
+            telegram_bot.ask_agent = original
+            telegram_bot.RETRY_DELAY = previous_delay
+        check("an offline chat does not crash the handler", crashed is False)
+        check("the undelivered plan stays pending", status(plan_id) == "pending_approval")
+
+    # 15. The error handler logs network errors and tells the manager otherwise.
+    class Context:
+        def __init__(self, error):
+            self.error = error
+
+    message = FakeMessage("hi")
+    asyncio.run(telegram_bot.on_error(FakeUpdate(1, message=message), Context(NetworkError("down"))))
+    check("a network error is only logged", message.sent == [], message.sent)
+
+    class UpdateWithMessage(FakeUpdate):
+        @property
+        def effective_message(self):
+            return self.message
+
+    asyncio.run(telegram_bot.on_error(UpdateWithMessage(1, message=message), Context(ValueError("boom"))))
+    check(
+        "another error tells the manager nothing was started",
+        message.sent and "Nothing was started" in message.sent[-1]["text"],
+        message.sent,
+    )
+    asyncio.run(telegram_bot.on_error(None, Context(ValueError("no update"))))
+    check("an error without an update does not crash", True)
 
 
 if __name__ == "__main__":

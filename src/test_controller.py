@@ -58,7 +58,19 @@ def used(approval_id):
 
 def main():
     os.environ["MANAGER_KEY"] = MANAGER_KEY
-    client.post("/reset")
+
+    # -1. The clock starts at the real current hour.
+    from datetime import datetime
+
+    start = datetime.fromisoformat(client.get("/clock").get_json()["start"])
+    now = datetime.now()
+    check(
+        "the simulated clock starts at the real current hour",
+        start == now.replace(minute=0, second=0, microsecond=0)
+        or abs((now - start).total_seconds()) < 7200,
+        start,
+    )
+    client.post("/reset", json={"clock": "2026-12-05T08:00"})
 
     # 0. The dashboard page is served by the controller.
     response = client.get("/dashboard")
@@ -69,7 +81,8 @@ def main():
     )
     check(
         "dashboard has simulation controls",
-        b"Simulation controls" in response.data and b"solarSlider" in response.data,
+        b"Simulation controls" in response.data and b"solarSlider" in response.data
+        and b"gotoInput" in response.data,
         response.status_code,
     )
 
@@ -413,6 +426,27 @@ def main():
         headers={"X-Manager-Key": ""},
     )
     check("empty key header is 403", response.status_code == 403, response.text)
+
+    # 18. A reset without a clock returns to the last start, not a fixed date.
+    client.post("/reset", json={"clock": "2026-12-16T08:00"})
+    client.post("/tick", json={"hours": 5})
+    response = client.post("/reset")
+    check(
+        "a bare reset returns to the last start clock",
+        response.get_json()["clock"] == "2026-12-16T08:00",
+        response.get_json(),
+    )
+    check(
+        "GET /clock reports the start clock",
+        client.get("/clock").get_json()["start"] == "2026-12-16T08:00",
+        client.get("/clock").get_json(),
+    )
+    response = client.post("/reset", json={"clock": "now"})
+    check(
+        "reset to now uses the real current hour",
+        response.get_json()["clock"] == datetime.now().replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M"),
+        response.get_json(),
+    )
 
     print("\nAll controller tests passed.")
 
