@@ -16,10 +16,10 @@
 | Team repo | <https://github.com/Rasoul006/solarflow-ai> |
 | Local path | `~/solarflow-ai` |
 | Snapshot date | **9 December 2026** |
-| Code snapshot commit | **`95df218`** (`main`, integration fixes + order edits merged) |
+| Code snapshot commit | **`1f9e8ee`** (`main`, terminal demo + proposal features merged) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | Code complete on `main` (343 checks). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Telegram token rotated. Left: revoke the second leaked token (@SolarFlowAI_Bot), phone test of the bot, check data citations, video, fresh-clone test. |
+| Current phase | Code complete on `main` (442 checks), including every Phase 1 proposal step and a one-command judge demo (`python src/cli.py`). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Telegram token rotated. Left: revoke the second leaked token (@SolarFlowAI_Bot), phone test of the bot, check data citations, video, fresh-clone test. |
 
 ---
 
@@ -1295,6 +1295,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Lead | `task/agent` | Unblocked local demo: generated `MANAGER_KEY` in `.env`, archived the pre-merge `data/solarflow.db`, seeded 8 orders for 2026-12-16, verified approve/schedule with the key |
 | 7 Dec 2026 | D | `task/agent` | Real no-LLM integration check: agent tools read the controller clock + real Open-Meteo, built an 11-job plan from the 8 seeded orders (0 infeasible), and stored it as `pending_approval` |
 | 8 Dec 2026 | Team | `main` | Merged `task/agent` into `main` at `0dd75f4`; 227 checks pass (agent 35, controller 59, scheduler 72, database 51, solar 10) |
+| 12 Dec 2026 | Team | `main` | Merged `task/judge-cli` and `task/proposal-features` into `main` at `1f9e8ee`; 442 checks pass (scheduler 108, controller 69, database 65, agent 88, telegram 73, cli 30, solar 9) |
 | 12 Dec 2026 | Team | `task/proposal-features` | Closed the gaps against the Phase 1 proposal: (step 4) every order gets energy class A/B/C; (step 5) `compare_alternatives` builds deliver-late (other orders stay on time) and priority-first plans, ranks them, and the agent proposes the best with the others listed; (step 8) `check_plan_forecast` re-checks an approved plan against a fresh forecast; (step 9) `monthly_report` CSV with deadline compliance and baseline savings; every solarflow plan carries a baseline comparison shown on the card; the agent re-plans automatically after an order is added, edited, or cancelled. Not built, by decision: OR-Tools (custom Python scheduler instead), shift changes (controller enforces 06:00–20:00), temperature/cloud inputs. Verified live in English and Arabic |
 | 12 Dec 2026 | Team | `task/judge-cli` | Judges can run the system alone: `python src/cli.py` starts the controller, seeds a fresh demo DB, sets the demo clock, syncs solar, and opens a chat with yes/no approval. Needs only `ANTHROPIC_API_KEY` (model defaults to `claude-haiku-5-5`, `MANAGER_KEY` generated per session). Approval logic moved to `src/approval.py`, shared with the bot. `/tick` syncs the solar meter. README quick start + sample case. `src/test_cli.py` → 30 checks. Verified live in English and Arabic |
 | 9 Dec 2026 | Team | `main` | Merged `task/order-edits` into `main` at `95df218`; 343 checks pass (scheduler 82, controller 69, database 62, agent 62, telegram 69, solar 9) |
