@@ -108,7 +108,7 @@ def temp_db():
                 os.environ["SOLARFLOW_DB"] = previous
 
 
-def make_curve(date_str: str, peak_kw: float = 80.0, loss_factor: float = 0.8):
+def make_curve(date_str: str, peak_kw: float = 80.0, loss_factor: float = 0.8, force_refresh: bool = False):
     """A fixed 24-hour curve with sun between 09:00 and 16:00."""
     hours = [
         {
@@ -122,7 +122,7 @@ def make_curve(date_str: str, peak_kw: float = 80.0, loss_factor: float = 0.8):
     return curve
 
 
-def zero_curve(date_str: str, peak_kw: float = 80.0, loss_factor: float = 0.8):
+def zero_curve(date_str: str, peak_kw: float = 80.0, loss_factor: float = 0.8, force_refresh: bool = False):
     """A fixed 24-hour curve with no sun, used to force grid energy."""
     hours = [{"time": f"{date_str}T{hour:02d}:00", "solar_kw": 0.0} for hour in range(24)]
     curve = solar.SolarCurve(hours)
@@ -183,6 +183,9 @@ def main() -> None:
             "get_solar_forecast",
             "run_scheduler",
             "propose_plan",
+            "compare_alternatives",
+            "check_plan_forecast",
+            "monthly_report",
         }
         <= names,
         sorted(names),
@@ -530,6 +533,116 @@ def main() -> None:
             any("already queued" in line for line in plan.get("assumptions", [])),
             plan.get("assumptions"),
         )
+
+    # 9d. A solarflow plan carries a Python-computed baseline comparison.
+    with temp_db():
+        database.save_order("ORD-1", 300, "2026-12-16T18:00", 1)
+        plan = run_tool("run_scheduler", {}, make_context())
+        comparison = plan.get("comparison", {})
+        base = comparison.get("baseline_totals", {})
+        check("the plan has a baseline comparison", bool(base), plan.keys())
+        check(
+            "savings are baseline minus plan",
+            comparison["saved"]["cost_jod"] == round(base["cost_jod"] - plan["totals"]["cost_jod"], 3)
+            and comparison["saved"]["co2_kg"] == round(base["co2_kg"] - plan["totals"]["co2_kg"], 2),
+            comparison,
+        )
+        check("the comparison covers the same orders", comparison["same_orders"] is True, comparison)
+        check("every order has an energy class", all(row["energy_class"] in "ABC" for row in plan["orders"]), plan["orders"])
+
+    # 9e. compare_alternatives ranks options when an order cannot fit.
+    with temp_db():
+        database.save_order("ORD-BIG", 5000, "2026-12-16T18:00", 1)
+        database.save_order("ORD-SMALL", 100, "2026-12-16T14:00", 2)
+        context = make_context()
+        plan = run_tool("run_scheduler", {}, context)
+        check(
+            "the big order is infeasible in the normal plan",
+            [item["order_id"] for item in plan["infeasible"]] == ["ORD-BIG"],
+            plan["infeasible"],
+        )
+        result = run_tool("compare_alternatives", {}, context)
+        options = result.get("options", [])
+        check("at most three options are returned", 1 <= len(options) <= 3, result)
+        check("the recommended option is listed first", options[0]["option"] == result["recommended"], result)
+        check("the recommended option leaves no order out", options[0]["left_out"] == [], options[0])
+        check(
+            "the recommended option shows how late the big order is",
+            [item["order_id"] for item in options[0]["late"]] == ["ORD-BIG"]
+            and options[0]["late"][0]["late_hours"] > 0,
+            options[0],
+        )
+        check(
+            "the plain solarflow option, if listed, shows what it leaves out",
+            all(o["left_out"] == ["ORD-BIG"] for o in options if o["option"] == "solarflow"),
+            options,
+        )
+        proposed = run_tool("propose_plan", {"strategy": result["recommended"]}, context)
+        stored = database.get_plan(proposed["plan_id"])
+        check("the recommended option can be proposed", stored is not None, proposed)
+        check(
+            "the proposed option is the computed one",
+            stored["jobs"] == context.last_plans[result["recommended"]]["jobs"],
+        )
+        missing = run_tool("propose_plan", {"strategy": "priority_first"}, make_context())
+        check(
+            "an option cannot be proposed before compare_alternatives",
+            "compare_alternatives" in missing.get("error", ""),
+            missing,
+        )
+
+    # 9f. check_plan_forecast re-checks an approved plan against a new forecast.
+    with temp_db():
+        database.save_order("ORD-1", 300, "2026-12-16T18:00", 1)
+        context = make_context()
+        run_tool("run_scheduler", {}, context)
+        plan_id = run_tool("propose_plan", {}, context)["plan_id"]
+        refused = run_tool("check_plan_forecast", {"plan_id": plan_id}, make_context())
+        check("a pending plan cannot be checked as approved", "not approved" in refused.get("error", ""), refused)
+        database.set_plan_status(plan_id, "scheduled", approval_id="APR-test")
+
+        same = run_tool("check_plan_forecast", {}, make_context())
+        check("the latest scheduled plan is checked by default", same.get("plan_id") == plan_id, same)
+        check("an unchanged forecast is not significant", same["significant"] is False, same)
+
+        cloudy = run_tool("check_plan_forecast", {"plan_id": plan_id}, make_context(solar_curve=zero_curve))
+        check("a sunless forecast is significant", cloudy["significant"] is True, cloudy)
+        check(
+            "the change is the new totals minus the planned totals",
+            cloudy["change"]["solar_kwh"] == round(cloudy["latest_forecast"]["solar_kwh"] - cloudy["planned"]["solar_kwh"], 2)
+            and cloudy["change"]["solar_kwh"] < 0 and cloudy["change"]["cost_jod"] > 0,
+            cloudy,
+        )
+
+    # 9g. monthly_report sums approved plans and writes a CSV.
+    with temp_db():
+        database.save_order("ORD-1", 300, "2026-12-16T18:00", 1)
+        context = make_context()
+        run_tool("run_scheduler", {}, context)
+        plan_id = run_tool("propose_plan", {}, context)["plan_id"]
+        empty = run_tool("monthly_report", {"month": "2026-12"}, make_context(reports_dir=tempfile.mkdtemp()))
+        check("pending plans are not in the monthly report", empty["approved_plans"] == 0, empty)
+        database.set_plan_status(plan_id, "scheduled", approval_id="APR-test")
+        with tempfile.TemporaryDirectory() as reports_dir:
+            report = run_tool("monthly_report", {}, make_context(reports_dir=reports_dir))
+            stored = database.get_plan(plan_id)
+            check("the month defaults to the simulated clock", report.get("month") == "2026-12", report)
+            check("the approved plan is counted", report["approved_plans"] == 1, report)
+            check(
+                "report totals match the plan",
+                report["totals"]["cost_jod"] == stored["totals"]["cost_jod"]
+                and report["on_time"] == stored["totals"]["on_time"],
+                report,
+            )
+            check("on-time percent is computed", report["on_time_percent"] == 100.0, report)
+            check(
+                "savings against the baseline are summed",
+                report["saved_vs_baseline"]["cost_jod"] == stored["comparison"]["saved"]["cost_jod"],
+                report,
+            )
+            check("the CSV file is written", Path(report["path"]).exists(), report)
+        bad = run_tool("monthly_report", {"month": "December"}, make_context())
+        check("a bad month is rejected", "2026-12" in bad.get("error", ""), bad)
 
     # 10. create_report writes a CSV for a stored plan.
     with temp_db() as db_path:

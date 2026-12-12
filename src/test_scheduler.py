@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from scheduler import build_plan
+from scheduler import build_plan, evaluate_jobs
 
 NOW = datetime(2026, 12, 7, 8, 0)
 
@@ -490,6 +490,120 @@ def test_score_counts_solar_already_used() -> None:
     check("both orders are grid-free", plan["totals"]["grid_kwh"] == 0.0, plan["totals"])
 
 
+def test_energy_classes() -> None:
+    # A small order fits entirely in sunny hours: class A.
+    small = {"id": "SUNNY", "units": 50, "deadline": "2026-12-07T18:00", "priority": 1}
+    plan = build_plan([small], FACTORY_ONE_MACHINE, solar_map("2026-12-07"), TARIFF, NOW, "solarflow")
+    check("a solar-only order is class A", plan["orders"][0]["energy_class"] == "A", plan["orders"])
+    check("class A is counted", plan["totals"]["class_a"] == 1, plan["totals"])
+
+    # The same order with no sun needs grid power: class B.
+    plan = build_plan(
+        [small], FACTORY_ONE_MACHINE, solar_map("2026-12-07", midday_kw=0.0), TARIFF, NOW, "solarflow"
+    )
+    check("an on-time order that needs grid is class B", plan["orders"][0]["energy_class"] == "B", plan["orders"])
+    check("class B is counted", plan["totals"]["class_b"] == 1, plan["totals"])
+
+    # An impossible order is class C.
+    impossible = {"id": "HUGE", "units": 5000, "deadline": "2026-12-07T12:00", "priority": 1}
+    plan = build_plan([impossible], FACTORY_ONE_MACHINE, solar_map("2026-12-07"), TARIFF, NOW, "solarflow")
+    check("an infeasible order counts as class C", plan["totals"]["class_c"] == 1, plan["totals"])
+    check("an infeasible order is not scheduled by default", plan["jobs"] == [], plan["jobs"])
+
+
+def test_allow_late_delivers_instead_of_dropping() -> None:
+    impossible = {"id": "HUGE", "units": 600, "deadline": "2026-12-07T12:00", "priority": 1}
+    plan = build_plan(
+        [impossible], FACTORY_ONE_MACHINE, solar_map("2026-12-07", "2026-12-08"),
+        TARIFF, NOW, "solarflow", allow_late=True,
+    )
+    row = plan["orders"][0]
+    check("allow_late schedules every unit", scheduled_units(plan, "HUGE") == 600, plan["jobs"])
+    check("allow_late leaves nothing infeasible", plan["infeasible"] == [], plan["infeasible"])
+    check("a late order is marked late", row["status"] == "late" and plan["totals"]["late"] == 1, row)
+    check("a late order is class C", row["energy_class"] == "C", row)
+    check(
+        "late hours are measured from the deadline",
+        row["late_hours"] == int((parse(row["finish_at"]) - parse(row["deadline"])).total_seconds() // 3600)
+        and row["late_hours"] > 0,
+        row,
+    )
+    check(
+        "a late order finishes as early as possible",
+        row["finish_at"] == "2026-12-07T20:00",
+        row,
+    )
+    check_no_overlap(plan)
+    check_job_bounds(plan)
+
+
+def test_deliver_late_protects_other_orders() -> None:
+    # RUSH cannot fit before its deadline. Delivering it late must not push
+    # NEXT (which fits on its own) past its deadline.
+    orders = [
+        {"id": "RUSH", "units": 900, "deadline": "2026-12-07T12:00", "priority": 1},
+        {"id": "NEXT", "units": 300, "deadline": "2026-12-07T18:00", "priority": 2},
+    ]
+    solar = solar_map("2026-12-07", "2026-12-08", "2026-12-09")
+    late_last = build_plan(orders, FACTORY_ONE_MACHINE, solar, TARIFF, NOW, "solarflow", allow_late=True)
+    rows = {row["id"]: row for row in late_last["orders"]}
+    check("deliver-late keeps the other order on time", rows["NEXT"]["status"] == "on_time", rows)
+    check("deliver-late makes only the impossible order late", late_last["totals"]["late"] == 1, late_last["totals"])
+
+    urgent_first = build_plan(
+        orders, FACTORY_ONE_MACHINE, solar, TARIFF, NOW, "solarflow",
+        order_policy="priority", allow_late=True,
+    )
+    rows = {row["id"]: row for row in urgent_first["orders"]}
+    rush_late_last = next(row for row in late_last["orders"] if row["id"] == "RUSH")
+    check("priority-first makes the other order late instead", rows["NEXT"]["status"] == "late", rows)
+    check(
+        "priority-first delivers the urgent order sooner",
+        rows["RUSH"]["finish_at"] < rush_late_last["finish_at"],
+        (rows["RUSH"], rush_late_last),
+    )
+
+
+def test_priority_first_policy() -> None:
+    # One machine, 10 hours left today. URGENT (priority 1, later deadline)
+    # and ROUTINE (priority 3, earlier deadline) cannot both finish today.
+    orders = [
+        {"id": "ROUTINE", "units": 300, "deadline": "2026-12-07T16:00", "priority": 3},
+        {"id": "URGENT", "units": 300, "deadline": "2026-12-07T18:00", "priority": 1},
+    ]
+    solar = solar_map("2026-12-07", "2026-12-08")
+    by_deadline = build_plan(orders, FACTORY_ONE_MACHINE, solar, TARIFF, NOW, "solarflow")
+    by_priority = build_plan(orders, FACTORY_ONE_MACHINE, solar, TARIFF, NOW, "solarflow", order_policy="priority")
+    check(
+        "deadline policy drops the high-priority order",
+        [item["order_id"] for item in by_deadline["infeasible"]] == ["URGENT"],
+        by_deadline["infeasible"],
+    )
+    check(
+        "priority policy keeps the high-priority order",
+        [item["order_id"] for item in by_priority["infeasible"]] == ["ROUTINE"],
+        by_priority["infeasible"],
+    )
+    check(
+        "the priority policy is declared",
+        any("highest priority first" in line for line in by_priority["assumptions"]),
+        by_priority["assumptions"],
+    )
+
+
+def test_evaluate_jobs_rechecks_a_plan() -> None:
+    plan = build_plan(ORDERS, FACTORY, solar_map("2026-12-07", "2026-12-08"), TARIFF, NOW, "solarflow")
+    same = evaluate_jobs(plan["jobs"], FACTORY, solar_map("2026-12-07", "2026-12-08"), TARIFF)
+    check(
+        "the same forecast gives the same totals",
+        all(same["totals"][key] == plan["totals"][key] for key in ("solar_kwh", "grid_kwh", "cost_jod", "co2_kg")),
+        (same["totals"], plan["totals"]),
+    )
+    cloudy = evaluate_jobs(plan["jobs"], FACTORY, solar_map("2026-12-07", "2026-12-08", midday_kw=0.0), TARIFF)
+    check("a sunless forecast removes the solar", cloudy["totals"]["solar_kwh"] == 0.0, cloudy)
+    check("a sunless forecast raises the grid energy", cloudy["totals"]["grid_kwh"] > plan["totals"]["grid_kwh"], cloudy)
+
+
 def main() -> None:
     test_contract_and_solar_preference()
     test_baseline_starts_earliest()
@@ -502,6 +616,11 @@ def main() -> None:
     test_busy_hours_are_kept_free()
     test_score_prefers_fewer_machine_hours()
     test_score_counts_solar_already_used()
+    test_energy_classes()
+    test_allow_late_delivers_instead_of_dropping()
+    test_deliver_late_protects_other_orders()
+    test_priority_first_policy()
+    test_evaluate_jobs_rechecks_a_plan()
     print("\nAll scheduler tests passed.")
 
 

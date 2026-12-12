@@ -80,13 +80,27 @@ def format_plan_card(plan_id: str, plan: dict) -> str:
         f"💰 Cost: {totals.get('cost_jod', 0)} JOD | 🌍 CO₂: {totals.get('co2_kg', 0)} kg",
         f"⏱ On time: {totals.get('on_time', 0)} | Late: {totals.get('late', 0)}",
     ]
+    if "class_a" in totals:
+        lines.append(
+            f"🏷 A solar only: {totals['class_a']} | B needs grid: {totals['class_b']} "
+            f"| C late/cannot meet: {totals['class_c']}"
+        )
+    saved = plan.get("comparison", {}).get("saved")
+    percent = plan.get("comparison", {}).get("saved_percent", {})
+    if saved:
+        lines.append(
+            f"📉 vs baseline: saves {saved['cost_jod']} JOD ({percent.get('cost_jod', 0)}%), "
+            f"{saved['co2_kg']} kg CO₂, {saved['grid_kwh']} kWh grid"
+        )
 
     if orders:
         lines.append("")
         for order in orders[:MAX_CARD_LINES]:
+            tag = f" [{order['energy_class']}]" if order.get("energy_class") else ""
+            late = f" ⚠️ LATE by {order['late_hours']} h" if order.get("late_hours") else ""
             lines.append(
-                f"• {order['id']}: {order['units']} units, done {hm(order['finish_at'])} "
-                f"(deadline {hm(order['deadline'])})"
+                f"• {order['id']}{tag}: {order['units']} units, done {hm(order['finish_at'])} "
+                f"(deadline {hm(order['deadline'])}){late}"
             )
         if len(orders) > MAX_CARD_LINES:
             lines.append(f"• … and {len(orders) - MAX_CARD_LINES} more")

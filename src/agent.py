@@ -49,7 +49,7 @@ TARIFF_FILE = BASE_DIR / "data" / "tariff.json"
 DEFAULT_FACTORY_URL = "http://127.0.0.1:5000"
 
 # Stop a confused model from looping forever. Each round is one model call.
-MAX_TOOL_ROUNDS = 8
+MAX_TOOL_ROUNDS = 12
 REQUEST_TIMEOUT = 60.0
 MAX_TOKENS = 2048
 
@@ -86,7 +86,23 @@ Rules you must follow:
   never pass plan numbers yourself.
 - After propose_plan, reply with the plan ID and the key totals copied from the
   tool result: solar kWh, grid kWh, cost in JOD, CO2 in kg, and on-time/late.
-- If run_scheduler lists infeasible orders, mention them and the reason.
+- After add_order, update_order, or cancel_order succeeds, re-plan right away:
+  call run_scheduler and then propose_plan, so the manager sees the new full
+  schedule for every active order, not only the changed one. Skip this only if
+  the manager says not to plan yet.
+- Every plan classifies orders: class A = on time on solar alone, class B = on
+  time but needs grid power, class C = late or cannot meet its deadline. Report
+  the class counts from the plan totals.
+- Each solarflow plan carries "comparison": the same orders planned by the
+  baseline (earliest start). Report the savings exactly as given there.
+- If run_scheduler lists infeasible orders, mention them and the reason, then
+  call compare_alternatives. Present the options it returns (at most three)
+  with their trade-offs, copying its numbers. Propose the recommended option
+  with propose_plan(strategy=<option id>) and tell the manager they can ask for
+  another option instead. A late delivery is only a proposal: the manager
+  decides, and the customer's deadline itself is never changed.
+- Use check_plan_forecast when the manager asks whether an approved plan still
+  holds, or about a weather change. Use monthly_report for a monthly summary.
 - If the plan has a solar_warning, tell the manager plainly that the real
   forecast was unavailable for those dates and they count as zero solar.
 - You may propose a plan. You cannot approve it, schedule it, or start a
@@ -226,6 +242,50 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "compare_alternatives",
+        "description": (
+            "When some orders cannot meet their deadlines, build alternative "
+            "plans (deliver late instead of dropping, or highest priority first), "
+            "rank them, and return the best three with their trade-offs."
+        ),
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "check_plan_forecast",
+        "description": (
+            "Re-check an approved plan against the latest real solar forecast: "
+            "same jobs, new forecast. Returns the change in solar, grid, cost, "
+            "and CO2, and whether it is significant."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "plan_id": {
+                    "type": "string",
+                    "description": "A scheduled PLAN-... ID; default: the latest scheduled plan.",
+                }
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "monthly_report",
+        "description": (
+            "Write a monthly CSV report of approved plans: energy, cost, CO2, "
+            "deadline compliance, and savings against the baseline."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "month": {
+                    "type": "string",
+                    "description": "Month as YYYY-MM; default: the simulated clock's month.",
+                }
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "propose_plan",
         "description": (
             "Save the plan that run_scheduler just computed in this conversation "
@@ -237,8 +297,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "strategy": {
                     "type": "string",
-                    "enum": ["solarflow", "baseline"],
-                    "description": "Which run_scheduler result to propose; default solarflow.",
+                    "enum": ["solarflow", "baseline", "deliver_late", "priority_first"],
+                    "description": (
+                        "Which computed plan to propose: a run_scheduler strategy, or an "
+                        "option id from compare_alternatives. Default solarflow."
+                    ),
                 }
             },
             "additionalProperties": False,
@@ -469,44 +532,303 @@ def _solar_by_date(
     return curves, sources
 
 
-def tool_run_scheduler(arguments: dict, context: AgentContext) -> dict:
-    strategy = _strategy(arguments)
+ALTERNATIVES = {
+    "solarflow": {
+        "policy": "deadline",
+        "allow_late": False,
+        "description": "Solar-first plan; orders that cannot meet their deadline are left out.",
+    },
+    "deliver_late": {
+        "policy": "deadline",
+        "allow_late": True,
+        "description": "Every other order stays on time; orders that cannot meet their deadline are delivered as soon as possible after them.",
+    },
+    "priority_first": {
+        "policy": "priority",
+        "allow_late": True,
+        "description": "Highest-priority orders claim capacity first, even if that makes lower-priority orders late.",
+    },
+}
+PLAN_CHOICES = ("solarflow", "baseline", "deliver_late", "priority_first")
 
+
+def _planning_inputs(context: AgentContext) -> dict:
+    """Everything the scheduler needs, fetched once per tool call."""
     clock = tool_get_clock({}, context)["clock"]
     now = datetime.fromisoformat(clock)
     factory = context.get_json(f"{context.factory_url}/config")
     orders = database.get_active_orders()
     if not orders:
-        return {"error": "There are no active orders to schedule."}
-
+        raise ValueError("There are no active orders to schedule.")
     solar_by_date, solar_sources = _solar_by_date(orders, now, factory, context)
+    return {
+        "orders": orders,
+        "factory": factory,
+        "solar_by_date": solar_by_date,
+        "solar_sources": solar_sources,
+        "now": now,
+        "busy": _busy_jobs(context),
+    }
+
+
+def _build(inputs: dict, context: AgentContext, strategy: str = "solarflow",
+           policy: str = "deadline", allow_late: bool = False) -> dict:
     plan = scheduler.build_plan(
-        orders,
-        factory,
-        solar_by_date,
+        inputs["orders"],
+        inputs["factory"],
+        inputs["solar_by_date"],
         context.tariff,
-        now,
+        inputs["now"],
         strategy,
-        busy=_busy_jobs(context),
+        busy=inputs["busy"],
+        order_policy=policy,
+        allow_late=allow_late,
     )
-    plan["solar_sources"] = solar_sources
-    unavailable = sorted(day for day, source in solar_sources.items() if source == "fallback")
+    plan["solar_sources"] = inputs["solar_sources"]
+    unavailable = sorted(
+        day for day, source in inputs["solar_sources"].items() if source == "fallback"
+    )
     if unavailable:
         plan["solar_warning"] = (
             "The real solar forecast could not be fetched for "
             f"{', '.join(unavailable)}; those dates count as zero solar."
         )
+    return plan
+
+
+def _attach_comparison(plan: dict, baseline: dict) -> None:
+    """Python-computed savings against the baseline for the same orders."""
+    mine, base = plan["totals"], baseline["totals"]
+    saved = {
+        "grid_kwh": round(base["grid_kwh"] - mine["grid_kwh"], 2),
+        "cost_jod": round(base["cost_jod"] - mine["cost_jod"], 3),
+        "co2_kg": round(base["co2_kg"] - mine["co2_kg"], 2),
+    }
+    percent = {
+        key: round(100.0 * saved[key] / base[key], 1) if base[key] else 0.0
+        for key in saved
+    }
+    plan["comparison"] = {
+        "baseline_totals": {k: base[k] for k in ("solar_kwh", "grid_kwh", "cost_jod", "co2_kg", "on_time", "late")},
+        "saved": saved,
+        "saved_percent": percent,
+        "same_orders": sorted(row["id"] for row in plan["orders"])
+        == sorted(row["id"] for row in baseline["orders"]),
+    }
+
+
+def tool_run_scheduler(arguments: dict, context: AgentContext) -> dict:
+    strategy = _strategy(arguments)
+    inputs = _planning_inputs(context)
+    plan = _build(inputs, context, strategy)
+    if strategy == "solarflow":
+        _attach_comparison(plan, _build(inputs, context, "baseline"))
     context.last_plans[strategy] = copy.deepcopy(plan)
     return plan
 
 
+def _option_summary(option: str, plan: dict) -> dict:
+    late = [
+        {"order_id": row["id"], "late_hours": row["late_hours"], "deadline": row["deadline"],
+         "finish_at": row["finish_at"]}
+        for row in plan["orders"] if row["status"] == "late"
+    ]
+    return {
+        "option": option,
+        "description": ALTERNATIVES[option]["description"],
+        "orders_planned": len(plan["orders"]),
+        "left_out": [item["order_id"] for item in plan["infeasible"]],
+        "late": late,
+        "totals": plan["totals"],
+        "saved_vs_baseline": plan.get("comparison", {}).get("saved"),
+    }
+
+
+def tool_compare_alternatives(arguments: dict, context: AgentContext) -> dict:
+    inputs = _planning_inputs(context)
+    baseline = _build(inputs, context, "baseline", allow_late=True)
+    built = {}
+    for option, setup in ALTERNATIVES.items():
+        plan = _build(inputs, context, "solarflow", setup["policy"], setup["allow_late"])
+        _attach_comparison(plan, baseline)
+        built[option] = plan
+
+    # Drop options that produce exactly the same jobs as a better one.
+    unique: dict[str, dict] = {}
+    for option, plan in built.items():
+        if not any(plan["jobs"] == other["jobs"] for other in unique.values()):
+            unique[option] = plan
+
+    def rank(option: str) -> tuple:
+        plan = unique[option]
+        totals = plan["totals"]
+        return (len(plan["infeasible"]), totals["late"], totals["late_hours"], totals["cost_jod"])
+
+    ordered = sorted(unique, key=rank)[:3]
+    for option in ordered:
+        context.last_plans[option] = copy.deepcopy(unique[option])
+    return {
+        "recommended": ordered[0],
+        "ranking": "fewest orders left out, then fewest late orders, then fewest late hours, then lowest cost",
+        "options": [_option_summary(option, unique[option]) for option in ordered],
+    }
+
+
+def _plan_dates(jobs: list[dict]) -> list[str]:
+    return sorted({job["start_at"][:10] for job in jobs})
+
+
+def tool_check_plan_forecast(arguments: dict, context: AgentContext) -> dict:
+    plan_id = arguments.get("plan_id")
+    if plan_id:
+        record = database.get_plan_record(plan_id)
+        if record is None:
+            raise ValueError(f"unknown plan {plan_id}")
+    else:
+        scheduled = database.list_plans(["scheduled", "running"])
+        if not scheduled:
+            raise ValueError("there is no approved plan to check yet")
+        record = scheduled[-1]
+    plan = record["plan"]
+    if record["status"] not in ("scheduled", "running", "done"):
+        raise ValueError(f"plan {record['plan_id']} is {record['status']}, not approved")
+
+    factory = context.get_json(f"{context.factory_url}/config")
+    solar_config = factory.get("solar", {})
+    peak_kw = float(solar_config.get("peak_kw", 80.0))
+    loss_factor = float(solar_config.get("loss_factor", 0.8))
+    latest: dict[str, list] = {}
+    unavailable = []
+    for day in _plan_dates(plan["jobs"]):
+        curve = context.solar_curve(day, peak_kw=peak_kw, loss_factor=loss_factor, force_refresh=True)
+        if getattr(curve, "source", "") == "fallback":
+            unavailable.append(day)
+        else:
+            latest[day] = list(curve)
+    if unavailable and not latest:
+        raise ValueError("the latest forecast could not be fetched; try again later")
+
+    now_totals = scheduler.evaluate_jobs(plan["jobs"], factory, latest, context.tariff)["totals"]
+    planned = plan["totals"]
+    change = {
+        key: round(now_totals[key] - planned[key], 3 if key == "cost_jod" else 2)
+        for key in ("solar_kwh", "grid_kwh", "cost_jod", "co2_kg")
+    }
+    solar_percent = round(100.0 * change["solar_kwh"] / planned["solar_kwh"], 1) if planned["solar_kwh"] else 0.0
+    significant = abs(change["solar_kwh"]) >= max(5.0, 0.10 * planned["solar_kwh"])
+    if significant:
+        advice = (
+            "The forecast changed significantly. The queued jobs stay as approved "
+            "(the prototype cannot replace a queued plan); the manager can decide "
+            "whether to plan remaining or new orders differently."
+        )
+    else:
+        advice = "The approved plan still holds; no action is needed."
+    result = {
+        "plan_id": record["plan_id"],
+        "planned": {k: planned[k] for k in change},
+        "latest_forecast": now_totals,
+        "change": change,
+        "solar_change_percent": solar_percent,
+        "significant": significant,
+        "advice": advice,
+    }
+    if unavailable:
+        result["warning"] = f"No fresh forecast for {', '.join(unavailable)}; those dates were left out."
+    return result
+
+
+def tool_monthly_report(arguments: dict, context: AgentContext) -> dict:
+    month = arguments.get("month")
+    if month is None:
+        month = tool_get_clock({}, context)["clock"][:7]
+    if not isinstance(month, str):
+        raise ValueError("month must look like 2026-12")
+    try:
+        month = datetime.strptime(month, "%Y-%m").strftime("%Y-%m")
+    except ValueError as error:
+        raise ValueError("month must look like 2026-12") from error
+
+    records = [
+        record for record in database.list_plans(["scheduled", "running", "done"])
+        if record["plan"].get("jobs")
+        and min(job["start_at"] for job in record["plan"]["jobs"]).startswith(month)
+    ]
+    keys = ("solar_kwh", "grid_kwh", "cost_jod", "co2_kg")
+    sums = {key: 0.0 for key in keys}
+    base_sums = {key: 0.0 for key in keys}
+    on_time = late = with_baseline = 0
+    context.reports_dir.mkdir(parents=True, exist_ok=True)
+    path = context.reports_dir / f"monthly-{month}.csv"
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow([
+            "plan_id", "status", "orders", "on_time", "late", "solar_kwh", "grid_kwh",
+            "cost_jod", "co2_kg", "baseline_cost_jod", "saved_cost_jod", "saved_co2_kg",
+        ])
+        for record in records:
+            plan = record["plan"]
+            totals = plan["totals"]
+            comparison = plan.get("comparison")
+            for key in keys:
+                sums[key] += totals[key]
+            on_time += totals["on_time"]
+            late += totals["late"]
+            if comparison:
+                with_baseline += 1
+                for key in keys:
+                    base_sums[key] += comparison["baseline_totals"][key]
+            writer.writerow([
+                record["plan_id"], record["status"], len(plan["orders"]), totals["on_time"],
+                totals["late"], totals["solar_kwh"], totals["grid_kwh"], totals["cost_jod"],
+                totals["co2_kg"],
+                comparison["baseline_totals"]["cost_jod"] if comparison else "",
+                comparison["saved"]["cost_jod"] if comparison else "",
+                comparison["saved"]["co2_kg"] if comparison else "",
+            ])
+        writer.writerow([
+            "TOTAL", "", on_time + late, on_time, late,
+            round(sums["solar_kwh"], 2), round(sums["grid_kwh"], 2),
+            round(sums["cost_jod"], 3), round(sums["co2_kg"], 2),
+            round(base_sums["cost_jod"], 3) if with_baseline else "",
+            round(base_sums["cost_jod"] - sums["cost_jod"], 3) if with_baseline == len(records) and records else "",
+            round(base_sums["co2_kg"] - sums["co2_kg"], 2) if with_baseline == len(records) and records else "",
+        ])
+
+    deliveries = on_time + late
+    summary = {
+        "month": month,
+        "path": str(path),
+        "approved_plans": len(records),
+        "planned_deliveries": deliveries,
+        "on_time": on_time,
+        "late": late,
+        "on_time_percent": round(100.0 * on_time / deliveries, 1) if deliveries else None,
+        "totals": {
+            "solar_kwh": round(sums["solar_kwh"], 2),
+            "grid_kwh": round(sums["grid_kwh"], 2),
+            "cost_jod": round(sums["cost_jod"], 3),
+            "co2_kg": round(sums["co2_kg"], 2),
+        },
+        "note": "Planned figures from approved plans (simulation), not metered results.",
+    }
+    if records and with_baseline == len(records):
+        summary["saved_vs_baseline"] = {
+            "grid_kwh": round(base_sums["grid_kwh"] - sums["grid_kwh"], 2),
+            "cost_jod": round(base_sums["cost_jod"] - sums["cost_jod"], 3),
+            "co2_kg": round(base_sums["co2_kg"] - sums["co2_kg"], 2),
+        }
+    return summary
+
+
 def tool_propose_plan(arguments: dict, context: AgentContext) -> dict:
-    strategy = _strategy(arguments)
+    strategy = arguments.get("strategy", "solarflow")
+    if strategy not in PLAN_CHOICES:
+        raise ValueError(f"strategy must be one of {', '.join(PLAN_CHOICES)}")
     plan = context.last_plans.get(strategy)
     if plan is None:
-        raise ValueError(
-            f"call run_scheduler with strategy {strategy!r} before propose_plan"
-        )
+        source = "compare_alternatives" if strategy in ("deliver_late", "priority_first") else f"run_scheduler with strategy {strategy!r}"
+        raise ValueError(f"call {source} before propose_plan")
     if not plan.get("jobs"):
         raise ValueError("the plan has no jobs, so there is nothing to approve")
     stored = copy.deepcopy(plan)
@@ -598,6 +920,9 @@ TOOL_HANDLERS: dict[str, Callable[[dict, AgentContext], dict]] = {
     "get_clock": tool_get_clock,
     "get_solar_forecast": tool_get_solar_forecast,
     "run_scheduler": tool_run_scheduler,
+    "compare_alternatives": tool_compare_alternatives,
+    "check_plan_forecast": tool_check_plan_forecast,
+    "monthly_report": tool_monthly_report,
     "propose_plan": tool_propose_plan,
     "create_report": tool_create_report,
 }

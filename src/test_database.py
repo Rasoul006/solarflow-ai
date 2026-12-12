@@ -307,6 +307,17 @@ def main() -> None:
                 "get_plan_record returns None for an unknown plan",
                 database.get_plan_record("PLAN-ffffffff") is None,
             )
+            listed = database.list_plans()
+            check("list_plans returns every plan", plan_id in [item["plan_id"] for item in listed], listed)
+            check(
+                "list_plans filters by status",
+                [item["plan_id"] for item in database.list_plans(["failed"])] == [plan_id]
+                and database.list_plans(["scheduled"]) == [],
+            )
+            check(
+                "list_plans rejects an unknown status",
+                "unknown plan status" in error_message(lambda: database.list_plans(["finished"])),
+            )
             check(
                 "updating an unknown plan is rejected",
                 "unknown plan" in error_message(

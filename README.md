@@ -64,7 +64,18 @@ and opens a chat. It also prints the dashboard address
 `Add order ORD-20: 300 units by 2026-12-17T16:00, priority 1` ·
 `ORD-3 should be 1200 units` · `Cancel ORD-6` ·
 `Run the baseline plan for comparison` · `خطط كل الطلبيات` ·
-an off-topic question (it politely declines). Answer `no` to see a plan
+an off-topic question (it politely declines).
+
+**An order that cannot meet its deadline** (shows the alternatives step):
+`Add order ORD-RUSH: 4000 units by 2026-12-16T19:00, priority 1`. The agent
+re-plans everything, finds the order impossible, compares alternatives
+(deliver it late while every other order stays on time, or put it first and
+let lower-priority orders slip), recommends one, and asks you to approve.
+Then try `Propose the priority first option instead`.
+
+After approving a plan: `Does the approved plan still hold with the latest
+weather forecast?` (re-checks it against a fresh forecast) and
+`Give me the monthly report` (writes `reports/monthly-2026-12.csv`). Answer `no` to see a plan
 rejected with nothing started. Type `/help` for all commands, `/quit` to stop.
 
 Each run starts from a fresh demo database (`data/demo.db`); add `--keep` to
@@ -81,12 +92,17 @@ continue from the last run, or `--port 5001` if port 5000 is busy.
 3. The scheduler places every job inside work hours (06:00–20:00), never
    overlaps a machine, meets deadlines, and picks the hours with the lowest
    grid cost per unit produced.
-4. The bot shows a plan card (with a warning if the real forecast was
-   unavailable for a date, which then counts as zero solar): solar kWh, grid kWh, cost (JOD), CO₂ (kg), and
+4. Each order is classified: **A** on time on solar alone, **B** on time
+   but needs grid power, **C** late or cannot meet its deadline. If an order
+   cannot meet its deadline, the agent compares alternative plans and
+   recommends the best one.
+5. The bot shows a plan card (with a warning if the real forecast was
+   unavailable for a date, which then counts as zero solar), including the
+   savings against the baseline for the same orders: solar kWh, grid kWh, cost (JOD), CO₂ (kg), and
    on-time/late counts. All numbers are computed by Python.
-5. The manager presses **Approve**. Only then does the bot create an approval
+6. The manager presses **Approve**. Only then does the bot create an approval
    and send the exact plan to the controller, which queues the jobs.
-6. The simulated factory runs the queue; the dashboard shows machines, the
+7. The simulated factory runs the queue; the dashboard shows machines, the
    meter, and finished jobs.
 
 Example result for the 8 sample orders on 16 December 2026 (simulation, real
