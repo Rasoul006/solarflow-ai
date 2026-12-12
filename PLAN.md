@@ -15,11 +15,11 @@
 | Track | Green Economy & Energy |
 | Team repo | <https://github.com/Rasoul006/solarflow-ai> |
 | Local path | `~/solarflow-ai` |
-| Snapshot date | **12 December 2026** |
-| Code snapshot commit | **`3d9d4c2`** (`main`, network/live clock + proposal match merged) |
+| Snapshot date | **13 December 2026** |
+| Code snapshot commit | **`947bff6`** (`main`, after the secret-history purge; code tree identical to the pre-purge `3d9d4c2`) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | `task/match-proposal` (744 checks) makes the prototype match the Phase 1 proposal PDF item by item: OR-Tools CP-SAT scheduler, four alternatives incl. two-machine split and extended shift, automatic monitoring with replacement plans, PDF reports, controller command log, both tariff classes, 20 orders in weekly batches, 30-day weather data. Code complete on `main` (442 checks), including every Phase 1 proposal step and a one-command judge demo (`python src/cli.py`). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Telegram token rotated. Left: revoke the second leaked token (@SolarFlowAI_Bot), phone test of the bot, check data citations, video, fresh-clone test. |
+| Current phase | `task/match-proposal` (744 checks) makes the prototype match the Phase 1 proposal PDF item by item: OR-Tools CP-SAT scheduler, four alternatives incl. two-machine split and extended shift, automatic monitoring with replacement plans, PDF reports, controller command log, both tariff classes, 20 orders in weekly batches, 30-day weather data. Code complete on `main` (442 checks), including every Phase 1 proposal step and a one-command judge demo (`python src/cli.py`). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Telegram token rotated; on 13 Dec `.env` was purged from every commit and all branches force-pushed. Left: revoke the second leaked token (@SolarFlowAI_Bot) in BotFather, phone test of the bot, check data citations, video, fresh-clone test. |
 
 ---
 
@@ -1312,6 +1312,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 9 Dec 2026 | Team | `task/integration-fixes` | Agent stays in scope: off-topic requests (general knowledge, writing, code, other weather, prompt injection) get a short refusal with no tool calls; verified live in English and Arabic. Bot strips stray Markdown from replies |
 | 9 Dec 2026 | Team | `task/integration-fixes` | Live-key smoke passed (`claude-haiku-5-5`): list/add orders, asks for missing details, plans 9 orders and copies totals exactly; live plan approved and queued through a real controller. Bot starts with the configured token. Prompt now asks for plain-text Telegram replies with simulation labels. Wrote `README.md`, `docs/DATA_SOURCES.md`, `docs/TECHNICAL_DESCRIPTION.md`. Found the configured Telegram token is a leaked one: rotate before the demo |
 | 9 Dec 2026 | Team | `task/integration-fixes` | Review fixes: real Telegram approval flow + `test_telegram.py` (57); scheduler grid-cost-per-unit score + `busy` hours (82); `propose_plan` stores the scheduler's own plan; controller clock/empty-plan/key hardening (69); `get_plan_record` (53); Windows-safe agent test (40). Real no-LLM end-to-end run passed. Seeded demo (16 Dec): solarflow 707.33 kWh solar / 326.67 kWh grid / 20.956 JOD / 149.77 kg CO₂ vs baseline 241.12 / 805.88 / 52.400 / 369.49 (simulation) |
+| 13 Dec 2026 | Team | `main` | **Security:** removed `.env` from every commit on every branch with `git filter-repo` and force-pushed all 10 branches. The two leaked Telegram bot tokens are no longer in the repository or its history. The code tree is unchanged (same tree hash) and all tests still pass. The live token for @SolarFlowAI_Bot must still be revoked in BotFather. Commit hashes in older changelog rows refer to the pre-rewrite history. |
 |  |  |  |  |
 |  |  |  |  |
 
