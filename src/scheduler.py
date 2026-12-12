@@ -179,7 +179,7 @@ def _order_id(order: dict) -> str:
     return str(value)
 
 
-def _normalise_orders(orders: list[dict]) -> list[dict]:
+def _normalise_orders(orders: list[dict], order_policy: str = "deadline") -> list[dict]:
     normalised = []
     seen = set()
     for order in orders:
@@ -199,6 +199,10 @@ def _normalise_orders(orders: list[dict]) -> list[dict]:
             }
         )
 
+    if order_policy == "priority":
+        # Alternative: most important orders claim capacity first, even if a
+        # less important order has an earlier deadline.
+        return sorted(normalised, key=lambda item: (item["priority"], item["deadline"], item["id"]))
     # Earliest deadline first. Priority breaks ties; lower number is higher
     # priority. The id makes the result deterministic.
     return sorted(normalised, key=lambda item: (item["deadline"], item["priority"], item["id"]))
@@ -491,6 +495,8 @@ def build_plan(
     now: datetime,
     strategy: str = "solarflow",
     busy: list[dict] | None = None,
+    order_policy: str = "deadline",
+    allow_late: bool = False,
 ) -> dict:
     """Build a deterministic production plan.
 
@@ -504,12 +510,26 @@ def build_plan(
         busy: Optional jobs already queued in the controller, as dictionaries
             with machine_id, start_at, and end_at. Those machine-hours are
             kept free so the new plan never overlaps the existing queue.
+        order_policy: "deadline" (earliest deadline first, the default) or
+            "priority" (highest priority first). Used to build alternatives.
+        allow_late: When True, an order that cannot meet its deadline is
+            still scheduled as early as possible after it and marked late,
+            instead of being left out as infeasible. With the deadline policy
+            late orders are placed after all others, so they never make
+            another order late; with the priority policy they are placed in
+            priority order. Used for alternatives.
+
+    Every scheduled order gets an ``energy_class``: "A" on time on solar
+    alone, "B" on time but needs grid power, "C" late. Infeasible orders
+    are class C too.
     """
     if strategy not in ("solarflow", "baseline"):
         raise ValueError("strategy must be 'solarflow' or 'baseline'")
+    if order_policy not in ("deadline", "priority"):
+        raise ValueError("order_policy must be 'deadline' or 'priority'")
 
     now = _parse_datetime(now)
-    normalised_orders = _normalise_orders(orders)
+    normalised_orders = _normalise_orders(orders, order_policy)
     assumptions = list(DEFAULT_ASSUMPTIONS)
     if strategy == "baseline":
         assumptions.append(
@@ -533,10 +553,20 @@ def build_plan(
                 "co2_kg": 0.0,
                 "on_time": 0,
                 "late": 0,
+                "late_hours": 0,
+                "class_a": 0,
+                "class_b": 0,
+                "class_c": 0,
             },
             "infeasible": [],
             "assumptions": assumptions,
         }
+    if order_policy == "priority":
+        assumptions.append("orders are planned highest priority first, then by deadline")
+    if allow_late:
+        assumptions.append(
+            "orders that cannot meet their deadline are scheduled as early as possible after it and marked late"
+        )
 
     start = _ceil_hour(now)
     max_deadline = max(order["deadline"] for order in normalised_orders)
@@ -556,22 +586,34 @@ def build_plan(
     infeasible_orders = []
     for order in normalised_orders:
         if _capacity_before(slots, order["deadline"]) < order["units"]:
-            infeasible_orders.append(
-                (
-                    order,
-                    f"not enough machine-hours before deadline "
-                    f"{_format_datetime(order['deadline'])}",
-                )
+            reason = (
+                f"not enough machine-hours before deadline "
+                f"{_format_datetime(order['deadline'])}"
             )
+        elif not _reserve_slots_for_order(order, slots, strategy, order["deadline"]):
+            reason = "planning failed to reserve enough machine-hours"
+        else:
+            scheduled_orders.append(order)
             continue
 
-        if not _reserve_slots_for_order(order, slots, strategy, order["deadline"]):
-            infeasible_orders.append(
-                (order, "planning failed to reserve enough machine-hours")
-            )
-            continue
+        # Late delivery. With the priority policy the late order claims the
+        # earliest capacity at once, even if later orders slip. Otherwise it
+        # waits until every other order is placed, so it does not make them
+        # late too.
+        if allow_late and order_policy == "priority":
+            if _reserve_slots_for_order(order, slots, "baseline", horizon_end):
+                scheduled_orders.append(order)
+                continue
+        infeasible_orders.append((order, reason))
 
-        scheduled_orders.append(order)
+    if allow_late and order_policy != "priority":
+        still_infeasible = []
+        for order, reason in infeasible_orders:
+            if _reserve_slots_for_order(order, slots, "baseline", horizon_end):
+                scheduled_orders.append(order)
+            else:
+                still_infeasible.append((order, reason))
+        infeasible_orders = still_infeasible
 
     # Estimate infeasible finishes only after every feasible order has had a
     # chance to reserve capacity. The estimate marks slots as used, so it must
@@ -600,19 +642,28 @@ def build_plan(
         finish = max(_parse_datetime(job["end_at"]) for job in order_jobs)
         order_metrics = metrics[order["id"]]
         status = "on_time" if finish <= order["deadline"] else "late"
-        order_rows.append(
-            {
-                "id": order["id"],
-                "units": order["units"],
-                "deadline": _format_datetime(order["deadline"]),
-                "finish_at": _format_datetime(finish),
-                "status": status,
-                "solar_kwh": _round(order_metrics["solar_kwh"], 2),
-                "grid_kwh": _round(order_metrics["grid_kwh"], 2),
-                "cost_jod": _round(order_metrics["cost_jod"], 3),
-                "co2_kg": _round(order_metrics["co2_kg"], 2),
-            }
-        )
+        grid_kwh = _round(order_metrics["grid_kwh"], 2)
+        if status == "late":
+            energy_class = "C"
+        elif grid_kwh == 0:
+            energy_class = "A"
+        else:
+            energy_class = "B"
+        row = {
+            "id": order["id"],
+            "units": order["units"],
+            "deadline": _format_datetime(order["deadline"]),
+            "finish_at": _format_datetime(finish),
+            "status": status,
+            "energy_class": energy_class,
+            "solar_kwh": _round(order_metrics["solar_kwh"], 2),
+            "grid_kwh": grid_kwh,
+            "cost_jod": _round(order_metrics["cost_jod"], 3),
+            "co2_kg": _round(order_metrics["co2_kg"], 2),
+        }
+        if status == "late":
+            row["late_hours"] = int((finish - order["deadline"]).total_seconds() // 3600)
+        order_rows.append(row)
 
     for date_str in sorted(missing_dates):
         assumptions.append(
@@ -626,7 +677,15 @@ def build_plan(
         "co2_kg": _round(sum(row["co2_kg"] for row in order_rows), 2),
         "on_time": sum(1 for row in order_rows if row["status"] == "on_time"),
         "late": sum(1 for row in order_rows if row["status"] == "late"),
+        "late_hours": sum(row.get("late_hours", 0) for row in order_rows),
+        "class_a": sum(1 for row in order_rows if row["energy_class"] == "A"),
+        "class_b": sum(1 for row in order_rows if row["energy_class"] == "B"),
+        "class_c": sum(1 for row in order_rows if row["energy_class"] == "C") + len(infeasible),
     }
+    assumptions.append(
+        "class A = on time on solar alone; B = on time but needs grid power; "
+        "C = late or cannot meet its deadline"
+    )
 
     return {
         "jobs": jobs,
@@ -635,6 +694,28 @@ def build_plan(
         "infeasible": infeasible,
         "assumptions": assumptions,
     }
+
+
+def evaluate_jobs(
+    jobs: list[dict],
+    factory: dict,
+    solar_by_date: dict,
+    tariff: dict,
+) -> dict:
+    """Energy totals for fixed jobs under a given solar forecast.
+
+    Used to re-check an approved plan against a newer forecast: the jobs
+    stay the same, only the solar curve changes.
+    """
+    missing: set[str] = set()
+    metrics = _energy_metrics(jobs, factory, solar_by_date, tariff, missing)
+    totals = {
+        "solar_kwh": _round(sum(m["solar_kwh"] for m in metrics.values()), 2),
+        "grid_kwh": _round(sum(m["grid_kwh"] for m in metrics.values()), 2),
+        "cost_jod": _round(sum(m["cost_jod"] for m in metrics.values()), 3),
+        "co2_kg": _round(sum(m["co2_kg"] for m in metrics.values()), 2),
+    }
+    return {"totals": totals, "missing_dates": sorted(missing)}
 
 
 def _load_json(path: Path) -> dict | list:

@@ -313,6 +313,35 @@ def get_plan_record(plan_id: str) -> dict[str, Any] | None:
     }
 
 
+def list_plans(statuses: list[str] | None = None) -> list[dict[str, Any]]:
+    """Plans as get_plan_record dictionaries, oldest first.
+
+    ``statuses`` limits the list, for example ``["scheduled"]``.
+    """
+    query = "SELECT id, plan_json, status, approval_id, error, created_at, updated_at FROM plans"
+    params: tuple = ()
+    if statuses:
+        for status in statuses:
+            _check_plan_status(status)
+        query += f" WHERE status IN ({', '.join('?' for _ in statuses)})"
+        params = tuple(statuses)
+    query += " ORDER BY created_at, rowid"
+    with closing(_connect()) as conn:
+        rows = conn.execute(query, params).fetchall()
+    return [
+        {
+            "plan_id": row["id"],
+            "status": row["status"],
+            "approval_id": row["approval_id"],
+            "error": row["error"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "plan": json.loads(row["plan_json"]),
+        }
+        for row in rows
+    ]
+
+
 def set_plan_status(
     plan_id: str,
     status: str,

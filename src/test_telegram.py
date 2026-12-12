@@ -226,6 +226,23 @@ def run_checks() -> None:
     for expected in ("PLAN-0000abcd", "30.75", "4.25", "0.251", "1.95", "On time: 2", "M1, M2"):
         check(f"card shows {expected}", expected in card, card)
     check("card is labelled a simulation", "Simulation" in card, card)
+    rich_plan = {
+        **PLAN,
+        "orders": [
+            {**PLAN["orders"][0], "energy_class": "B"},
+            {**PLAN["orders"][1], "energy_class": "C", "status": "late", "late_hours": 5},
+        ],
+        "totals": {**PLAN["totals"], "class_a": 0, "class_b": 1, "class_c": 1},
+        "comparison": {
+            "saved": {"cost_jod": 1.234, "co2_kg": 5.67, "grid_kwh": 12.3},
+            "saved_percent": {"cost_jod": 40.1, "co2_kg": 39.0, "grid_kwh": 39.0},
+        },
+    }
+    rich = telegram_bot.format_plan_card("PLAN-0000abcd", rich_plan)
+    check("the card shows the class counts", "A solar only: 0 | B needs grid: 1 | C late/cannot meet: 1" in rich, rich)
+    check("the card tags each order with its class", "ORD-1 [B]" in rich and "ORD-2 [C]" in rich, rich)
+    check("the card flags a late order", "LATE by 5 h" in rich, rich)
+    check("the card shows savings against the baseline", "saves 1.234 JOD (40.1%)" in rich, rich)
     warned = telegram_bot.format_plan_card(
         "PLAN-0000abcd", {**PLAN, "solar_warning": "The real solar forecast could not be fetched for 2026-12-16"}
     )
