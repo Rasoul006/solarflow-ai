@@ -19,7 +19,7 @@
 | Code snapshot commit | **`947bff6`** (`main`, after the secret-history purge; code tree identical to the pre-purge `3d9d4c2`) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | `task/match-proposal` (744 checks) makes the prototype match the Phase 1 proposal PDF item by item: OR-Tools CP-SAT scheduler, four alternatives incl. two-machine split and extended shift, automatic monitoring with replacement plans, PDF reports, controller command log, both tariff classes, 20 orders in weekly batches, 30-day weather data. Code complete on `main` (442 checks), including every Phase 1 proposal step and a one-command judge demo (`python src/cli.py`). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Telegram token rotated; on 13 Dec `.env` was purged from every commit and all branches force-pushed. Left: revoke the second leaked token (@SolarFlowAI_Bot) in BotFather, phone test of the bot, check data citations, video, fresh-clone test. |
+| Current phase | `task/match-proposal` (744 checks) makes the prototype match the Phase 1 proposal PDF item by item: OR-Tools CP-SAT scheduler, four alternatives incl. two-machine split and extended shift, automatic monitoring with replacement plans, PDF reports, controller command log, both tariff classes, 20 orders in weekly batches, 30-day weather data. Code complete on `main` (442 checks), including every Phase 1 proposal step and a one-command judge demo (`python src/cli.py`). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Telegram token rotated; on 13 Dec `.env` was purged from every commit and all branches force-pushed, and the leaked @SolarFlowAI_Bot token was revoked (getMe now returns Unauthorized). Left: phone test of the bot, check data citations, video, fresh-clone test. |
 
 ---
 
@@ -157,11 +157,12 @@ Verified locally on 8 December 2026 by running the test scripts.
    `main`; the real LLM cannot run without a key. Do not fake it. Run the
    live-key smoke test as soon as a key exists. If there is no key by
    **9 December**, escalate to the team lead that day.
-2. **Telegram tokens in Git history.** The @SolarFlow_AI_bot token was
-   rotated on 9 December (old one verified dead). The second leaked token, for
-   the older bot @SolarFlowAI_Bot, still works: revoke it or delete that bot. Rotate it with BotFather
-   before building the bot. Put the new token only in `.env`. The old token
-   must be treated as public.
+2. ~~**Telegram tokens in Git history.**~~ Resolved 13 December: `.env` was
+   purged from every commit on every branch and all branches were force-pushed;
+   the @SolarFlow_AI_bot token was rotated on 9 December, and the second leaked
+   token (@SolarFlowAI_Bot) was revoked in BotFather on 13 December (verified
+   dead: `getMe` returns Unauthorized). Keep tokens only in `.env`, which is
+   git-ignored, and treat every previously exposed token as public.
 3. **The sample orders end on 9 December, but the quick check is 16–17
    December.** Use `src/seed.py` and `POST /reset` to move the demo to the
    correct date. Do not hand-edit dates during the demo.
@@ -1129,7 +1130,7 @@ A deliverable is done only when all of these are true:
 | Risk | Impact | Mitigation | Owner |
 |---|---|---|---|
 | Anthropic key not available yet | No real agent, disqualification | D builds the tool layer + no-key test now; run the live smoke test as soon as a key exists; escalate if none by 9 Dec; never fake | D |
-| Old Telegram token in Git history | Account takeover / leaked bot | Rotate with BotFather; new token only in `.env` | C |
+| ~~Old Telegram token in Git history~~ | Account takeover / leaked bot | **Resolved 13 Dec**: revoked in BotFather, `.env` purged from all history, branches force-pushed; tokens only in git-ignored `.env` | C |
 | Fake fallback remains in bot | Judges see fake results → disqualification | Delete it; fail loudly; test the failure path | C |
 | Sample deadlines are 5–9 Dec | Demo looks late | `seed.py --start 2026-12-16T08:00` + reset clock | C |
 | Controller state is in memory | Restart loses queue/approvals | Reset and seed before every demo; do not restart mid-run | B |
@@ -1312,7 +1313,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 9 Dec 2026 | Team | `task/integration-fixes` | Agent stays in scope: off-topic requests (general knowledge, writing, code, other weather, prompt injection) get a short refusal with no tool calls; verified live in English and Arabic. Bot strips stray Markdown from replies |
 | 9 Dec 2026 | Team | `task/integration-fixes` | Live-key smoke passed (`claude-haiku-5-5`): list/add orders, asks for missing details, plans 9 orders and copies totals exactly; live plan approved and queued through a real controller. Bot starts with the configured token. Prompt now asks for plain-text Telegram replies with simulation labels. Wrote `README.md`, `docs/DATA_SOURCES.md`, `docs/TECHNICAL_DESCRIPTION.md`. Found the configured Telegram token is a leaked one: rotate before the demo |
 | 9 Dec 2026 | Team | `task/integration-fixes` | Review fixes: real Telegram approval flow + `test_telegram.py` (57); scheduler grid-cost-per-unit score + `busy` hours (82); `propose_plan` stores the scheduler's own plan; controller clock/empty-plan/key hardening (69); `get_plan_record` (53); Windows-safe agent test (40). Real no-LLM end-to-end run passed. Seeded demo (16 Dec): solarflow 707.33 kWh solar / 326.67 kWh grid / 20.956 JOD / 149.77 kg CO₂ vs baseline 241.12 / 805.88 / 52.400 / 369.49 (simulation) |
-| 13 Dec 2026 | Team | `main` | **Security:** removed `.env` from every commit on every branch with `git filter-repo` and force-pushed all 10 branches. The two leaked Telegram bot tokens are no longer in the repository or its history. The code tree is unchanged (same tree hash) and all tests still pass. The live token for @SolarFlowAI_Bot must still be revoked in BotFather. Commit hashes in older changelog rows refer to the pre-rewrite history. |
+| 13 Dec 2026 | Team | `main` | **Security:** removed `.env` from every commit on every branch with `git filter-repo` and force-pushed all 10 branches. The two leaked Telegram bot tokens are no longer in the repository or its history. The code tree is unchanged (same tree hash) and all tests still pass. The live token for @SolarFlowAI_Bot was revoked in BotFather the same day (verified dead: `getMe` returns Unauthorized). Commit hashes in older changelog rows refer to the pre-rewrite history. |
 |  |  |  |  |
 |  |  |  |  |
 
