@@ -420,9 +420,10 @@ def run_checks() -> None:
             asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=message), None))
         finally:
             telegram_bot.ask_agent = original
-        check("the agent reply is sent first", message.sent[0]["text"] == "Here is the plan.", message.sent)
-        check("a plan card follows", plan_id in message.sent[1]["text"], message.sent)
-        check("the card has Approve/Reject buttons", message.sent[1]["reply_markup"] is not None)
+        check("a working notice is sent first", message.sent[0]["text"] == telegram_bot.WORKING_TEXT, message.sent)
+        check("the agent reply follows", message.sent[1]["text"] == "Here is the plan.", message.sent)
+        check("a plan card follows", plan_id in message.sent[2]["text"], message.sent)
+        check("the card has Approve/Reject buttons", message.sent[2]["reply_markup"] is not None)
         check("showing the card does not approve anything", status(plan_id) == "pending_approval")
 
     # 12. An agent failure is reported honestly.
@@ -436,8 +437,182 @@ def run_checks() -> None:
         asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=message), None))
     finally:
         telegram_bot.ask_agent = original
-    check("an agent failure sends one message", len(message.sent) == 1, message.sent)
-    check("an agent failure says nothing was scheduled", "Nothing was scheduled" in message.sent[0]["text"], message.sent)
+    check("an agent failure sends the notice and one error", len(message.sent) == 2, message.sent)
+    check("an agent failure says nothing was scheduled", "Nothing was scheduled" in message.sent[1]["text"], message.sent)
+
+    # 12b. The welcome message explains priorities.
+    message = FakeMessage("/start")
+    asyncio.run(telegram_bot.start(FakeUpdate(1, message=message), None))
+    welcome = message.sent[0]["text"] if message.sent else ""
+    check(
+        "the welcome message explains the priority levels",
+        "1 = urgent" in welcome and "2 = normal" in welcome and "3 = low" in welcome
+        and "lower number is more important" in welcome,
+        welcome,
+    )
+    check("the welcome message still says nothing starts without approval", "Nothing starts until you press Approve" in welcome, welcome)
+
+    # 13. A send that hits a network error is retried, and gives up cleanly.
+    from telegram.error import NetworkError, TimedOut
+
+    attempts = []
+
+    async def flaky():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise TimedOut("slow internet")
+        return "delivered"
+
+    result = asyncio.run(telegram_bot.send_with_retry(flaky, delay=0))
+    check("a timed-out send is retried until it works", result == "delivered" and len(attempts) == 3, attempts)
+
+    attempts.clear()
+
+    async def offline():
+        attempts.append(1)
+        raise NetworkError("getaddrinfo failed")
+
+    result = asyncio.run(telegram_bot.send_with_retry(offline, attempts=2, delay=0))
+    check("a send gives up after the last attempt without crashing", result is None and len(attempts) == 2, attempts)
+
+    # 14. A lost reply does not lose the plan: it stays pending.
+    with temp_db():
+        plan_id = new_plan()
+        original = telegram_bot.ask_agent
+        telegram_bot.ask_agent = lambda user_id, text: {"reply": "Here is the plan.", "pending_plan_id": plan_id}
+        previous_delay = telegram_bot.RETRY_DELAY
+        telegram_bot.RETRY_DELAY = 0
+
+        class OfflineMessage(FakeMessage):
+            async def reply_text(self, text, reply_markup=None):
+                raise NetworkError("getaddrinfo failed")
+
+        try:
+            asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=OfflineMessage("Plan")), None))
+            crashed = False
+        except Exception:
+            crashed = True
+        finally:
+            telegram_bot.ask_agent = original
+            telegram_bot.RETRY_DELAY = previous_delay
+        check("an offline chat does not crash the handler", crashed is False)
+        check("the undelivered plan stays pending", status(plan_id) == "pending_approval")
+
+    # 15. The error handler logs network errors and tells the manager otherwise.
+    class Context:
+        def __init__(self, error):
+            self.error = error
+
+    message = FakeMessage("hi")
+    asyncio.run(telegram_bot.on_error(FakeUpdate(1, message=message), Context(NetworkError("down"))))
+    check("a network error is only logged", message.sent == [], message.sent)
+
+    class UpdateWithMessage(FakeUpdate):
+        @property
+        def effective_message(self):
+            return self.message
+
+    asyncio.run(telegram_bot.on_error(UpdateWithMessage(1, message=message), Context(ValueError("boom"))))
+    check(
+        "another error tells the manager nothing was started",
+        message.sent and "Nothing was started" in message.sent[-1]["text"],
+        message.sent,
+    )
+    asyncio.run(telegram_bot.on_error(None, Context(ValueError("no update"))))
+    check("an error without an update does not crash", True)
+
+    # 16. The approval card shows the option, the shift, and the risks.
+    import approval
+
+    card_plan = dict(PLAN, option_description="An order may be split across two machines.",
+                     shift="extended 05:00-22:00")
+    card = approval.format_plan_card("PLAN-card", card_plan)
+    check("the card shows the chosen option", "split across two machines" in card, card)
+    check("the card shows the extended shift", "extended 05:00-22:00" in card, card)
+    check("the card lists risks", "Risks:" in card and "extended shift" in card, card)
+
+    # 17. Approving a replacement withdraws the old plan's unstarted jobs and
+    #     marks the old plan replaced.
+    with temp_db():
+        old_id = new_plan()
+        database.set_plan_status(old_id, "scheduled", approval_id="APR-old")
+        for order in PLAN["orders"]:
+            database.update_order_status(order["id"], "planned")
+        replacement = dict(PLAN, replaces_plan_id=old_id)
+        new_id = database.create_plan(replacement)
+        http = FakeHttp([
+            ok_approve(),
+            FakeResponse(200, {"scheduled": True, "clock": "2026-12-16T08:00", "cancelled_jobs": 2}),
+        ])
+        message = approval.approve_plan(new_id, http=http)
+        check("the replacement is scheduled", status(new_id) == "scheduled", message)
+        check("the old plan is marked replaced", status(old_id) == "replaced", status(old_id))
+        check(
+            "the exact replacement plan is sent with replaces_plan_id",
+            http.calls[1]["json"]["plan"]["replaces_plan_id"] == old_id,
+            http.calls[1]["json"],
+        )
+        check("the manager is told how many jobs were withdrawn", "2 unstarted job(s)" in message, message)
+
+        stale = database.create_plan(dict(PLAN, replaces_plan_id=old_id))
+        refused = approval.approve_plan(stale, http=FakeHttp([]))
+        check(
+            "a plan that replaces a no-longer-queued plan is refused",
+            status(stale) == "failed" and "no longer queued" in refused,
+            refused,
+        )
+
+    # 18. The monitor messages the manager and sends a replacement card.
+    class FakeBot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, chat_id, text, reply_markup=None):
+            self.sent.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
+
+    with temp_db():
+        proposed = database.create_plan(dict(PLAN))
+        original = telegram_bot.monitor_approved_plans
+        telegram_bot.monitor_approved_plans = lambda context, alerted: [
+            {"plan_id": "PLAN-old", "message": "🌥 Forecast change for approved plan PLAN-old", "proposed_plan_id": proposed}
+        ]
+        try:
+            bot = FakeBot()
+            count = asyncio.run(telegram_bot.run_monitor_once(bot, 42, set()))
+        finally:
+            telegram_bot.monitor_approved_plans = original
+        check("one alert is sent", count == 1 and len(bot.sent) == 2, bot.sent)
+        check("the alert goes to the manager's chat", all(item["chat_id"] == 42 for item in bot.sent), bot.sent)
+        check(
+            "the replacement card has Approve and Reject buttons",
+            bot.sent[1]["reply_markup"] is not None and proposed in bot.sent[1]["text"],
+            bot.sent,
+        )
+
+    # 19. monitor_approved_plans reports a significant change only once.
+    with temp_db():
+        plan_id = new_plan()
+        database.set_plan_status(plan_id, "scheduled", approval_id="APR-m")
+        original_run_tool = agent.run_tool
+        calls = []
+
+        def fake_run_tool(name, arguments=None, context=None):
+            calls.append(name)
+            return {
+                "plan_id": plan_id, "significant": True, "solar_change_percent": -50.0,
+                "change": {"solar_kwh": -15.0, "grid_kwh": 15.0, "cost_jod": 0.9, "co2_kg": 6.88},
+                "advice": "The approved plan stays.",
+            }
+
+        agent.run_tool = fake_run_tool
+        try:
+            alerted = set()
+            first = agent.monitor_approved_plans(object(), alerted)
+            second = agent.monitor_approved_plans(object(), alerted)
+        finally:
+            agent.run_tool = original_run_tool
+        check("a significant change creates one alert", len(first) == 1 and "-15.0 kWh" in first[0]["message"], first)
+        check("the same plan is not reported twice", second == [], second)
 
 
 if __name__ == "__main__":

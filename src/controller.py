@@ -75,15 +75,42 @@ MACHINES = {
     for machine in FACTORY["machines"]
 }
 
-# The whole simulated world lives here. The demo starts at 08:00 on
-# 5 December 2026. Use POST /reset to go back to this state.
-START_CLOCK = datetime(2026, 12, 5, 8, 0)
+def current_hour() -> datetime:
+    """The real local time, rounded down to the hour."""
+    return datetime.now().replace(minute=0, second=0, microsecond=0)
+
+
+# The whole simulated world lives here. The simulated clock starts at the
+# real current hour, so "tomorrow" means the real tomorrow and the forecast
+# is for real coming days. POST /reset with a clock moves the start; a reset
+# without one goes back to the last start.
 STATE = {
-    "clock": START_CLOCK,
+    "clock": current_hour(),
+    "start_clock": current_hour(),
     "solar_kw": 0.0,
     "approvals": {},
     "history": [],
+    # Every operating command the simulated controller receives or carries
+    # out: QUEUE, START, FINISH, CANCEL. This is the "program that records
+    # operating commands" of the proposal; no real machine is driven.
+    "commands": [],
 }
+
+
+def log_command(command: str, job: dict, **extra) -> None:
+    """Append one operating command to the controller's command log."""
+    entry = {
+        "at": iso(STATE["clock"]),
+        "command": command,
+        "machine_id": job["machine_id"],
+        "order_id": job["order_id"],
+        "plan_id": job.get("plan_id"),
+        "units": job["units"],
+        "start_at": iso(job["start_at"]),
+        "end_at": iso(job["end_at"]),
+    }
+    entry.update(extra)
+    STATE["commands"].append(entry)
 
 
 class RequestError(Exception):
@@ -158,6 +185,8 @@ def job_public(job: dict) -> dict:
         "remaining": job["remaining"],
         "start_at": iso(job["start_at"]),
         "end_at": iso(job["end_at"]),
+        "plan_id": job.get("plan_id"),
+        "started": is_started(job),
     }
 
 
@@ -238,7 +267,9 @@ def prepare_job(job, now: datetime) -> dict:
     duration = math.ceil(units / units_per_hour)
     end = start + timedelta(hours=duration)
 
-    work = FACTORY["work_hours"]
+    # The extended shift is the widest window the factory allows. A plan
+    # only uses it when the manager approves the "extended shift" option.
+    work = FACTORY.get("extended_hours") or FACTORY["work_hours"]
     work_start = int(work["start"])
     work_end = int(work["end"])
     if start.date() != end.date():
@@ -267,11 +298,17 @@ def prepare_job(job, now: datetime) -> dict:
     }
 
 
-def check_overlaps(prepared: list[dict]) -> None:
+def is_started(job: dict) -> bool:
+    """True once a job has reached its start time or produced anything."""
+    return job["start_at"] <= STATE["clock"] or job["remaining"] < job["units"]
+
+
+def check_overlaps(prepared: list[dict], replaced_plan: str | None = None) -> None:
     """Reject overlapping jobs on the same machine.
 
     Checks the plan against itself and against jobs already queued or
-    running. This only reads state.
+    running. Jobs of ``replaced_plan`` that have not started are ignored,
+    because an approved replacement removes them. This only reads state.
     """
     by_machine: dict[str, list[dict]] = {}
     for job in prepared:
@@ -284,6 +321,12 @@ def check_overlaps(prepared: list[dict]) -> None:
                 raise RequestError(f"jobs overlap on {machine_id}")
 
         for existing in MACHINES[machine_id]["queue"]:
+            if (
+                replaced_plan is not None
+                and existing.get("plan_id") == replaced_plan
+                and not is_started(existing)
+            ):
+                continue
             for job in jobs:
                 if (
                     job["start_at"] < existing["end_at"]
@@ -309,6 +352,7 @@ def index():
             "routes": [
                 "GET /config",
                 "GET /machines",
+                "GET /commands",
                 "GET /meter",
                 "GET /clock",
                 "GET /approvals",
@@ -348,8 +392,8 @@ def get_meter():
 
 @app.get("/clock")
 def get_clock():
-    """The current simulated time."""
-    return jsonify({"clock": iso(STATE["clock"])})
+    """The current simulated time and the time a reset returns to."""
+    return jsonify({"clock": iso(STATE["clock"]), "start": iso(STATE["start_clock"])})
 
 
 @app.get("/approvals")
@@ -371,6 +415,20 @@ def get_approvals():
 def get_history():
     """The last jobs that finished."""
     return jsonify({"history": STATE["history"][-10:]})
+
+
+@app.get("/commands")
+def get_commands():
+    """The operating-command log of the simulated controller, newest last.
+
+    ``?limit=N`` returns the last N entries (default 50, at most 500).
+    """
+    try:
+        limit = int(request.args.get("limit", 50))
+    except ValueError:
+        return jsonify({"error": "limit must be an integer"}), 400
+    limit = max(1, min(limit, 500))
+    return jsonify({"commands": STATE["commands"][-limit:], "total": len(STATE["commands"])})
 
 
 @app.get("/schedule")
@@ -537,14 +595,34 @@ def schedule():
         # An empty plan would use up the approval without doing anything.
         return jsonify({"error": "plan.jobs must contain at least one job"}), 400
 
+    replaces = plan.get("replaces_plan_id")
+    if replaces is not None and (not isinstance(replaces, str) or not replaces.strip()):
+        return jsonify({"error": "plan.replaces_plan_id must be a plan ID"}), 400
+
     # Validate everything before changing anything.
     prepared = [prepare_job(job, STATE["clock"]) for job in jobs]
-    check_overlaps(prepared)
+    for job in prepared:
+        job["plan_id"] = plan_id
+    check_overlaps(prepared, replaces)
 
     # All-or-nothing: from here on the plan is known to be valid.
     approval["used"] = True
+    cancelled = 0
+    if replaces is not None:
+        # The manager approved a replacement: jobs of the old plan that have
+        # not started are withdrawn. Started jobs always run to the end.
+        for machine in MACHINES.values():
+            keep = []
+            for job in machine["queue"]:
+                if job.get("plan_id") == replaces and not is_started(job):
+                    log_command("CANCEL", job, reason=f"replaced by {plan_id}")
+                    cancelled += 1
+                else:
+                    keep.append(job)
+            machine["queue"] = keep
     for job in prepared:
         MACHINES[job["machine_id"]]["queue"].append(job)
+        log_command("QUEUE", job, approval_id=approval_id)
     for machine in MACHINES.values():
         machine["queue"].sort(key=lambda item: item["start_at"])
         refresh_machine_view(machine)
@@ -555,6 +633,7 @@ def schedule():
             "plan_id": plan_id,
             "approval_id": approval_id,
             "clock": iso(STATE["clock"]),
+            "cancelled_jobs": cancelled,
             "machines": [machine_public(m) for m in MACHINES.values()],
         }
     )
@@ -606,7 +685,9 @@ def start_machine(machine_id):
         return jsonify({"error": f"{machine_id} is busy"}), 409
 
     approval["used"] = True
+    job["plan_id"] = plan_id
     machine["queue"].append(job)
+    log_command("QUEUE", job, approval_id=approval_id)
     refresh_machine_view(machine)
     return jsonify({"machine": machine_public(machine)})
 
@@ -631,10 +712,13 @@ def tick():
             if job["start_at"] > STATE["clock"] or job["remaining"] <= 0:
                 continue
 
+            if job["remaining"] == job["units"]:
+                log_command("START", job)
             produced = min(machine["units_per_hour"], job["remaining"])
             job["remaining"] -= produced
             if job["remaining"] <= 0:
                 job["remaining"] = 0
+                log_command("FINISH", job, finished_at=iso(STATE["clock"] + timedelta(hours=1)))
                 STATE["history"].append(
                     {
                         "order_id": job["order_id"],
@@ -672,18 +756,23 @@ def tick():
 def reset():
     """Put the factory back to its starting state. Used by tests and demos.
 
-    An optional body ``{"clock": "2026-12-16T08:00"}`` sets the start time.
+    An optional body ``{"clock": "2026-12-16T08:00"}`` sets a new start time,
+    or ``{"clock": "now"}`` the real current hour. Without a body the clock
+    returns to the last start time.
     """
     data = request.get_json(silent=True) or {}
-    reset_clock = START_CLOCK
     value = data.get("clock")
-    if value is not None:
-        reset_clock = parse_clock(value)
+    if value == "now":
+        STATE["start_clock"] = current_hour()
+    elif value is not None:
+        STATE["start_clock"] = parse_clock(value)
+    reset_clock = STATE["start_clock"]
 
     STATE["clock"] = reset_clock
     STATE["solar_kw"] = 0.0
     STATE["approvals"].clear()
     STATE["history"].clear()
+    STATE["commands"].clear()
     for machine in MACHINES.values():
         machine.update(
             {

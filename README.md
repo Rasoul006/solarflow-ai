@@ -2,10 +2,14 @@
 
 An energy-aware production planner for a small factory. A manager writes to a
 Telegram bot in plain language. A real LLM agent reads orders, the factory
-setup, and a **real solar forecast**, then a pure-Python scheduler builds a plan
-that uses solar power first and cheap tariff hours second, while meeting every
-deadline. Nothing runs until the manager presses **Approve**; the factory
-controller enforces that rule.
+setup, a **real solar forecast**, and the official tariff, then a scheduler
+optimised with **OR-Tools (CP-SAT)** builds a plan for all orders together that
+uses solar power first and cheap tariff hours second, while meeting every
+deadline. When an order cannot make its deadline or the cost is high, the agent
+tries alternatives and offers the best three. Nothing runs until the manager
+presses **Approve**; the factory controller enforces that rule. Approved plans
+are watched against the latest forecast, and a monthly CSV + PDF report sums
+energy, cost, CO₂, and deadline compliance.
 
 RoboCraft 2.0.0 · Green Economy & Energy track.
 
@@ -43,8 +47,10 @@ Run:
 python src/cli.py
 ```
 
-This one command starts the simulated factory, loads the 8 sample orders,
-sets the clock to 16 December 2026 08:00, fetches the real solar forecast,
+This one command starts the simulated factory, loads the first batch of
+sample orders (8 orders; `--batch 2` or `--batch 3` loads the others, 20 in all),
+sets the simulated clock to the real current hour (the orders' deadlines
+move to the coming days), fetches the real solar forecast,
 and opens a chat. It also prints the dashboard address
 (<http://127.0.0.1:5000/dashboard>) to watch the factory in a browser.
 
@@ -61,21 +67,27 @@ and opens a chat. It also prints the dashboard address
 
 **More inputs to try** (English or Arabic):
 `What orders are active?` ·
-`Add order ORD-20: 300 units by 2026-12-17T16:00, priority 1` ·
+`Add order ORD-21: 300 units by tomorrow 16:00, priority 2` ·
 `ORD-3 should be 1200 units` · `Cancel ORD-6` ·
 `Run the baseline plan for comparison` · `خطط كل الطلبيات` ·
 an off-topic question (it politely declines).
 
 **An order that cannot meet its deadline** (shows the alternatives step):
-`Add order ORD-RUSH: 4000 units by 2026-12-16T19:00, priority 1`. The agent
-re-plans everything, finds the order impossible, compares alternatives
-(deliver it late while every other order stays on time, or put it first and
-let lower-priority orders slip), recommends one, and asks you to approve.
-Then try `Propose the priority first option instead`.
+`Add order ORD-RUSH: 4000 units by tomorrow 10:00, priority 1`. The agent
+re-plans everything, finds the order impossible (class C), and tries four
+alternatives: split orders across two machines, let higher-priority orders go
+first (delaying lower-priority ones), extend the shift to 05:00–22:00, or
+deliver late while every other order stays on time. It shows the best three
+with their impact on the other orders, recommends one, and asks you to
+approve. Then ask for one of the other listed options instead. You can also
+ask `Find a cheaper plan` at any time.
 
-After approving a plan: `Does the approved plan still hold with the latest
-weather forecast?` (re-checks it against a fresh forecast) and
-`Give me the monthly report` (writes `reports/monthly-2026-12.csv`). Answer `no` to see a plan
+After approving a plan: `/commands` shows the controller's operating-command
+log; `Does the approved plan still hold with the latest weather forecast?` or
+`/monitor` re-checks it against a fresh forecast and, if the change is
+significant and a cheaper plan exists for the jobs that have not started,
+offers a replacement that needs your approval; `Give me the monthly report`
+writes `reports/monthly-2026-12.csv` and `.pdf`. Answer `no` to see a plan
 rejected with nothing started. Type `/help` for all commands, `/quit` to stop.
 
 Each run starts from a fresh demo database (`data/demo.db`); add `--keep` to
@@ -88,30 +100,39 @@ continue from the last run, or `--port 5001` if port 5000 is busy.
 1. The manager asks the bot: *"Plan all active orders."*
 2. The agent (Claude, via the Anthropic API) calls real tools: list orders,
    read the controller clock and factory config, fetch the Open-Meteo
-   forecast, run the scheduler.
-3. The scheduler places every job inside work hours (06:00–20:00), never
-   overlaps a machine, meets deadlines, and picks the hours with the lowest
-   grid cost per unit produced.
+   forecast (radiation, temperature, cloud cover), read the tariff and
+   emission factor, run the scheduler.
+3. The scheduler plans all active orders together inside work hours
+   (06:00–20:00), never overlaps a machine, meets deadlines, keeps each order
+   on one machine, and minimises grid cost with OR-Tools CP-SAT (solar is
+   shared between machines hour by hour).
 4. Each order is classified: **A** on time on solar alone, **B** on time
-   but needs grid power, **C** late or cannot meet its deadline. If an order
-   cannot meet its deadline, the agent compares alternative plans and
-   recommends the best one.
+   but needs grid power, **C** late or cannot meet its deadline. On class C or
+   a high cost, the agent tries four alternatives (two machines, priority
+   first, extended shift, deliver late) and recommends the best of three.
 5. The bot shows a plan card (with a warning if the real forecast was
    unavailable for a date, which then counts as zero solar), including the
-   savings against the baseline for the same orders: solar kWh, grid kWh, cost (JOD), CO₂ (kg), and
-   on-time/late counts. All numbers are computed by Python.
+   savings against the baseline for the same orders: solar kWh, grid kWh,
+   cost (JOD), CO₂ (kg), on-time/late counts, the impact on other orders, and
+   the risks. All numbers are computed by Python.
 6. The manager presses **Approve**. Only then does the bot create an approval
-   and send the exact plan to the controller, which queues the jobs.
+   and send the exact plan to the controller, which queues the jobs and logs
+   every operating command (QUEUE, START, FINISH, CANCEL).
 7. The simulated factory runs the queue; the dashboard shows machines, the
    meter, and finished jobs.
+8. Every hour the bot re-checks approved plans against the latest forecast
+   (`MONITOR_MINUTES`); after a significant change it sends a replacement for
+   the jobs that have not started, which again needs **Approve**.
+9. Reports: a CSV and a PDF per plan, and a monthly CSV + PDF.
 
-Example result for the 8 sample orders on 16 December 2026 (simulation, real
-forecast fetched on 9 December 2026):
+Example result for batch 1 (8 orders) from 13 December 2026 08:00
+(simulation, real forecast fetched on 12 December 2026, medium-industry tariff):
 
-| Strategy | Solar kWh | Grid kWh | Cost (JOD) | CO₂ (kg) | On time |
+| Plan | Solar kWh | Grid kWh | Cost (JOD) | CO₂ (kg) | On time |
 |---|---:|---:|---:|---:|---:|
-| Baseline (start as early as possible) | 241.12 | 805.88 | 52.400 | 369.49 | 8 / 8 |
-| **SolarFlow** | **707.33** | **326.67** | **20.956** | **149.77** | 8 / 8 |
+| Baseline (earliest deadline first, no optimisation) | 364.46 | 692.54 | 45.322 | 317.52 | 8 / 8 |
+| **SolarFlow main plan (OR-Tools)** | **688.97** | **336.03** | **20.372** | **154.06** | 8 / 8 |
+| Alternative: split across two machines | 714.60 | 306.40 | 18.608 | 140.49 | 8 / 8 |
 
 Forecast-dependent: rerun on the demo day for current numbers.
 
@@ -157,7 +178,8 @@ Fill in `.env` (it is git-ignored; never commit it):
 | `TELEGRAM_BOT_TOKEN` | Your bot token from BotFather |
 | `FACTORY_URL` | Controller address, normally `http://127.0.0.1:5000` |
 | `MANAGER_KEY` | Shared secret between the bot and the controller (see below) |
-| `MANAGER_USER_ID` | Optional: your numeric Telegram user ID; only you can approve |
+| `MANAGER_USER_ID` | Optional: your numeric Telegram user ID; only you can approve, and forecast alerts go to you |
+| `MONITOR_MINUTES` | Optional: minutes between re-checks of approved plans (default 60, `0` = off) |
 
 Generate `MANAGER_KEY` once:
 
@@ -186,14 +208,25 @@ flask --app src/controller run
 
 Open the dashboard: <http://127.0.0.1:5000/dashboard>
 
-**Terminal 2 — seed orders and set the clock** (the sample orders are shifted
-so the first deadline falls on the demo date; re-running never duplicates):
+**Terminal 2 — seed orders** (the controller's clock already starts at the
+real current hour; the sample deadlines shift by whole days to the coming
+days; re-running never duplicates):
 
 ```bash
-python src/seed.py --start 2026-12-16T08:00
-curl -X POST http://127.0.0.1:5000/reset -H "Content-Type: application/json" -d "{\"clock\":\"2026-12-16T08:00\"}"
+python src/seed.py --start now
 curl -X POST http://127.0.0.1:5000/solar/sync
 ```
+
+`--batch 2`, `--batch 3`, or `--batch all` seeds the other sample batches
+(20 orders, about one month).
+
+To use a fixed date instead (for a repeatable recording), pass the same time
+to both: `python src/seed.py --start 2026-12-16T08:00` and
+`curl -X POST http://127.0.0.1:5000/reset -H "Content-Type: application/json" -d "{\"clock\":\"2026-12-16T08:00\"}"`.
+The terminal demo takes `python src/cli.py --start 2026-12-16T08:00`.
+
+The dashboard's **Go to date and time** moves the simulated clock forward
+(machines produce through every hour); **Reset** returns to the start.
 
 **Terminal 3 — Telegram bot:**
 
@@ -213,12 +246,16 @@ Then in Telegram:
    curl -X POST http://127.0.0.1:5000/tick -H "Content-Type: application/json" -d "{\"hours\":3}"
    curl http://127.0.0.1:5000/schedule
    curl http://127.0.0.1:5000/history
+   curl http://127.0.0.1:5000/commands
    ```
 
 5. Compare with the baseline: send `Run the baseline plan for comparison`.
+6. Ask `Find a cheaper plan`, `Write the monthly report`, or
+   `Does the approved plan still hold?`. With `MANAGER_USER_ID` set, the bot
+   also checks approved plans on its own every `MONITOR_MINUTES`.
 
 Other things to try: `What orders are active?`,
-`Add order ORD-20: 300 units by 2026-12-17T16:00, priority 1`,
+`Add order ORD-21: 300 units by tomorrow 16:00, priority 2`,
 `ORD-3 should be 1200 units`, `Cancel ORD-6`. Only orders that are not yet
 queued can be changed; a plan made before a change can no longer be approved.
 The bot answers only questions about the factory, energy, and plans; it
@@ -253,6 +290,9 @@ python src/test_cli.py
 python src/test_solar.py
 ```
 
+To store the 30-day hourly weather data set (720 records) in
+`data/weather_30d.csv`: `python src/fetch_weather.py`.
+
 Each prints one `PASS` line per check and stops at the first failure.
 
 To try the live agent once from the terminal:
@@ -272,19 +312,22 @@ telegram_bot.py ──► agent.py (Anthropic tool calling)
    │                  ├─ controller: GET /config, /clock, /schedule
    │                  ├─ solar.py ──► Open-Meteo (real HTTP)
    │                  ├─ database.py (SQLite)
-   │                  └─ scheduler.py (pure Python)
+   │                  ├─ scheduler.py (greedy pass + OR-Tools CP-SAT)
+   │                  └─ reports.py (CSV + PDF)
    │
    │  Approve pressed
    ├─ POST /approve/<id>   (X-Manager-Key)
    └─ POST /schedule       (approval + exact plan)
           │
-controller.py (simulated factory: queue, clock, meter) ──► dashboard.html
+controller.py (simulated factory: queue, clock, meter, command log) ──► dashboard.html
 ```
 
 | Path | Purpose |
 |---|---|
 | `src/controller.py` | Simulated factory HTTP server; enforces approvals |
-| `src/scheduler.py` | Deterministic planner and baseline |
+| `src/scheduler.py` | Deterministic planner (greedy + OR-Tools CP-SAT) and baseline |
+| `src/reports.py` | PDF reports (plan and monthly) |
+| `src/fetch_weather.py` | Stores 30 days of hourly weather (720 records) in `data/weather_30d.csv` |
 | `src/agent.py` | LLM agent and its tools |
 | `src/cli.py` | One-command terminal demo with yes/no approval (no Telegram) |
 | `src/telegram_bot.py` | Telegram UI for the manager |
@@ -292,7 +335,7 @@ controller.py (simulated factory: queue, clock, meter) ──► dashboard.html
 | `src/database.py`, `src/seed.py` | SQLite orders, plans, events; demo seeding |
 | `src/solar.py` | Open-Meteo forecast → PV power, with cache and fallback |
 | `src/static/dashboard.html` | Read-only factory dashboard |
-| `data/` | Factory, tariff, and sample orders |
+| `data/` | Factory, tariff (medium + large industry), 20 sample orders, 30-day weather |
 | `docs/` | Technical description and data source statement |
 
 The LLM never does arithmetic: all energy, cost, and CO₂ numbers come from
@@ -319,5 +362,5 @@ stored unchanged.
 ## Data sources
 
 See [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md). In short: Open-Meteo solar
-forecast for Irbid, EMRC medium-industry time-of-use tariff (July 2024), and
+weather for Irbid, EMRC medium- and large-industry time-of-use tariff (July 2024), and
 0.4585 kg CO₂/kWh for Jordan's grid. The factory and orders are synthetic.

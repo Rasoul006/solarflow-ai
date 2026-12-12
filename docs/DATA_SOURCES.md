@@ -7,17 +7,18 @@ outputs. They are not measurements from a real factory.
 
 ## Real data
 
-### 1. Solar forecast — Open-Meteo
+### 1. Weather and solar forecast — Open-Meteo
 
 | Item | Value |
 |---|---|
 | Provider | Open-Meteo Forecast API, <https://open-meteo.com/> |
 | Endpoint | `https://api.open-meteo.com/v1/forecast` |
-| Variable | Hourly `shortwave_radiation` (global horizontal irradiance, W/m²) |
+| Variables | Hourly `shortwave_radiation` (global horizontal irradiance, W/m²), `temperature_2m` (°C), `cloud_cover` (%) |
 | Location | Irbid, Jordan — latitude 32.55 N, longitude 35.85 E |
 | Time zone | `Asia/Amman` |
 | Access | Free for non-commercial use, no API key. Data licensed under CC BY 4.0 (attribution: Open-Meteo.com) |
 | How it is fetched | A live HTTP request at run time (`src/solar.py`), one day at a time |
+| 30-day data set | `src/fetch_weather.py` writes `data/weather_30d.csv`: the past 14 and next 16 days, hourly, **720 records**, with the attribution line at the top |
 
 **Conversion to PV power.** Each hourly radiation value is converted to the
 power of a simulated 80 kW-peak rooftop array:
@@ -40,14 +41,17 @@ solar** and labels the curve as a fallback. It never invents a solar curve.
 | Item | Value |
 |---|---|
 | Publisher | Energy & Minerals Regulatory Commission (EMRC), Jordan |
-| Tariff | Time-of-use tariff for medium industry, in force since July 2024 |
-| File | `data/tariff.json` |
+| Tariff | Time-of-use tariff for medium and large industry, in force since July 2024 (prices at launch) |
+| File | `data/tariff.json` (both classes); the factory's class is `tariff_class` in `data/factory.json` (default `medium_industry`) |
 
-| Period | Hours (local) | Price |
-|---|---|---|
-| Off-peak | 05:00–14:00 | 59 fils/kWh |
-| Partial peak | 14:00–17:00 and 23:00–05:00 | 69 fils/kWh |
-| Peak | 17:00–23:00 | 79 fils/kWh |
+| Period | Hours (local) | Medium industry | Large industry |
+|---|---|---|---|
+| Off-peak | 05:00–14:00 | 59 fils/kWh | 110 fils/kWh |
+| Partial peak | 14:00–17:00 and 23:00–05:00 | 69 fils/kWh | 120 fils/kWh |
+| Peak | 17:00–23:00 | 79 fils/kWh | 130 fils/kWh |
+
+Six prices (3 periods × 2 classes). The prices in force at run time must be
+re-checked before the final submission.
 
 1 JOD = 1000 fils. Only the energy charge is modelled; fixed and demand
 charges are left out because the schedule does not change them in this
@@ -68,9 +72,9 @@ electricity is multiplied by the factor.
 
 | Data | File | Notes |
 |---|---|---|
-| Factory | `data/factory.json` | "Demo Factory (hypothetical)" in Irbid; work hours 06:00–20:00; 80 kW-peak PV |
+| Factory | `data/factory.json` | "Demo Factory (hypothetical)" in Irbid; work hours 06:00–20:00; extended shift 05:00–22:00 (used only by the approved "extended shift" option); 80 kW-peak PV |
 | Machines | `data/factory.json` | M1 10 kW / 50 units/h, M2 15 kW / 70 units/h, M3 8 kW / 40 units/h, M4 12 kW / 60 units/h |
-| Orders | `data/orders.json` | 8 sample orders. `src/seed.py --start` shifts all deadlines by whole days to the demo date, keeping their spacing |
+| Orders | `data/orders.json` | 20 orders, about one month, in three weekly batches (8, 6, 6), so 5–10 orders are active per run. `src/seed.py --start <time> --batch <1/2/3/all>` shifts the deadlines by whole days to the demo date, keeping their spacing. Batch 1 is the default demo |
 | Machine execution and meter | `src/controller.py` | Simulated in memory; no real equipment is connected |
 
 The factory, machines, and orders were created for this prototype. They do
@@ -78,8 +82,9 @@ not represent any real company.
 
 ## How results are calculated
 
-All arithmetic is done in Python (`src/scheduler.py`). The LLM never
-calculates energy, cost, or CO₂; it only copies numbers from tool results.
+All arithmetic is done in Python (`src/scheduler.py`; the schedule itself is
+optimised with OR-Tools CP-SAT). The LLM never calculates energy, cost, or
+CO₂; it only copies numbers from tool results.
 
 For each hour of a plan:
 
@@ -94,14 +99,19 @@ For each hour of a plan:
 A partial last hour of a job counts as a full machine-hour at full power.
 
 **Baseline for comparison.** The same orders, factory, forecast, tariff, and
-accounting rules, but every job starts at the earliest free machine-hour
-(machines in order M1→M4) with no solar or tariff preference. The difference
+accounting rules, scheduled the traditional way: earliest deadline first,
+every job at the earliest free machine-hour (machines in order M1→M4), with no
+solar or tariff preference and no optimisation. The difference
 between baseline and SolarFlow is a simulated saving under these assumptions.
 
 ## Limitations
 
 - Forecasts change; the same request on a different day can give different
-  numbers.
+  numbers. The "actual" solar used in monitoring (proposal step 8) is the
+  latest real forecast fed to the simulated meter, not a measured meter.
+- Measured or published values (forecast, tariff, emission factor) are kept
+  separate from synthetic values (factory, machines, orders) in different
+  files. No personal data is used.
 - The PV model is a single linear conversion with one loss factor.
 - Machines are modelled as constant power while running.
 - The factory and orders are synthetic, so the savings show the method's

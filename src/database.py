@@ -24,7 +24,7 @@ DEFAULT_DB_PATH = os.path.join("data", "solarflow.db")
 
 ORDER_STATUSES = frozenset({"active", "planned", "done", "cancelled"})
 PLAN_STATUSES = frozenset(
-    {"pending_approval", "approved", "rejected", "scheduled", "running", "done", "failed"}
+    {"pending_approval", "approved", "rejected", "scheduled", "running", "done", "failed", "replaced"}
 )
 
 SCHEMA = """

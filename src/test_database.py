@@ -16,7 +16,7 @@ import re
 import sqlite3
 import tempfile
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import database
@@ -373,6 +373,20 @@ def main() -> None:
                 "the earliest deadline lands on the start date",
                 min(order["deadline"] for order in shifted).startswith("2026-12-16"),
             )
+            late_start, late_days = seed.shift_orders(samples, "2026-12-16T15:00")
+            check(
+                "an afternoon start moves the first deadline to the next day",
+                late_days == 12 and min(o["deadline"] for o in late_start).startswith("2026-12-17"),
+                (late_days, min(o["deadline"] for o in late_start)),
+            )
+            now_shifted, _ = seed.shift_orders(samples, "now")
+            earliest_now = datetime.fromisoformat(min(o["deadline"] for o in now_shifted))
+            check(
+                "seeding from now keeps the first deadline at least 10 hours ahead",
+                earliest_now - datetime.now() >= timedelta(hours=seed.MIN_LEAD_HOURS - 1)
+                and earliest_now - datetime.now() < timedelta(hours=seed.MIN_LEAD_HOURS + 24),
+                earliest_now,
+            )
 
             # --- Seeding twice ------------------------------------------
             first = seed.seed_orders(start="2026-12-16T08:00", verbose=False)
@@ -405,6 +419,27 @@ def main() -> None:
                 all(row["deadline"] >= "2026-12-16T00:00" for row in deadlines),
                 [row["deadline"] for row in deadlines],
             )
+
+            # --- Sample batches -----------------------------------------
+            every = seed.load_orders(batch="all")
+            check("the sample file holds about a month of orders (20)", len(every) == 20, len(every))
+            check(
+                "each batch has 5 to 10 orders",
+                all(5 <= len(seed.load_orders(batch=b)) <= 10 for b in (1, 2, 3)),
+                [len(seed.load_orders(batch=b)) for b in (1, 2, 3)],
+            )
+            check("batch 1 is the default demo", [o["id"] for o in seed.load_orders()] == [o["id"] for o in samples])
+            second_batch = seed.seed_orders(start="2026-12-23T08:00", verbose=False, batch=2)
+            check(
+                "batch 2 seeds its own orders",
+                second_batch["inserted"] == [o["id"] for o in seed.load_orders(batch=2)],
+                second_batch,
+            )
+            try:
+                seed.load_orders(batch=9)
+                check("an unknown batch is rejected", False)
+            except ValueError:
+                check("an unknown batch is rejected", True)
 
             # --- Isolation from the real database -----------------------
             check(

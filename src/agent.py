@@ -41,6 +41,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import database
+import reports
 import scheduler
 import solar
 
@@ -95,14 +96,24 @@ Rules you must follow:
   the class counts from the plan totals.
 - Each solarflow plan carries "comparison": the same orders planned by the
   baseline (earliest start). Report the savings exactly as given there.
-- If run_scheduler lists infeasible orders, mention them and the reason, then
-  call compare_alternatives. Present the options it returns (at most three)
-  with their trade-offs, copying its numbers. Propose the recommended option
-  with propose_plan(strategy=<option id>) and tell the manager they can ask for
+- The main solarflow plan keeps each order on one machine and is optimised
+  with OR-Tools. If run_scheduler lists infeasible orders (class C), or the
+  grid cost is high (the plan has "high_cost": true) or the manager asks for
+  a cheaper plan, call compare_alternatives. It tries splitting orders across
+  two machines, letting higher-priority orders go first (delaying lower
+  priority ones), an extended shift, and late delivery, recomputes each, and
+  returns the best three. Present them with their trade-offs and their impact
+  on other orders, copying its numbers. Propose the recommended option with
+  propose_plan(strategy=<option id>) and tell the manager they can ask for
   another option instead. A late delivery is only a proposal: the manager
   decides, and the customer's deadline itself is never changed.
+- Use get_tariff for prices and the emission factor (both customer classes).
 - Use check_plan_forecast when the manager asks whether an approved plan still
-  holds, or about a weather change. Use monthly_report for a monthly summary.
+  holds, or about a weather change. If it returns a "replan", tell the manager
+  what changed and call propose_plan(strategy="replan"); the new plan replaces
+  the jobs of the old plan that have not started, only after a new approval.
+- Use monthly_report for a monthly summary and create_report for one plan;
+  both write a CSV and a PDF file. Give the manager the file names.
 - If the plan has a solar_warning, tell the manager plainly that the real
   forecast was unavailable for those dates and they count as zero solar.
 - You may propose a plan. You cannot approve it, schedule it, or start a
@@ -224,6 +235,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "get_tariff",
+        "description": (
+            "Read the official time-of-use tariff (medium and large industry "
+            "prices in fils/kWh), the class this factory uses, and the grid "
+            "emission factor, with their sources."
+        ),
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
         "name": "run_scheduler",
         "description": (
             "Build a full plan from the active orders, factory config, real "
@@ -244,9 +264,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "compare_alternatives",
         "description": (
-            "When some orders cannot meet their deadlines, build alternative "
-            "plans (deliver late instead of dropping, or highest priority first), "
-            "rank them, and return the best three with their trade-offs."
+            "When some orders cannot meet their deadlines or the grid cost is "
+            "high, build alternative plans: split orders across two machines, "
+            "highest priority first (delays lower-priority orders), an extended "
+            "shift, or late delivery. Recomputes each, ranks them, and returns "
+            "the best three with their trade-offs and impact on other orders."
         ),
         "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
@@ -255,7 +277,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": (
             "Re-check an approved plan against the latest real solar forecast: "
             "same jobs, new forecast. Returns the change in solar, grid, cost, "
-            "and CO2, and whether it is significant."
+            "and CO2, and whether it is significant. When it is, it also "
+            "recomputes the jobs that have not started and returns a 'replan' "
+            "that can be proposed for a new approval."
         ),
         "input_schema": {
             "type": "object",
@@ -271,8 +295,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "monthly_report",
         "description": (
-            "Write a monthly CSV report of approved plans: energy, cost, CO2, "
-            "deadline compliance, and savings against the baseline."
+            "Write a monthly report (CSV and PDF) of approved plans: energy, "
+            "cost, CO2, deadline compliance, and savings against the baseline."
         ),
         "input_schema": {
             "type": "object",
@@ -297,10 +321,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "strategy": {
                     "type": "string",
-                    "enum": ["solarflow", "baseline", "deliver_late", "priority_first"],
+                    "enum": [
+                        "solarflow", "baseline", "split_two_machines", "priority_first",
+                        "extended_shift", "deliver_late", "replan",
+                    ],
                     "description": (
-                        "Which computed plan to propose: a run_scheduler strategy, or an "
-                        "option id from compare_alternatives. Default solarflow."
+                        "Which computed plan to propose: a run_scheduler strategy, an "
+                        "option id from compare_alternatives, or 'replan' from "
+                        "check_plan_forecast. Default solarflow."
                     ),
                 }
             },
@@ -309,7 +337,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "create_report",
-        "description": "Write a CSV report for a stored plan into reports/.",
+        "description": "Write a CSV and a PDF report for a stored plan into reports/.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -532,59 +560,133 @@ def _solar_by_date(
     return curves, sources
 
 
+# Each order stays on one machine in the main plan. Splitting an order across
+# two machines is one of the alternatives the agent tries (proposal step 5).
+MAIN_MACHINE_LIMIT = 1
+# A plan whose grid cost is at least this share of the baseline's cost is
+# flagged "high_cost", and the agent then looks for cheaper alternatives.
+HIGH_COST_SHARE = 0.25
+
 ALTERNATIVES = {
     "solarflow": {
         "policy": "deadline",
         "allow_late": False,
-        "description": "Solar-first plan; orders that cannot meet their deadline are left out.",
+        "machines": MAIN_MACHINE_LIMIT,
+        "shift": "normal",
+        "description": "Main plan: each order on one machine, solar first; orders that cannot meet their deadline are left out.",
     },
-    "deliver_late": {
+    "split_two_machines": {
         "policy": "deadline",
         "allow_late": True,
-        "description": "Every other order stays on time; orders that cannot meet their deadline are delivered as soon as possible after them.",
+        "machines": 2,
+        "shift": "normal",
+        "description": "An order may be split across two machines running in parallel, so it finishes sooner or uses more solar.",
     },
     "priority_first": {
         "policy": "priority",
         "allow_late": True,
-        "description": "Highest-priority orders claim capacity first, even if that makes lower-priority orders late.",
+        "machines": MAIN_MACHINE_LIMIT,
+        "shift": "normal",
+        "description": "Highest-priority orders claim capacity first; lower-priority orders are delayed if needed.",
+    },
+    "extended_shift": {
+        "policy": "deadline",
+        "allow_late": True,
+        "machines": MAIN_MACHINE_LIMIT,
+        "shift": "extended",
+        "description": "The shift is extended to the factory's extended hours, adding machine-hours before and after the normal shift.",
+    },
+    "deliver_late": {
+        "policy": "deadline",
+        "allow_late": True,
+        "machines": MAIN_MACHINE_LIMIT,
+        "shift": "normal",
+        "description": "Every other order stays on time; orders that cannot meet their deadline are delivered as soon as possible after them.",
     },
 }
-PLAN_CHOICES = ("solarflow", "baseline", "deliver_late", "priority_first")
+ALTERNATIVE_OPTIONS = tuple(option for option in ALTERNATIVES if option != "solarflow")
+PLAN_CHOICES = ("solarflow", "baseline", *ALTERNATIVE_OPTIONS, "replan")
 
 
-def _planning_inputs(context: AgentContext) -> dict:
+def _factory_for_shift(factory: dict, shift: str) -> dict:
+    """The factory settings with the normal or the extended shift."""
+    if shift != "extended":
+        return factory
+    extended = factory.get("extended_hours")
+    if not extended:
+        raise ValueError("the factory has no extended_hours, so the shift cannot be extended")
+    changed = copy.deepcopy(factory)
+    changed["work_hours"] = dict(extended)
+    return changed
+
+
+def _tariff_for(factory: dict, context: AgentContext) -> dict:
+    """The tariff of the customer class the factory belongs to."""
+    return scheduler.tariff_for_class(context.tariff, factory.get("tariff_class"))
+
+
+def tool_get_tariff(arguments: dict, context: AgentContext) -> dict:
+    factory = context.get_json(f"{context.factory_url}/config")
+    tariff = _tariff_for(factory, context)
+    classes = context.tariff.get("classes") or {
+        tariff.get("customer_class", "default"): scheduler.tariff_periods(tariff)
+    }
+    return {
+        "currency": context.tariff.get("currency", "JOD"),
+        "unit": context.tariff.get("unit", "fils_per_kwh"),
+        "factory_class": tariff.get("customer_class"),
+        "classes": classes,
+        "source": context.tariff.get("source"),
+        "emission_factor_kg_per_kwh": context.tariff.get("emission_factor_kg_per_kwh"),
+        "emission_factor_source": context.tariff.get("emission_factor_source"),
+    }
+
+
+def _planning_inputs(context: AgentContext, orders: list[dict] | None = None,
+                     busy: list[dict] | None = None) -> dict:
     """Everything the scheduler needs, fetched once per tool call."""
     clock = tool_get_clock({}, context)["clock"]
     now = datetime.fromisoformat(clock)
     factory = context.get_json(f"{context.factory_url}/config")
-    orders = database.get_active_orders()
+    if orders is None:
+        orders = database.get_active_orders()
     if not orders:
         raise ValueError("There are no active orders to schedule.")
     solar_by_date, solar_sources = _solar_by_date(orders, now, factory, context)
     return {
         "orders": orders,
         "factory": factory,
+        "tariff": _tariff_for(factory, context),
         "solar_by_date": solar_by_date,
         "solar_sources": solar_sources,
         "now": now,
-        "busy": _busy_jobs(context),
+        "busy": _busy_jobs(context) if busy is None else busy,
     }
 
 
 def _build(inputs: dict, context: AgentContext, strategy: str = "solarflow",
-           policy: str = "deadline", allow_late: bool = False) -> dict:
+           policy: str = "deadline", allow_late: bool = False,
+           machines: int | None = MAIN_MACHINE_LIMIT, shift: str = "normal") -> dict:
+    if strategy == "baseline":
+        machines = None  # The baseline is the simple earliest-start schedule.
+    factory = _factory_for_shift(inputs["factory"], shift)
     plan = scheduler.build_plan(
         inputs["orders"],
-        inputs["factory"],
+        factory,
         inputs["solar_by_date"],
-        context.tariff,
+        inputs["tariff"],
         inputs["now"],
         strategy,
         busy=inputs["busy"],
         order_policy=policy,
         allow_late=allow_late,
+        max_machines_per_order=machines,
     )
     plan["solar_sources"] = inputs["solar_sources"]
+    plan["tariff_class"] = inputs["tariff"].get("customer_class")
+    if shift == "extended":
+        hours = factory["work_hours"]
+        plan["shift"] = f"extended {int(hours['start']):02d}:00-{int(hours['end']):02d}:00"
     unavailable = sorted(
         day for day, source in inputs["solar_sources"].items() if source == "fallback"
     )
@@ -593,6 +695,17 @@ def _build(inputs: dict, context: AgentContext, strategy: str = "solarflow",
             "The real solar forecast could not be fetched for "
             f"{', '.join(unavailable)}; those dates count as zero solar."
         )
+    return plan
+
+
+def _build_option(inputs: dict, context: AgentContext, option: str) -> dict:
+    setup = ALTERNATIVES[option]
+    plan = _build(
+        inputs, context, "solarflow", setup["policy"], setup["allow_late"],
+        setup["machines"], setup["shift"],
+    )
+    plan["option"] = option
+    plan["option_description"] = setup["description"]
     return plan
 
 
@@ -615,6 +728,7 @@ def _attach_comparison(plan: dict, baseline: dict) -> None:
         "same_orders": sorted(row["id"] for row in plan["orders"])
         == sorted(row["id"] for row in baseline["orders"]),
     }
+    plan["high_cost"] = bool(base["cost_jod"]) and mine["cost_jod"] >= HIGH_COST_SHARE * base["cost_jod"]
 
 
 def tool_run_scheduler(arguments: dict, context: AgentContext) -> dict:
@@ -627,13 +741,39 @@ def tool_run_scheduler(arguments: dict, context: AgentContext) -> dict:
     return plan
 
 
-def _option_summary(option: str, plan: dict) -> dict:
+def _impact(plan: dict, main: dict) -> list[dict]:
+    """How an option changes each order's finish compared with the main plan."""
+    main_rows = {row["id"]: row for row in main["orders"]}
+    main_left_out = {item["order_id"] for item in main["infeasible"]}
+    impact = []
+    for row in plan["orders"]:
+        before = main_rows.get(row["id"])
+        if before is None:
+            if row["id"] in main_left_out:
+                impact.append({"order_id": row["id"], "change": "now planned", "finish_at": row["finish_at"],
+                               "status": row["status"]})
+            continue
+        if before["finish_at"] != row["finish_at"] or before["status"] != row["status"]:
+            impact.append({
+                "order_id": row["id"],
+                "change": "later" if row["finish_at"] > before["finish_at"] else "earlier",
+                "finish_before": before["finish_at"],
+                "finish_at": row["finish_at"],
+                "status": row["status"],
+            })
+    for item in plan["infeasible"]:
+        if item["order_id"] in main_rows:
+            impact.append({"order_id": item["order_id"], "change": "left out"})
+    return impact
+
+
+def _option_summary(option: str, plan: dict, main: dict) -> dict:
     late = [
         {"order_id": row["id"], "late_hours": row["late_hours"], "deadline": row["deadline"],
          "finish_at": row["finish_at"]}
         for row in plan["orders"] if row["status"] == "late"
     ]
-    return {
+    summary = {
         "option": option,
         "description": ALTERNATIVES[option]["description"],
         "orders_planned": len(plan["orders"]),
@@ -641,15 +781,20 @@ def _option_summary(option: str, plan: dict) -> dict:
         "late": late,
         "totals": plan["totals"],
         "saved_vs_baseline": plan.get("comparison", {}).get("saved"),
+        "impact_on_other_orders": _impact(plan, main),
     }
+    if plan.get("shift"):
+        summary["shift"] = plan["shift"]
+    return summary
 
 
 def tool_compare_alternatives(arguments: dict, context: AgentContext) -> dict:
     inputs = _planning_inputs(context)
     baseline = _build(inputs, context, "baseline", allow_late=True)
+    main = context.last_plans.get("solarflow") or _build_option(inputs, context, "solarflow")
     built = {}
-    for option, setup in ALTERNATIVES.items():
-        plan = _build(inputs, context, "solarflow", setup["policy"], setup["allow_late"])
+    for option in ALTERNATIVE_OPTIONS:
+        plan = _build_option(inputs, context, option)
         _attach_comparison(plan, baseline)
         built[option] = plan
 
@@ -669,13 +814,56 @@ def tool_compare_alternatives(arguments: dict, context: AgentContext) -> dict:
         context.last_plans[option] = copy.deepcopy(unique[option])
     return {
         "recommended": ordered[0],
+        "tried": list(ALTERNATIVE_OPTIONS),
         "ranking": "fewest orders left out, then fewest late orders, then fewest late hours, then lowest cost",
-        "options": [_option_summary(option, unique[option]) for option in ordered],
+        "main_plan": {
+            "left_out": [item["order_id"] for item in main["infeasible"]],
+            "totals": main["totals"],
+        },
+        "options": [_option_summary(option, unique[option], main) for option in ordered],
     }
 
 
 def _plan_dates(jobs: list[dict]) -> list[str]:
     return sorted({job["start_at"][:10] for job in jobs})
+
+
+def _replan_inputs(record: dict, context: AgentContext) -> tuple[list[dict], list[dict], list[dict]]:
+    """Orders and busy hours for replanning the unstarted part of a plan.
+
+    Returns (orders with the units still to make, busy jobs to keep,
+    the unstarted jobs that a replacement would withdraw).
+    """
+    plan_id = record["plan_id"]
+    schedule = context.get_json(f"{context.factory_url}/schedule")
+    remaining: dict[str, int] = {}
+    unstarted: list[dict] = []
+    busy: list[dict] = []
+    for machine in schedule.get("machines", []):
+        for job in machine.get("queue", []):
+            entry = {
+                "machine_id": job.get("machine_id", machine.get("id")),
+                "order_id": job.get("order_id", "queued"),
+                "units": job.get("units"),
+                "start_at": job["start_at"],
+                "end_at": job["end_at"],
+            }
+            if job.get("plan_id") == plan_id and not job.get("started"):
+                unstarted.append(entry)
+                remaining[entry["order_id"]] = remaining.get(entry["order_id"], 0) + int(job["units"])
+            else:
+                busy.append(entry)
+    orders = []
+    for row in record["plan"].get("orders", []):
+        if remaining.get(row["id"]):
+            stored = database.get_order(row["id"]) or {}
+            orders.append({
+                "id": row["id"],
+                "units": remaining[row["id"]],
+                "deadline": row["deadline"],
+                "priority": int(stored.get("priority", 2)),
+            })
+    return orders, busy, unstarted
 
 
 def tool_check_plan_forecast(arguments: dict, context: AgentContext) -> dict:
@@ -694,6 +882,7 @@ def tool_check_plan_forecast(arguments: dict, context: AgentContext) -> dict:
         raise ValueError(f"plan {record['plan_id']} is {record['status']}, not approved")
 
     factory = context.get_json(f"{context.factory_url}/config")
+    tariff = _tariff_for(factory, context)
     solar_config = factory.get("solar", {})
     peak_kw = float(solar_config.get("peak_kw", 80.0))
     loss_factor = float(solar_config.get("loss_factor", 0.8))
@@ -708,7 +897,7 @@ def tool_check_plan_forecast(arguments: dict, context: AgentContext) -> dict:
     if unavailable and not latest:
         raise ValueError("the latest forecast could not be fetched; try again later")
 
-    now_totals = scheduler.evaluate_jobs(plan["jobs"], factory, latest, context.tariff)["totals"]
+    now_totals = scheduler.evaluate_jobs(plan["jobs"], factory, latest, tariff)["totals"]
     planned = plan["totals"]
     change = {
         key: round(now_totals[key] - planned[key], 3 if key == "cost_jod" else 2)
@@ -716,14 +905,6 @@ def tool_check_plan_forecast(arguments: dict, context: AgentContext) -> dict:
     }
     solar_percent = round(100.0 * change["solar_kwh"] / planned["solar_kwh"], 1) if planned["solar_kwh"] else 0.0
     significant = abs(change["solar_kwh"]) >= max(5.0, 0.10 * planned["solar_kwh"])
-    if significant:
-        advice = (
-            "The forecast changed significantly. The queued jobs stay as approved "
-            "(the prototype cannot replace a queued plan); the manager can decide "
-            "whether to plan remaining or new orders differently."
-        )
-    else:
-        advice = "The approved plan still holds; no action is needed."
     result = {
         "plan_id": record["plan_id"],
         "planned": {k: planned[k] for k in change},
@@ -731,11 +912,74 @@ def tool_check_plan_forecast(arguments: dict, context: AgentContext) -> dict:
         "change": change,
         "solar_change_percent": solar_percent,
         "significant": significant,
-        "advice": advice,
     }
     if unavailable:
         result["warning"] = f"No fresh forecast for {', '.join(unavailable)}; those dates were left out."
+
+    if not significant:
+        result["advice"] = "The approved plan still holds; no action is needed."
+        return result
+
+    # Significant change: recompute the jobs that have not started yet with
+    # the latest forecast (proposal step 8). Nothing changes until the
+    # manager approves the new plan.
+    orders, busy, unstarted = _replan_inputs(record, context)
+    if not orders:
+        result["advice"] = (
+            "The forecast changed significantly, but every job of this plan has "
+            "already started, so there is nothing left to replan."
+        )
+        return result
+    inputs = _planning_inputs(context, orders=orders, busy=busy)
+    keep_cost = scheduler.evaluate_jobs(unstarted, factory, inputs["solar_by_date"], tariff)["totals"]
+    replan = _build(inputs, context, "solarflow", allow_late=True)
+    replan["replaces_plan_id"] = record["plan_id"]
+    replan["option"] = "replan"
+    replan["option_description"] = (
+        f"Replaces the jobs of {record['plan_id']} that have not started, using the latest forecast."
+    )
+    old_late = sum(
+        1 for row in plan["orders"] if row["id"] in {o["id"] for o in orders} and row["status"] == "late"
+    )
+    better = (
+        replan["totals"]["cost_jod"] < keep_cost["cost_jod"] - 0.001
+        and replan["totals"]["late"] <= old_late
+        and not replan["infeasible"]
+    )
+    result["unstarted_jobs"] = len(unstarted)
+    result["keep_current"] = {k: keep_cost[k] for k in ("solar_kwh", "grid_kwh", "cost_jod", "co2_kg")}
+    if better:
+        context.last_plans["replan"] = copy.deepcopy(replan)
+        result["replan"] = {
+            "orders": [row["id"] for row in replan["orders"]],
+            "jobs": len(replan["jobs"]),
+            "totals": replan["totals"],
+            "saved_vs_current": {
+                "grid_kwh": round(keep_cost["grid_kwh"] - replan["totals"]["grid_kwh"], 2),
+                "cost_jod": round(keep_cost["cost_jod"] - replan["totals"]["cost_jod"], 3),
+                "co2_kg": round(keep_cost["co2_kg"] - replan["totals"]["co2_kg"], 2),
+            },
+        }
+        result["advice"] = (
+            "The forecast changed significantly and a better plan exists for the "
+            "jobs that have not started. Propose it with propose_plan(strategy='replan'); "
+            "it replaces them only after the manager approves."
+        )
+    else:
+        result["advice"] = (
+            "The forecast changed significantly, but replanning the unstarted jobs "
+            "would not be cheaper without making deliveries worse, so the approved "
+            "plan stays."
+        )
     return result
+
+
+def _monthly_records(month: str) -> list[dict]:
+    return [
+        record for record in database.list_plans(["scheduled", "running", "done", "replaced"])
+        if record["plan"].get("jobs")
+        and min(job["start_at"] for job in record["plan"]["jobs"]).startswith(month)
+    ]
 
 
 def tool_monthly_report(arguments: dict, context: AgentContext) -> dict:
@@ -749,51 +993,53 @@ def tool_monthly_report(arguments: dict, context: AgentContext) -> dict:
     except ValueError as error:
         raise ValueError("month must look like 2026-12") from error
 
-    records = [
-        record for record in database.list_plans(["scheduled", "running", "done"])
-        if record["plan"].get("jobs")
-        and min(job["start_at"] for job in record["plan"]["jobs"]).startswith(month)
-    ]
+    records = _monthly_records(month)
     keys = ("solar_kwh", "grid_kwh", "cost_jod", "co2_kg")
     sums = {key: 0.0 for key in keys}
     base_sums = {key: 0.0 for key in keys}
     on_time = late = with_baseline = 0
+    rows = []
+    header = [
+        "plan_id", "status", "orders", "on_time", "late", "solar_kwh", "grid_kwh",
+        "cost_jod", "co2_kg", "baseline_cost_jod", "saved_cost_jod", "saved_co2_kg",
+    ]
+    for record in records:
+        plan = record["plan"]
+        totals = plan["totals"]
+        comparison = plan.get("comparison")
+        for key in keys:
+            sums[key] += totals[key]
+        on_time += totals["on_time"]
+        late += totals["late"]
+        if comparison:
+            with_baseline += 1
+            for key in keys:
+                base_sums[key] += comparison["baseline_totals"][key]
+        rows.append([
+            record["plan_id"], record["status"], len(plan["orders"]), totals["on_time"],
+            totals["late"], totals["solar_kwh"], totals["grid_kwh"], totals["cost_jod"],
+            totals["co2_kg"],
+            comparison["baseline_totals"]["cost_jod"] if comparison else "",
+            comparison["saved"]["cost_jod"] if comparison else "",
+            comparison["saved"]["co2_kg"] if comparison else "",
+        ])
+    all_compared = bool(records) and with_baseline == len(records)
+    total_row = [
+        "TOTAL", "", on_time + late, on_time, late,
+        round(sums["solar_kwh"], 2), round(sums["grid_kwh"], 2),
+        round(sums["cost_jod"], 3), round(sums["co2_kg"], 2),
+        round(base_sums["cost_jod"], 3) if with_baseline else "",
+        round(base_sums["cost_jod"] - sums["cost_jod"], 3) if all_compared else "",
+        round(base_sums["co2_kg"] - sums["co2_kg"], 2) if all_compared else "",
+    ]
+
     context.reports_dir.mkdir(parents=True, exist_ok=True)
     path = context.reports_dir / f"monthly-{month}.csv"
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow([
-            "plan_id", "status", "orders", "on_time", "late", "solar_kwh", "grid_kwh",
-            "cost_jod", "co2_kg", "baseline_cost_jod", "saved_cost_jod", "saved_co2_kg",
-        ])
-        for record in records:
-            plan = record["plan"]
-            totals = plan["totals"]
-            comparison = plan.get("comparison")
-            for key in keys:
-                sums[key] += totals[key]
-            on_time += totals["on_time"]
-            late += totals["late"]
-            if comparison:
-                with_baseline += 1
-                for key in keys:
-                    base_sums[key] += comparison["baseline_totals"][key]
-            writer.writerow([
-                record["plan_id"], record["status"], len(plan["orders"]), totals["on_time"],
-                totals["late"], totals["solar_kwh"], totals["grid_kwh"], totals["cost_jod"],
-                totals["co2_kg"],
-                comparison["baseline_totals"]["cost_jod"] if comparison else "",
-                comparison["saved"]["cost_jod"] if comparison else "",
-                comparison["saved"]["co2_kg"] if comparison else "",
-            ])
-        writer.writerow([
-            "TOTAL", "", on_time + late, on_time, late,
-            round(sums["solar_kwh"], 2), round(sums["grid_kwh"], 2),
-            round(sums["cost_jod"], 3), round(sums["co2_kg"], 2),
-            round(base_sums["cost_jod"], 3) if with_baseline else "",
-            round(base_sums["cost_jod"] - sums["cost_jod"], 3) if with_baseline == len(records) and records else "",
-            round(base_sums["co2_kg"] - sums["co2_kg"], 2) if with_baseline == len(records) and records else "",
-        ])
+        writer.writerow(header)
+        writer.writerows(rows)
+        writer.writerow(total_row)
 
     deliveries = on_time + late
     summary = {
@@ -812,12 +1058,15 @@ def tool_monthly_report(arguments: dict, context: AgentContext) -> dict:
         },
         "note": "Planned figures from approved plans (simulation), not metered results.",
     }
-    if records and with_baseline == len(records):
+    if all_compared:
         summary["saved_vs_baseline"] = {
             "grid_kwh": round(base_sums["grid_kwh"] - sums["grid_kwh"], 2),
             "cost_jod": round(base_sums["cost_jod"] - sums["cost_jod"], 3),
             "co2_kg": round(base_sums["co2_kg"] - sums["co2_kg"], 2),
         }
+    pdf_path = context.reports_dir / f"monthly-{month}.pdf"
+    reports.write_monthly_pdf(summary, header, rows, total_row, pdf_path)
+    summary["pdf_path"] = str(pdf_path)
     return summary
 
 
@@ -827,7 +1076,12 @@ def tool_propose_plan(arguments: dict, context: AgentContext) -> dict:
         raise ValueError(f"strategy must be one of {', '.join(PLAN_CHOICES)}")
     plan = context.last_plans.get(strategy)
     if plan is None:
-        source = "compare_alternatives" if strategy in ("deliver_late", "priority_first") else f"run_scheduler with strategy {strategy!r}"
+        if strategy in ALTERNATIVE_OPTIONS:
+            source = "compare_alternatives"
+        elif strategy == "replan":
+            source = "check_plan_forecast (it must return a replan)"
+        else:
+            source = f"run_scheduler with strategy {strategy!r}"
         raise ValueError(f"call {source} before propose_plan")
     if not plan.get("jobs"):
         raise ValueError("the plan has no jobs, so there is nothing to approve")
@@ -835,12 +1089,15 @@ def tool_propose_plan(arguments: dict, context: AgentContext) -> dict:
     plan_id = f"PLAN-{uuid.uuid4().hex[:8]}"
     stored["plan_id"] = plan_id
     database.create_plan(stored, status="pending_approval")
-    return {
+    result = {
         "plan_id": plan_id,
         "status": "pending_approval",
         "jobs": len(stored["jobs"]),
         "totals": stored.get("totals", {}),
     }
+    if stored.get("replaces_plan_id"):
+        result["replaces_plan_id"] = stored["replaces_plan_id"]
+    return result
 
 
 def tool_create_report(arguments: dict, context: AgentContext) -> dict:
@@ -908,7 +1165,58 @@ def tool_create_report(arguments: dict, context: AgentContext) -> dict:
                 ]
             )
             rows += 1
-    return {"path": str(path), "rows": rows}
+    pdf_path = context.reports_dir / f"{plan_id}.pdf"
+    reports.write_plan_pdf(plan_id, plan, pdf_path)
+    return {"path": str(path), "pdf_path": str(pdf_path), "rows": rows}
+
+
+def monitor_approved_plans(
+    context: AgentContext | None = None,
+    alerted: set[str] | None = None,
+) -> list[dict]:
+    """Proposal step 8 without a chat message: watch every approved plan.
+
+    For each queued plan, re-check it against the latest real forecast. If
+    the change is significant, return an alert; if a cheaper replacement
+    exists for the jobs that have not started, store it as pending_approval
+    so the manager can approve it. Nothing is changed in the factory.
+
+    ``alerted`` holds plan IDs already reported, so one change is reported
+    once. Returns a list of ``{"plan_id", "message", "proposed_plan_id"}``.
+    """
+    context = context or AgentContext()
+    alerted = alerted if alerted is not None else set()
+    alerts = []
+    for record in database.list_plans(["scheduled", "running"]):
+        plan_id = record["plan_id"]
+        if plan_id in alerted:
+            continue
+        result = run_tool("check_plan_forecast", {"plan_id": plan_id}, context)
+        if "error" in result or not result.get("significant"):
+            continue
+        alerted.add(plan_id)
+        change = result["change"]
+        lines = [
+            f"🌥 Forecast change for approved plan {plan_id} (simulation):",
+            f"Solar {change['solar_kwh']:+} kWh ({result['solar_change_percent']:+}%), "
+            f"grid {change['grid_kwh']:+} kWh, cost {change['cost_jod']:+} JOD, "
+            f"CO₂ {change['co2_kg']:+} kg.",
+        ]
+        proposed = None
+        if "replan" in result:
+            proposal = run_tool("propose_plan", {"strategy": "replan"}, context)
+            if "plan_id" in proposal:
+                proposed = proposal["plan_id"]
+                saved = result["replan"]["saved_vs_current"]
+                lines.append(
+                    f"A new plan for the jobs that have not started saves {saved['cost_jod']} JOD "
+                    f"and {saved['co2_kg']} kg CO₂. It needs your approval; until then the "
+                    "approved plan stays."
+                )
+        else:
+            lines.append(result.get("advice", "The approved plan stays."))
+        alerts.append({"plan_id": plan_id, "message": "\n".join(lines), "proposed_plan_id": proposed})
+    return alerts
 
 
 TOOL_HANDLERS: dict[str, Callable[[dict, AgentContext], dict]] = {
@@ -919,6 +1227,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict, AgentContext], dict]] = {
     "get_factory_config": tool_get_factory_config,
     "get_clock": tool_get_clock,
     "get_solar_forecast": tool_get_solar_forecast,
+    "get_tariff": tool_get_tariff,
     "run_scheduler": tool_run_scheduler,
     "compare_alternatives": tool_compare_alternatives,
     "check_plan_forecast": tool_check_plan_forecast,

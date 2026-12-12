@@ -6,7 +6,8 @@ Run from the project root::
 
 It starts the factory controller (unless one is already running), loads the
 sample orders into a fresh demo database, sets the simulated clock to the
-demo date, syncs the real solar forecast, and opens a chat with the real
+real current hour (deadlines move to the coming days), syncs the real solar
+forecast, and opens a chat with the real
 agent. When the agent proposes a plan you see its card and answer yes or
 no: that is the human approval point, enforced by the controller.
 
@@ -14,7 +15,7 @@ Only ``ANTHROPIC_API_KEY`` is required in ``.env``. ``ANTHROPIC_MODEL``
 defaults to ``claude-haiku-5-5``. If ``MANAGER_KEY`` is not set, a random key
 is made for this session and shared only with the controller started here.
 
-Options: ``--start 2026-12-16T08:00`` (demo clock), ``--port 5000``,
+Options: ``--start 2026-12-16T08:00`` (a fixed demo clock instead of now), ``--port 5000``,
 ``--keep`` (keep the demo database from the last run).
 """
 
@@ -41,10 +42,10 @@ if str(SRC_DIR) not in sys.path:
 import approval
 import database
 import seed
-from agent import ask_agent  # The real agent; there is no fallback.
+from agent import ask_agent, monitor_approved_plans  # The real agent; there is no fallback.
 
 DEFAULT_MODEL = "claude-haiku-5-5"
-DEFAULT_START = "2026-12-16T08:00"
+DEFAULT_START = "now"
 DEMO_DB = ROOT_DIR / "data" / "demo.db"
 HTTP_TIMEOUT = 10.0
 YES = {"y", "yes", "approve", "نعم", "اي", "أي", "ايه", "موافق"}
@@ -56,11 +57,18 @@ HELP = """Type a request in plain language (English or Arabic), for example:
   ORD-3 should be 1200 units
   Cancel ORD-6
   Run the baseline plan for comparison
+  Find a cheaper plan          (tries the alternatives)
+  Does the approved plan still hold?
+  Write the monthly report     (CSV and PDF in reports/)
+
+{priorities}
 
 Commands:
   /tick [hours]   advance the simulated clock (default 1 hour)
   /schedule       show each machine's queue
   /history        show finished jobs
+  /commands       show the controller's operating-command log
+  /monitor        re-check approved plans against the latest forecast
   /dashboard      show the dashboard address
   /help           show this help
   /quit           stop (also stops the controller started here)
@@ -122,12 +130,12 @@ def start_controller(port: int, log_path: Path) -> subprocess.Popen:
     raise SetupError(f"The factory controller did not start on port {port}.\n{tail}")
 
 
-def reset_demo(base: str, start: str, fresh: bool, http: Any = requests) -> dict:
-    """Seed the sample orders and put the controller on the demo clock."""
+def reset_demo(base: str, start: str, fresh: bool, http: Any = requests, batch: str = "1") -> dict:
+    """Seed one batch of sample orders and put the controller on the demo clock."""
     db_path = Path(os.environ["SOLARFLOW_DB"])
     if fresh and db_path.resolve() == DEMO_DB.resolve() and db_path.exists():
         db_path.unlink()  # Only the demo database this script owns.
-    seeded = seed.seed_orders(start=start, verbose=False)
+    seeded = seed.seed_orders(start=start, verbose=False, batch=batch)
     response = http.post(f"{base}/reset", json={"clock": start}, timeout=HTTP_TIMEOUT)
     response.raise_for_status()
     solar = http.post(f"{base}/solar/sync", timeout=30).json()
@@ -150,7 +158,7 @@ def run_command(command: str, base: str, write: Callable[[str], None], http: Any
         if name in ("/quit", "/exit"):
             return False
         if name == "/help":
-            write(HELP)
+            write(HELP.format(priorities=approval.PRIORITY_GUIDE))
         elif name == "/dashboard":
             write(f"Dashboard: {base}/dashboard")
         elif name == "/tick":
@@ -186,6 +194,15 @@ def run_command(command: str, base: str, write: Callable[[str], None], http: Any
                 else:
                     nxt = f", next {queue[0]['order_id']} at {queue[0]['start_at']}"
                 write(f"{machine['id']}: {machine['status']}, {len(queue)} job(s) queued{nxt}")
+        elif name == "/commands":
+            items = http.get(f"{base}/commands?limit=15", timeout=HTTP_TIMEOUT).json()["commands"]
+            if not items:
+                write("No operating commands yet. Approve a plan first.")
+            for item in items:
+                write(
+                    f"{item['at']} {item['command']:<6} {item['machine_id']} {item['order_id']} "
+                    f"{item['units']}u {item['start_at'][11:]}-{item['end_at'][11:]} ({item.get('plan_id') or '-'})"
+                )
         elif name == "/history":
             items = http.get(f"{base}/history", timeout=HTTP_TIMEOUT).json()["history"]
             if not items:
@@ -221,8 +238,10 @@ def run_chat(
     write: Callable[[str], None] = print,
     agent: Callable[..., dict] = ask_agent,
     http: Any = requests,
+    monitor: Callable[..., list] = monitor_approved_plans,
 ) -> None:
-    """The chat loop. ``agent`` and ``http`` are injectable for the tests."""
+    """The chat loop. ``agent``, ``http`` and ``monitor`` are injectable for the tests."""
+    alerted: set[str] = set()
     while True:
         try:
             text = read("\nyou> ").strip()
@@ -230,6 +249,27 @@ def run_chat(
             write("")
             return
         if not text:
+            continue
+        if text.lower() == "/monitor":
+            write("… checking approved plans against the latest forecast")
+            try:
+                alerts = monitor(None, alerted)
+            except Exception as error:
+                write(f"⚠️ The check could not run ({type(error).__name__}: {error}).")
+                continue
+            if not alerts:
+                write("No significant forecast change for the approved plans.")
+            for alert in alerts:
+                write("\n" + alert["message"])
+                new_id = alert.get("proposed_plan_id")
+                plan = database.get_plan(new_id) if new_id else None
+                if plan is None:
+                    continue
+                write("\n" + approval.format_plan_card(new_id, plan))
+                if ask_decision(new_id, read, write):
+                    write(approval.approve_plan(new_id, http=http))
+                else:
+                    write(approval.reject_plan(new_id))
             continue
         if text.startswith("/"):
             if not run_command(text, base, write, http):
@@ -279,9 +319,10 @@ def _utf8_console() -> None:
 def main(argv: list[str] | None = None) -> int:
     _utf8_console()
     parser = argparse.ArgumentParser(description="SolarFlow AI terminal demo (no Telegram needed).")
-    parser.add_argument("--start", default=DEFAULT_START, help="demo clock, e.g. 2026-12-16T08:00")
+    parser.add_argument("--start", default=DEFAULT_START, help="now (default) or a fixed clock such as 2026-12-16T08:00")
     parser.add_argument("--port", type=int, default=5000, help="controller port")
     parser.add_argument("--keep", action="store_true", help="keep the demo database from the last run")
+    parser.add_argument("--batch", default="1", help="sample order batch: 1 (default), 2, 3, or all")
     args = parser.parse_args(argv)
 
     load_dotenv(ROOT_DIR / ".env")
@@ -304,8 +345,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Starting the factory controller on {base} …")
             process = start_controller(args.port, log_path)
 
+        start = seed.resolve_start(args.start).strftime("%Y-%m-%dT%H:%M")
         print("Loading sample orders and setting the demo clock …")
-        demo = reset_demo(base, args.start, fresh=not args.keep)
+        demo = reset_demo(base, start, fresh=not args.keep, batch=args.batch)
         inserted = len(demo["seeded"]["inserted"])
         source = demo["solar"].get("source", "unknown")
 
@@ -313,11 +355,12 @@ def main(argv: list[str] | None = None) -> int:
         print("SolarFlow AI — terminal demo (simulation: synthetic factory,")
         print("real Open-Meteo solar forecast, real EMRC tariff)")
         print("=" * 64)
-        print(f"Clock: {args.start} | Orders loaded: {inserted} | Solar forecast: {source}")
+        print(f"Clock: {start} | Orders loaded: {inserted} | Solar forecast: {source}")
         print(f"Model: {os.environ['ANTHROPIC_MODEL']} | Database: {os.environ['SOLARFLOW_DB']}")
         print(f"Dashboard (open in a browser): {base}/dashboard")
         if notes.get("manager_key") == "generated":
             print("MANAGER_KEY: generated for this session only.")
+        print("\n" + approval.PRIORITY_GUIDE)
         print("\nTry first:  Plan all active orders   → then answer yes")
         print("Type /help for more examples and commands.\n")
         run_chat(base)

@@ -32,6 +32,18 @@ MESSAGE_LIMIT = 4000  # Telegram allows 4096 characters per message.
 MAX_CARD_LINES = 8
 SIMULATION_LABEL = "Simulation: synthetic factory, real solar forecast and tariff."
 
+# Shown in the bot's welcome message and the terminal help, so both explain
+# priorities the same way the scheduler uses them.
+PRIORITY_GUIDE = (
+    "Order priorities (a lower number is more important):\n"
+    "• 1 = urgent\n"
+    "• 2 = normal\n"
+    "• 3 = low, can wait\n"
+    "Plans follow deadlines first. Priority decides who goes first when two "
+    "orders share a deadline, and, if an order cannot make its deadline, the "
+    "\"priority first\" option lets priority 1 orders take capacity before the others."
+)
+
 # One decision at a time, so a double click cannot approve a plan twice.
 DECISION_LOCK = threading.Lock()
 
@@ -73,8 +85,16 @@ def format_plan_card(plan_id: str, plan: dict) -> str:
     orders = plan.get("orders", [])
     machines = sorted({job["machine_id"] for job in jobs})
 
-    lines = [
-        f"📋 Plan {plan_id}",
+    lines = [f"📋 Plan {plan_id}"]
+    if plan.get("option_description"):
+        lines.append(f"🔀 {plan['option_description']}")
+    if plan.get("replaces_plan_id"):
+        lines.append(
+            f"♻️ Replaces the jobs of {plan['replaces_plan_id']} that have not started."
+        )
+    if plan.get("shift"):
+        lines.append(f"🕔 Shift: {plan['shift']}")
+    lines += [
         f"Orders: {len(orders)} | Jobs: {len(jobs)} | Machines: {', '.join(machines) or '-'}",
         f"☀️ Solar: {totals.get('solar_kwh', 0)} kWh | 🔌 Grid: {totals.get('grid_kwh', 0)} kWh",
         f"💰 Cost: {totals.get('cost_jod', 0)} JOD | 🌍 CO₂: {totals.get('co2_kg', 0)} kg",
@@ -116,9 +136,36 @@ def format_plan_card(plan_id: str, plan: dict) -> str:
         for item in infeasible[:MAX_CARD_LINES]:
             lines.append(f"• {item['order_id']}: {item['reason']}")
 
+    risks = plan_risks(plan)
+    if risks:
+        lines.append("")
+        lines.append("Risks:")
+        lines.extend(f"• {risk}" for risk in risks)
+
     lines.append("")
     lines.append(SIMULATION_LABEL)
     return short("\n".join(lines))
+
+
+def plan_risks(plan: dict) -> list[str]:
+    """Plain risks of a plan for the approval card (proposal step 6)."""
+    risks = []
+    late = [row for row in plan.get("orders", []) if row.get("status") == "late"]
+    if late:
+        risks.append(
+            f"{len(late)} order(s) would be delivered late; the customer's deadline "
+            "is not changed and the customer must be told."
+        )
+    if plan.get("infeasible"):
+        risks.append(f"{len(plan['infeasible'])} order(s) are left out of this plan.")
+    if plan.get("shift"):
+        risks.append("Needs staff for the extended shift.")
+    totals = plan.get("totals", {})
+    energy = float(totals.get("solar_kwh", 0)) + float(totals.get("grid_kwh", 0))
+    if energy and float(totals.get("grid_kwh", 0)) / energy >= 0.5:
+        risks.append("Most energy comes from the grid; cost depends on the tariff.")
+    risks.append("Cloudier weather than forecast lowers solar and raises grid use.")
+    return risks
 
 
 def _controller_error(response: Any) -> str:
@@ -143,8 +190,20 @@ def changed_orders(plan: dict) -> list[str]:
     made. Approving it after an edit would run old quantities or deadlines.
     """
     changed = []
+    replacing = bool(plan.get("replaces_plan_id"))
     for order in plan.get("orders", []):
         current = database.get_order(order["id"])
+        if replacing:
+            # A replacement plan re-times orders that are already planned;
+            # its units are what is still left to make.
+            if (
+                current is None
+                or current["status"] != "planned"
+                or datetime.fromisoformat(current["deadline"])
+                != datetime.fromisoformat(order["deadline"])
+            ):
+                changed.append(order["id"])
+            continue
         if (
             current is None
             or current["status"] != "active"
@@ -175,6 +234,15 @@ def approve_plan(plan_id: str, http: Any = requests) -> str:
             return f"ℹ️ Plan {plan_id} is already {record['status']}. Nothing new was started."
 
         plan = record["plan"]
+        replaces = plan.get("replaces_plan_id")
+        if replaces:
+            old = database.get_plan_record(replaces)
+            if old is None or old["status"] not in ("scheduled", "running"):
+                return _fail(
+                    plan_id,
+                    f"plan {replaces} is no longer queued, so it cannot be replaced; "
+                    "ask for a new plan",
+                )
         stale = changed_orders(plan)
         if stale:
             return _fail(
@@ -222,6 +290,8 @@ def approve_plan(plan_id: str, http: Any = requests) -> str:
         clock = body.get("clock", "unknown") if isinstance(body, dict) else "unknown"
 
         database.set_plan_status(plan_id, "scheduled")
+        if replaces:
+            database.set_plan_status(replaces, "replaced")
         for order in plan.get("orders", []):
             try:
                 database.update_order_status(order["id"], "planned")
@@ -232,8 +302,11 @@ def approve_plan(plan_id: str, http: Any = requests) -> str:
     lines = [
         f"✅ Plan {plan_id} approved and queued by the factory controller.",
         f"Approval: {approval_id} | Controller clock: {hm(clock)}",
-        f"{len(jobs)} job(s) queued:",
     ]
+    if replaces:
+        cancelled = body.get("cancelled_jobs", 0) if isinstance(body, dict) else 0
+        lines.append(f"♻️ {cancelled} unstarted job(s) of {replaces} were withdrawn.")
+    lines.append(f"{len(jobs)} job(s) queued:")
     for job in jobs[:MAX_CARD_LINES]:
         lines.append(
             f"• {job['machine_id']} {job['order_id']} {job['units']}u "

@@ -147,7 +147,7 @@ def test_contract_and_solar_preference() -> None:
     )
 
     check("plan contains the required keys", set(plan) == {
-        "jobs", "orders", "totals", "infeasible", "assumptions"
+        "jobs", "orders", "totals", "infeasible", "assumptions", "engine"
     })
     check("jobs were produced", len(plan["jobs"]) > 0)
     check("ORD-1 is fully scheduled", scheduled_units(plan, "ORD-1") == 100)
@@ -604,6 +604,104 @@ def test_evaluate_jobs_rechecks_a_plan() -> None:
     check("a sunless forecast raises the grid energy", cloudy["totals"]["grid_kwh"] > plan["totals"]["grid_kwh"], cloudy)
 
 
+FACTORY_FOUR = {
+    "work_hours": {"start": 6, "end": 20},
+    "solar": {"peak_kw": 80, "loss_factor": 0.8},
+    "machines": [
+        {"id": "M1", "power_kw": 10, "units_per_hour": 50},
+        {"id": "M2", "power_kw": 15, "units_per_hour": 70},
+        {"id": "M3", "power_kw": 8, "units_per_hour": 40},
+        {"id": "M4", "power_kw": 12, "units_per_hour": 60},
+    ],
+}
+
+BUSY_ORDERS = [
+    {"id": "ORD-1", "units": 400, "deadline": "2026-12-08T18:00", "priority": 2},
+    {"id": "ORD-2", "units": 600, "deadline": "2026-12-09T12:00", "priority": 1},
+    {"id": "ORD-3", "units": 1000, "deadline": "2026-12-09T18:00", "priority": 3},
+    {"id": "ORD-4", "units": 300, "deadline": "2026-12-10T10:00", "priority": 2},
+    {"id": "ORD-5", "units": 800, "deadline": "2026-12-10T17:00", "priority": 1},
+]
+
+
+def machines_per_order(plan: dict) -> dict[str, set]:
+    used: dict[str, set] = {}
+    for job in plan["jobs"]:
+        used.setdefault(job["order_id"], set()).add(job["machine_id"])
+    return used
+
+
+def test_machine_limit_per_order() -> None:
+    solar = solar_map("2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10")
+    one = build_plan(BUSY_ORDERS, FACTORY_FOUR, solar, TARIFF, NOW, "solarflow", max_machines_per_order=1)
+    two = build_plan(BUSY_ORDERS, FACTORY_FOUR, solar, TARIFF, NOW, "solarflow", max_machines_per_order=2)
+    check("limit 1 keeps every order on one machine", all(len(m) == 1 for m in machines_per_order(one).values()), machines_per_order(one))
+    check("limit 2 uses at most two machines per order", all(len(m) <= 2 for m in machines_per_order(two).values()), machines_per_order(two))
+    for plan in (one, two):
+        check_no_overlap(plan)
+        check_job_bounds(plan)
+        for order in BUSY_ORDERS:
+            if order["id"] in {row["id"] for row in plan["orders"]}:
+                check(f"{order['id']} gets all its units", scheduled_units(plan, order["id"]) == order["units"])
+    check(
+        "allowing a split is never more expensive",
+        two["totals"]["cost_jod"] <= one["totals"]["cost_jod"] + 0.001,
+        (two["totals"], one["totals"]),
+    )
+    try:
+        build_plan(BUSY_ORDERS, FACTORY_FOUR, solar, TARIFF, NOW, "solarflow", max_machines_per_order=0)
+        check("a machine limit below 1 is rejected", False)
+    except ValueError:
+        check("a machine limit below 1 is rejected", True)
+
+
+def test_ortools_improves_the_greedy_plan() -> None:
+    solar = solar_map("2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10")
+    greedy = build_plan(BUSY_ORDERS, FACTORY_FOUR, solar, TARIFF, NOW, "solarflow", optimizer="greedy")
+    best = build_plan(BUSY_ORDERS, FACTORY_FOUR, solar, TARIFF, NOW, "solarflow")
+    again = build_plan(BUSY_ORDERS, FACTORY_FOUR, solar, TARIFF, NOW, "solarflow")
+    check("the greedy plan says it is greedy", greedy["engine"] == "greedy", greedy["engine"])
+    check("the default plan is optimised with OR-Tools", best["engine"] == "ortools-cp-sat", best["assumptions"])
+    check(
+        "OR-Tools is never more expensive than the greedy plan",
+        best["totals"]["cost_jod"] <= greedy["totals"]["cost_jod"] + 0.001,
+        (best["totals"], greedy["totals"]),
+    )
+    check("the optimised plan keeps every deadline", best["totals"]["late"] == 0 and not best["infeasible"], best["totals"])
+    check("the optimised plan is repeatable", best["jobs"] == again["jobs"])
+    check_no_overlap(best)
+    check_job_bounds(best)
+    for order in BUSY_ORDERS:
+        check(f"optimised {order['id']} gets all its units", scheduled_units(best, order["id"]) == order["units"])
+    baseline = build_plan(BUSY_ORDERS, FACTORY_FOUR, solar, TARIFF, NOW, "baseline")
+    check("the baseline never uses the optimiser", baseline["engine"] == "greedy", baseline["engine"])
+
+
+def test_tariff_classes() -> None:
+    from scheduler import tariff_for_class, tariff_periods
+
+    tariff = {
+        "customer_class": "medium_industry",
+        "classes": {
+            "medium_industry": TARIFF["periods"],
+            "large_industry": [dict(p, price_fils=p["price_fils"] + 51) for p in TARIFF["periods"]],
+        },
+        "emission_factor_kg_per_kwh": 0.4585,
+    }
+    check("the default class is used", tariff_periods(tariff) == TARIFF["periods"])
+    large = tariff_for_class(tariff, "large_industry")
+    check("a class can be selected", tariff_periods(large)[0]["price_fils"] == 110, tariff_periods(large))
+    try:
+        tariff_for_class(tariff, "household")
+        check("an unknown class is rejected", False)
+    except ValueError:
+        check("an unknown class is rejected", True)
+    solar = solar_map("2026-12-07", midday_kw=0.0)
+    cheap = build_plan(ORDERS, FACTORY, solar, tariff, NOW, "solarflow")
+    dear = build_plan(ORDERS, FACTORY, solar, large, NOW, "solarflow")
+    check("the large-industry class costs more", dear["totals"]["cost_jod"] > cheap["totals"]["cost_jod"], (dear["totals"], cheap["totals"]))
+
+
 def main() -> None:
     test_contract_and_solar_preference()
     test_baseline_starts_earliest()
@@ -621,6 +719,9 @@ def main() -> None:
     test_deliver_late_protects_other_orders()
     test_priority_first_policy()
     test_evaluate_jobs_rechecks_a_plan()
+    test_machine_limit_per_order()
+    test_ortools_improves_the_greedy_plan()
+    test_tariff_classes()
     print("\nAll scheduler tests passed.")
 
 

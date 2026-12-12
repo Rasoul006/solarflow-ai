@@ -89,7 +89,9 @@
   button:hover { filter: brightness(1.1); }
   button:disabled { opacity: .5; cursor: not-allowed; }
   button.ghost { background: #1e293b; border: 1px solid var(--line); }
-  .control-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; margin-top: 14px; }
+  .control-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 22px; margin-top: 14px; }
+  .goto-row { display: flex; gap: 8px; align-items: center; }
+  .goto-row input { flex: 1; min-width: 0; background: #0b1220; color: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font: inherit; font-size: .82rem; color-scheme: dark; }
   .control-top { display: flex; justify-content: space-between; gap: 12px; font-size: .85rem; margin-bottom: 6px; }
   .control-value { color: var(--green); font-weight: 700; font-variant-numeric: tabular-nums; }
   .control input[type="range"] { width: 100%; accent-color: var(--green); cursor: pointer; }
@@ -151,7 +153,7 @@
     <div class="controls-head">
       <div>
         <div class="label">Simulation controls</div>
-        <div class="hint">Demo operator only. These change the simulation, not production. Approval stays in Telegram.</div>
+        <div class="hint">Demo operator only. These change the simulation, not production. Approval stays with the manager (Telegram or the terminal chat).</div>
       </div>
       <div class="control-actions">
         <button id="nextHour" type="button">Next hour</button>
@@ -168,6 +170,14 @@
         <div class="control-top"><span>Time of day</span><span class="control-value" id="timeValue">—</span></div>
         <input id="timeSlider" type="range" min="0" max="23" step="1" value="8" aria-label="Simulated hour of day">
         <div class="control-note" id="timeNote">Drag forward to advance. Use Reset to replay.</div>
+      </div>
+      <div class="control">
+        <div class="control-top"><span>Go to date and time</span><span class="control-value" id="startValue">—</span></div>
+        <div class="goto-row">
+          <input id="gotoInput" type="datetime-local" step="3600" aria-label="Simulated date and time to advance to">
+          <button id="gotoBtn" type="button">Go</button>
+        </div>
+        <div class="control-note">Moves forward only; machines produce through every hour. Reset returns to the start shown above.</div>
       </div>
     </div>
     <div class="control-message" id="controlMessage"></div>
@@ -234,6 +244,8 @@
     $("timeSlider").disabled = !enabled;
     $("nextHour").disabled = !enabled;
     $("resetBtn").disabled = !enabled;
+    $("gotoInput").disabled = !enabled;
+    $("gotoBtn").disabled = !enabled;
   }
 
   function hourOf(value) {
@@ -360,6 +372,12 @@
 
       latestClock = clock.clock;
       setText("clock", fmtClock(clock.clock));
+      if (clock.start) setText("startValue", `start ${fmtClock(clock.start)}`);
+      const gotoInput = $("gotoInput");
+      if (gotoInput && document.activeElement !== gotoInput) {
+        gotoInput.min = clock.clock;
+        if (!gotoInput.value || gotoInput.value < clock.clock) gotoInput.value = clock.clock;
+      }
 
       const load = Number(meter.load_kw) || 0;
       const solar = Number(meter.solar_kw) || 0;
@@ -506,12 +524,36 @@
     }
   });
 
+  $("gotoBtn").addEventListener("click", async () => {
+    const target = $("gotoInput").value;
+    if (!target || !latestClock) return;
+    let delta = Math.round((new Date(target) - new Date(latestClock)) / 3600000);
+    if (delta <= 0) {
+      setMessage("Choose a later date and time. Press Reset to go back to the start.");
+      return;
+    }
+    try {
+      let moved = 0;
+      while (moved < delta) {
+        const step = Math.min(168, delta - moved);  // The controller allows 168 hours per tick.
+        await postJSON("/tick", { hours: step });
+        moved += step;
+      }
+      await syncSolar();
+      setMessage(`Advanced ${delta} hour${delta > 1 ? "s" : ""}.`);
+    } catch (error) {
+      setMessage("Could not advance time. Is the controller running?");
+    } finally {
+      refresh();
+    }
+  });
+
   $("resetBtn").addEventListener("click", async () => {
     try {
-      await postJSON("/reset", {});
+      const result = await postJSON("/reset", {});
       manualSolar = false;
       await syncSolar();
-      setMessage("Simulation reset to 08:00.");
+      setMessage(`Simulation reset to ${fmtClock(result.clock)}.`);
     } catch (error) {
       setMessage("Could not reset. Is the controller running?");
     } finally {
