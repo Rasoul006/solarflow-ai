@@ -1,6 +1,6 @@
 """Real LLM agent for SolarFlow AI.
 
-The agent turns a plain-language Telegram message into tool calls. It can read
+The agent turns a plain-language message (Telegram or the terminal chat) into tool calls. It can read
 orders, factory configuration, the simulated clock, and the real solar
 forecast. It can also run the deterministic scheduler and propose a plan.
 
@@ -90,15 +90,16 @@ Rules you must follow:
 - If the plan has a solar_warning, tell the manager plainly that the real
   forecast was unavailable for those dates and they count as zero solar.
 - You may propose a plan. You cannot approve it, schedule it, or start a
-  machine. The manager approves in Telegram. Never claim that anything was
+  machine. The manager approves it in the chat with an explicit yes or the
+  Approve button; do not say where. Never claim that anything was
   approved or started.
 - If a tool returns an error, explain it briefly and ask for what is missing.
   Never fall back to a sample plan or made-up numbers.
 - If an order is missing quantity, deadline, or priority, ask the manager
   instead of guessing. Deadlines look like YYYY-MM-DDTHH:MM.
-- Keep replies short and clear, suitable for Telegram.
+- Keep replies short and clear, suitable for a chat window.
 - Write plain text only: no Markdown tables, no ** or # formatting. Use short
-  lines and "-" bullets; Telegram shows Markdown symbols as raw characters.
+  lines and "-" bullets; the chat shows Markdown symbols as raw characters.
 - Label cost, energy, and CO2 figures as simulation results.
 """
 

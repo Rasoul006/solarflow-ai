@@ -17,6 +17,61 @@ RoboCraft 2.0.0 · Green Economy & Energy track.
 
 ---
 
+## Quick start: one command, no Telegram (recommended for judges)
+
+You need Python 3.10+, internet, and an **Anthropic API key**. Nothing else:
+no Telegram token, and no other setup.
+
+```bash
+git clone https://github.com/Rasoul006/solarflow-ai.git
+cd solarflow-ai
+python -m venv venv
+# Windows:      venv\Scripts\activate
+# macOS/Linux:  source venv/bin/activate
+pip install -r requirements.txt
+```
+
+Create a file named `.env` in the project folder with one line:
+
+```text
+ANTHROPIC_API_KEY=your-key-here
+```
+
+Run:
+
+```bash
+python src/cli.py
+```
+
+This one command starts the simulated factory, loads the 8 sample orders,
+sets the clock to 16 December 2026 08:00, fetches the real solar forecast,
+and opens a chat. It also prints the dashboard address
+(<http://127.0.0.1:5000/dashboard>) to watch the factory in a browser.
+
+**Sample case: try this first.**
+
+1. Type `Plan all active orders`. The agent reads the orders, the clock, and
+   the forecast, runs the scheduler, and shows a plan card with solar kWh,
+   grid kWh, cost, CO₂, and deadlines.
+2. The chat stops and asks `Approve plan PLAN-…? (yes/no)`. This is the
+   **human approval point**: nothing runs until you type `yes`.
+3. Type `yes`. The controller queues the jobs.
+4. Type `/tick 4` to advance the simulated clock. Machines start, the meter
+   moves, and finished jobs appear (`/schedule`, `/history`, or the dashboard).
+
+**More inputs to try** (English or Arabic):
+`What orders are active?` ·
+`Add order ORD-20: 300 units by 2026-12-17T16:00, priority 1` ·
+`ORD-3 should be 1200 units` · `Cancel ORD-6` ·
+`Run the baseline plan for comparison` · `خطط كل الطلبيات` ·
+an off-topic question (it politely declines). Answer `no` to see a plan
+rejected with nothing started. Type `/help` for all commands, `/quit` to stop.
+
+Each run starts from a fresh demo database (`data/demo.db`); add `--keep` to
+continue from the last run, or `--port 5001` if port 5000 is busy.
+
+---
+
 ## What it does
 
 1. The manager asks the bot: *"Plan all active orders."*
@@ -50,8 +105,8 @@ Forecast-dependent: rerun on the demo day for current numbers.
 
 - Python 3.10 or newer
 - Internet access (Open-Meteo forecast, Anthropic API, Telegram)
-- An Anthropic API key and a Telegram bot token (from
-  [@BotFather](https://t.me/BotFather))
+- An Anthropic API key
+- For the Telegram bot only: a bot token from [@BotFather](https://t.me/BotFather)
 
 ## Setup
 
@@ -98,7 +153,10 @@ The agent never reads `MANAGER_KEY`.
 
 ---
 
-## Run the demo
+## Run the full demo with the Telegram bot
+
+The quick start above needs no Telegram. This section runs the same system
+with the Telegram bot as the manager's interface.
 
 Run every command from the project root with the virtual environment active.
 Use three terminals.
@@ -175,6 +233,7 @@ python src/test_controller.py
 python src/test_database.py
 python src/test_agent.py
 python src/test_telegram.py
+python src/test_cli.py
 python src/test_solar.py
 ```
 
@@ -211,7 +270,9 @@ controller.py (simulated factory: queue, clock, meter) ──► dashboard.html
 | `src/controller.py` | Simulated factory HTTP server; enforces approvals |
 | `src/scheduler.py` | Deterministic planner and baseline |
 | `src/agent.py` | LLM agent and its tools |
-| `src/telegram_bot.py` | Telegram UI and approval flow |
+| `src/cli.py` | One-command terminal demo with yes/no approval (no Telegram) |
+| `src/telegram_bot.py` | Telegram UI for the manager |
+| `src/approval.py` | Approval flow shared by the bot and the terminal chat |
 | `src/database.py`, `src/seed.py` | SQLite orders, plans, events; demo seeding |
 | `src/solar.py` | Open-Meteo forecast → PV power, with cache and fallback |
 | `src/static/dashboard.html` | Read-only factory dashboard |
