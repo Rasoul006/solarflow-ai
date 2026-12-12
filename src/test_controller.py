@@ -242,7 +242,7 @@ def main():
         "APR-TIME",
         {
             "plan_id": "PLAN-00000011",
-            "jobs": [job("M2", "ORD-NIGHT", 70, "2026-12-05T21:00")],
+            "jobs": [job("M2", "ORD-NIGHT", 70, "2026-12-05T22:00")],
         },
     )
     check("job outside work hours is 400", response.status_code == 400, response.text)
@@ -251,7 +251,7 @@ def main():
         "APR-TIME",
         {
             "plan_id": "PLAN-00000011",
-            "jobs": [job("M2", "ORD-LATE", 140, "2026-12-05T19:00")],
+            "jobs": [job("M2", "ORD-LATE", 140, "2026-12-05T21:00")],
         },
     )
     check("job ending after work hours is 400", response.status_code == 400, response.text)
@@ -447,6 +447,75 @@ def main():
         response.get_json()["clock"] == datetime.now().replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M"),
         response.get_json(),
     )
+
+    # 19. The extended shift (05:00-22:00) is accepted for an approved plan.
+    client.post("/reset", json={"clock": "2026-12-16T04:00"})
+    approve("APR-SHIFT", "PLAN-00000021")
+    response = schedule(
+        "APR-SHIFT",
+        {
+            "plan_id": "PLAN-00000021",
+            "jobs": [
+                job("M1", "ORD-EARLY", 50, "2026-12-16T05:00"),
+                job("M1", "ORD-EVENING", 100, "2026-12-16T20:00"),
+            ],
+        },
+    )
+    check("jobs inside the extended shift are queued", response.status_code == 200, response.text)
+
+    # 20. Every queue, start, and finish is written to the command log.
+    commands = client.get("/commands").get_json()["commands"]
+    check(
+        "queued jobs appear in the command log with their plan",
+        [(c["command"], c["order_id"], c["plan_id"]) for c in commands]
+        == [("QUEUE", "ORD-EARLY", "PLAN-00000021"), ("QUEUE", "ORD-EVENING", "PLAN-00000021")],
+        commands,
+    )
+    client.post("/tick", json={"hours": 2})
+    names = [(c["command"], c["order_id"]) for c in client.get("/commands").get_json()["commands"]]
+    check(
+        "running a job logs START then FINISH",
+        names[-2:] == [("START", "ORD-EARLY"), ("FINISH", "ORD-EARLY")],
+        names,
+    )
+
+    # 21. An approved replacement withdraws the old plan's jobs that have
+    #     not started, and keeps started or finished ones.
+    approve("APR-REPLACE", "PLAN-00000022")
+    response = schedule(
+        "APR-REPLACE",
+        {
+            "plan_id": "PLAN-00000022",
+            "replaces_plan_id": "PLAN-00000021",
+            "jobs": [job("M1", "ORD-EVENING", 100, "2026-12-16T10:00")],
+        },
+    )
+    check("a replacement plan is queued", response.status_code == 200, response.text)
+    check("one unstarted job was withdrawn", response.get_json()["cancelled_jobs"] == 1, response.text)
+    queue = client.get("/schedule").get_json()["machines"][0]["queue"]
+    check(
+        "only the replacement job is left on M1",
+        [(j["order_id"], j["start_at"], j["plan_id"]) for j in queue]
+        == [("ORD-EVENING", "2026-12-16T10:00", "PLAN-00000022")],
+        queue,
+    )
+    cancelled = [c for c in client.get("/commands").get_json()["commands"] if c["command"] == "CANCEL"]
+    check(
+        "the withdrawn job is logged as CANCEL",
+        len(cancelled) == 1 and cancelled[0]["order_id"] == "ORD-EVENING"
+        and "PLAN-00000022" in cancelled[0]["reason"],
+        cancelled,
+    )
+
+    # 22. Without replaces_plan_id an overlap with a queued job is still refused.
+    approve("APR-OVERLAP2", "PLAN-00000023")
+    response = schedule(
+        "APR-OVERLAP2",
+        {"plan_id": "PLAN-00000023", "jobs": [job("M1", "ORD-X", 50, "2026-12-16T10:00")]},
+    )
+    check("an overlap without a replacement is still 400", response.status_code == 400, response.text)
+    check("reset clears the command log", client.post("/reset").status_code == 200
+          and client.get("/commands").get_json()["total"] == 0)
 
     print("\nAll controller tests passed.")
 

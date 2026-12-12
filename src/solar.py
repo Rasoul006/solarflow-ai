@@ -100,7 +100,9 @@ def _fetch_from_open_meteo(date_str: str, peak_kw: float, loss_factor: float) ->
     params = {
         "latitude": LATITUDE,
         "longitude": LONGITUDE,
-        "hourly": "shortwave_radiation",
+        # Radiation drives the PV output; temperature and cloud cover are
+        # returned too, so the manager can see why a day is weak.
+        "hourly": "shortwave_radiation,temperature_2m,cloud_cover",
         "timezone": TIMEZONE,
         "start_date": date_str,
         "end_date": date_str,
@@ -112,6 +114,8 @@ def _fetch_from_open_meteo(date_str: str, peak_kw: float, loss_factor: float) ->
     times = data["hourly"]["time"]
     radiation_values = data["hourly"]["shortwave_radiation"]
     radiation_by_time = dict(zip(times, radiation_values))
+    temperature_by_time = dict(zip(times, data["hourly"].get("temperature_2m") or []))
+    cloud_by_time = dict(zip(times, data["hourly"].get("cloud_cover") or []))
 
     hours = []
     for hour in range(24):
@@ -125,7 +129,12 @@ def _fetch_from_open_meteo(date_str: str, peak_kw: float, loss_factor: float) ->
         # the kW value is also the kWh for that hour.
         solar_kw = (radiation / 1000.0) * peak_kw * loss_factor
         solar_kw = min(solar_kw, peak_kw * loss_factor)
-        hours.append({"time": time_str, "solar_kw": round(solar_kw, 2)})
+        entry = {"time": time_str, "solar_kw": round(solar_kw, 2)}
+        if temperature_by_time.get(time_str) is not None:
+            entry["temperature_c"] = float(temperature_by_time[time_str])
+        if cloud_by_time.get(time_str) is not None:
+            entry["cloud_cover_pct"] = float(cloud_by_time[time_str])
+        hours.append(entry)
 
     return hours
 

@@ -674,6 +674,150 @@ def main() -> None:
             )
         check("the database file was only temporary", str(db_path).startswith(tempfile.gettempdir()), db_path)
 
+    # 12. The tariff tool shows both official customer classes.
+    tariff = run_tool("get_tariff", {}, make_context())
+    check(
+        "get_tariff lists medium and large industry prices",
+        {p["price_fils"] for p in tariff["classes"]["medium_industry"]} == {59, 69, 79}
+        and {p["price_fils"] for p in tariff["classes"]["large_industry"]} == {110, 120, 130},
+        tariff,
+    )
+    check("get_tariff names the factory's class", tariff["factory_class"] == "medium_industry", tariff)
+    check("get_tariff gives the emission factor", tariff["emission_factor_kg_per_kwh"] == 0.4585, tariff)
+
+    # 13. The factory's tariff class changes the cost.
+    large_factory = dict(FACTORY, tariff_class="large_industry")
+
+    def large_get_json(url: str, timeout: float = 10.0) -> dict:
+        return large_factory if url.endswith("/config") else stub_get_json(url, timeout)
+
+    with temp_db():
+        database.save_order("ORD-1", 600, "2026-12-16T18:00", 1)
+        medium = run_tool("run_scheduler", {}, make_context(solar_curve=zero_curve))
+        large = run_tool("run_scheduler", {}, make_context(solar_curve=zero_curve, get_json=large_get_json))
+        check("a large-industry plan says so", large.get("tariff_class") == "large_industry", large.get("tariff_class"))
+        check(
+            "large-industry prices cost more for the same jobs",
+            large["totals"]["cost_jod"] > medium["totals"]["cost_jod"] > 0,
+            (large["totals"], medium["totals"]),
+        )
+
+    # 14. The main plan keeps each order on one machine and uses OR-Tools;
+    #     the alternatives split, extend the shift, or reorder.
+    with temp_db():
+        database.save_order("ORD-A", 900, "2026-12-16T18:00", 1)
+        database.save_order("ORD-B", 400, "2026-12-16T16:00", 2)
+        context = make_context()
+        plan = run_tool("run_scheduler", {}, context)
+        machines = {}
+        for job in plan["jobs"]:
+            machines.setdefault(job["order_id"], set()).add(job["machine_id"])
+        check("the main plan keeps each order on one machine", all(len(m) == 1 for m in machines.values()), machines)
+        check(
+            "a plan already free of grid power skips the solver and says so",
+            plan["totals"]["grid_kwh"] > 0 or any("not needed" in a for a in plan["assumptions"]),
+            plan["assumptions"],
+        )
+        cloudy_plan = run_tool("run_scheduler", {}, make_context(solar_curve=zero_curve))
+        check("a plan that needs grid power is optimised with OR-Tools", cloudy_plan.get("engine") == "ortools-cp-sat", cloudy_plan.get("assumptions"))
+        check("the plan reports whether its cost is high", isinstance(plan.get("high_cost"), bool), plan.get("high_cost"))
+
+        inputs = agent._planning_inputs(context)
+        split = agent._build_option(inputs, context, "split_two_machines")
+        split_machines = {}
+        for job in split["jobs"]:
+            split_machines.setdefault(job["order_id"], set()).add(job["machine_id"])
+        check("the split option uses at most two machines per order", all(len(m) <= 2 for m in split_machines.values()), split_machines)
+        shift = agent._build_option(inputs, context, "extended_shift")
+        check("the extended-shift option names its hours", shift.get("shift") == "extended 05:00-22:00", shift.get("shift"))
+        check(
+            "extended-shift jobs stay inside 05:00-22:00",
+            all(5 <= int(job["start_at"][11:13]) and job["end_at"][11:] <= "22:00" for job in shift["jobs"]),
+            shift["jobs"],
+        )
+        result = run_tool("compare_alternatives", {}, context)
+        check(
+            "compare_alternatives tries all four alternatives",
+            result.get("tried") == ["split_two_machines", "priority_first", "extended_shift", "deliver_late"],
+            result.get("tried"),
+        )
+        check(
+            "every option shows its impact on other orders",
+            all("impact_on_other_orders" in option for option in result["options"]),
+            result,
+        )
+
+    # 15. Reports are written as CSV and PDF.
+    with temp_db():
+        database.save_order("ORD-1", 300, "2026-12-16T18:00", 1)
+        context = make_context()
+        run_tool("run_scheduler", {}, context)
+        plan_id = run_tool("propose_plan", {}, context)["plan_id"]
+        database.set_plan_status(plan_id, "scheduled", approval_id="APR-pdf")
+        with tempfile.TemporaryDirectory() as reports_dir:
+            report = run_tool("create_report", {"plan_id": plan_id}, make_context(reports_dir=reports_dir))
+            pdf = Path(report.get("pdf_path", ""))
+            check("create_report writes a PDF", pdf.exists() and pdf.read_bytes()[:4] == b"%PDF", report)
+            monthly = run_tool("monthly_report", {}, make_context(reports_dir=reports_dir))
+            pdf = Path(monthly.get("pdf_path", ""))
+            check("monthly_report writes a PDF", pdf.exists() and pdf.read_bytes()[:4] == b"%PDF", monthly)
+
+    # 16. A significant forecast change recomputes the unstarted jobs and
+    #     offers a replacement plan that needs a new approval.
+    def afternoon_curve(date_str, peak_kw=80.0, loss_factor=0.8, force_refresh=False):
+        hours = [
+            {"time": f"{date_str}T{hour:02d}:00", "solar_kw": 40.0 if 14 <= hour < 17 else 0.0}
+            for hour in range(24)
+        ]
+        curve = solar.SolarCurve(hours)
+        curve.source = "test"
+        return curve
+
+    with temp_db():
+        database.save_order("ORD-R", 300, "2026-12-16T17:00", 1)
+        context = make_context(solar_curve=afternoon_curve)
+        run_tool("run_scheduler", {}, context)
+        old_id = run_tool("propose_plan", {}, context)["plan_id"]
+        old_plan = database.get_plan(old_id)
+        database.set_plan_status(old_id, "scheduled", approval_id="APR-old")
+        database.update_order_status("ORD-R", "planned")
+        check(
+            "the afternoon plan uses the afternoon sun",
+            any(job["start_at"][11:13] >= "13" or job["end_at"][11:13] > "14" for job in old_plan["jobs"]),
+            old_plan["jobs"],
+        )
+        queue = [dict(job, plan_id=old_id, started=False) for job in old_plan["jobs"]]
+
+        def queued_get_json(url: str, timeout: float = 10.0) -> dict:
+            if url.endswith("/schedule"):
+                return {
+                    "clock": "2026-12-16T08:00",
+                    "machines": [{"id": "ALL", "status": "scheduled", "current": None, "queue": queue}],
+                }
+            return stub_get_json(url, timeout)
+
+        check_context = make_context(solar_curve=zero_curve, get_json=queued_get_json)
+        cloudy = run_tool("check_plan_forecast", {"plan_id": old_id}, check_context)
+        check("the sunless forecast is significant", cloudy.get("significant") is True, cloudy)
+        check("a cheaper replan is offered", "replan" in cloudy, cloudy)
+        check(
+            "the replan saves cost against keeping the unstarted jobs",
+            cloudy["replan"]["saved_vs_current"]["cost_jod"] > 0,
+            cloudy,
+        )
+        proposed = run_tool("propose_plan", {"strategy": "replan"}, check_context)
+        stored = database.get_plan(proposed["plan_id"])
+        check("the replan names the plan it replaces", stored.get("replaces_plan_id") == old_id, stored)
+        import approval
+
+        check(
+            "a replacement plan for planned orders is not stale",
+            approval.changed_orders(stored) == [],
+            approval.changed_orders(stored),
+        )
+        no_replan = run_tool("propose_plan", {"strategy": "replan"}, make_context())
+        check("a replan cannot be proposed before check_plan_forecast", "check_plan_forecast" in no_replan.get("error", ""), no_replan)
+
     # 11. Unknown tools and forbidden tools never execute.
     unknown = run_tool("approve", {"approval_id": "APR-X"}, make_context())
     check("unknown/forbidden tools are refused", "unknown tool" in unknown.get("error", ""), unknown)

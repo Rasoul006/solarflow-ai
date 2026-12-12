@@ -15,11 +15,11 @@
 | Track | Green Economy & Energy |
 | Team repo | <https://github.com/Rasoul006/solarflow-ai> |
 | Local path | `~/solarflow-ai` |
-| Snapshot date | **9 December 2026** |
+| Snapshot date | **12 December 2026** |
 | Code snapshot commit | **`1f9e8ee`** (`main`, terminal demo + proposal features merged) |
 | Submission target | **14 December 2026** (do not wait for the hard deadline) |
 | Hard deadline | **15 December 2026** |
-| Current phase | Code complete on `main` (442 checks), including every Phase 1 proposal step and a one-command judge demo (`python src/cli.py`). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Telegram token rotated. Left: revoke the second leaked token (@SolarFlowAI_Bot), phone test of the bot, check data citations, video, fresh-clone test. |
+| Current phase | `task/match-proposal` (744 checks) makes the prototype match the Phase 1 proposal PDF item by item: OR-Tools CP-SAT scheduler, four alternatives incl. two-machine split and extended shift, automatic monitoring with replacement plans, PDF reports, controller command log, both tariff classes, 20 orders in weekly batches, 30-day weather data. Code complete on `main` (442 checks), including every Phase 1 proposal step and a one-command judge demo (`python src/cli.py`). Live-key smoke test and a live end-to-end run passed on 9 Dec. README, data statement, and technical description written. Telegram token rotated. Left: revoke the second leaked token (@SolarFlowAI_Bot), phone test of the bot, check data citations, video, fresh-clone test. |
 
 ---
 
@@ -88,8 +88,10 @@ loads run during expensive or dirty hours.
 ### Non-goals (do not build these)
 
 - A connection to a real factory or real machines.
-- Automatic replanning when the weather changes.
-- OR-Tools, a full optimisation solver, or a distributed system.
+- Replanning without a new manager approval (a replacement plan is only
+  proposed; it replaces unstarted jobs after Approve).
+- A distributed system. (OR-Tools CP-SAT is used inside the scheduler since
+  12 Dec, to match the proposal.)
 - Public hosting, Docker, Kubernetes, or a cloud deployment.
 - Pause/resume, user accounts, or multi-factory support.
 
@@ -146,6 +148,7 @@ Verified locally on 8 December 2026 by running the test scripts.
 | README | **Written (branch)** | Setup for macOS/Linux and Windows, `.env`, demo run, 403 check, tests, troubleshooting |
 | Technical description / data statement | **Drafts (branch)** | `docs/TECHNICAL_DESCRIPTION.md`, `docs/DATA_SOURCES.md` |
 | Video | **Not started** | Record on final `main` after the token is rotated |
+| Proposal match (12 Dec) | **Done (branch `task/match-proposal`)** | OR-Tools CP-SAT scheduler, alternatives (two machines, priority first, extended shift, deliver late), monitoring + replacement plans, PDF reports, `GET /commands`, medium + large tariff, 20 orders in batches, 30-day weather CSV; 744 checks; live HTTP run and live LLM run passed. Needs `pip install -r requirements.txt` (adds `ortools`, `fpdf2`) |
 
 ### Known blockers
 
@@ -1176,6 +1179,8 @@ Use these facts, then re-check the links and prices before submission:
 | 7 Dec 2026 | The database logs every order and plan status change as an event automatically | The approval trail must be auditable without relying on callers |
 | 7 Dec 2026 | `create_plan` writes `plan_id` into the stored JSON; `set_plan_status` keeps `approval_id`/`error` when they are omitted | Preserves the plan contract and the approval ID as a plan moves to scheduled |
 | 7 Dec 2026 | Agent tools receive an injectable context (controller HTTP, solar, DB, tariff) | No-key tests stay offline while production uses the real HTTP and solar modules |
+| 12 Dec 2026 | Match the Phase 1 proposal PDF exactly: OR-Tools CP-SAT refines the greedy plan; the main plan keeps each order on one machine so "split across two machines" is a real alternative; extended shift 05:00–22:00 from `factory.json` is accepted by the controller; monitoring proposes replacement plans that need a new approval | The judges compare the prototype with the proposal; every promised tool and step should exist |
+| 12 Dec 2026 | CP-SAT runs with 8 interleaved workers and a deterministic time limit (1.5 deterministic s, about 2–5 s) and is kept only if not more expensive than greedy | Same plan on every run and computer, fast enough for the chat, never worse than before |
 
 ---
 
@@ -1295,6 +1300,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 7 Dec 2026 | Lead | `task/agent` | Unblocked local demo: generated `MANAGER_KEY` in `.env`, archived the pre-merge `data/solarflow.db`, seeded 8 orders for 2026-12-16, verified approve/schedule with the key |
 | 7 Dec 2026 | D | `task/agent` | Real no-LLM integration check: agent tools read the controller clock + real Open-Meteo, built an 11-job plan from the 8 seeded orders (0 infeasible), and stored it as `pending_approval` |
 | 8 Dec 2026 | Team | `main` | Merged `task/agent` into `main` at `0dd75f4`; 227 checks pass (agent 35, controller 59, scheduler 72, database 51, solar 10) |
+| 12 Dec 2026 | Team | `task/match-proposal` | Prototype now matches the Phase 1 proposal PDF: **OR-Tools CP-SAT** refines the greedy plan (min grid cost with shared solar, changeover penalty, deterministic, never worse than greedy; `engine` field in plans); per-order machine limit; main plan = one machine per order; `compare_alternatives` tries split-across-two-machines, priority-first, extended shift (05:00–22:00), deliver-late and returns the best three with impact on other orders; `high_cost` flag triggers alternatives; **monitoring** (step 8): `check_plan_forecast` recomputes unstarted jobs and offers a `replan`, bot re-checks approved plans every `MONITOR_MINUTES` and sends a replacement card, `/monitor` in the terminal; controller `replaces_plan_id` withdraws only unstarted jobs after approval, new plan status `replaced`; controller **command log** (`GET /commands`, QUEUE/START/FINISH/CANCEL; `/commands` in the terminal); **PDF reports** (`src/reports.py`, fpdf2) for plans and months; approval card shows option, shift, risks; `get_tariff` tool; tariff has **medium + large industry** (6 prices) with `tariff_class` in `factory.json`; **20 sample orders** in three weekly batches (`seed.py --batch`, `cli.py --batch`); weather adds temperature and cloud cover; `src/fetch_weather.py` stores **720 hourly records** (30 days) in `data/weather_30d.csv`. Docs rewritten. 744 checks (scheduler 336, controller 82, database 73, agent 111, telegram 96, cli 36, solar 10). Live end-to-end over HTTP with the real forecast and a live `claude-haiku-5-5` run passed |
 | 12 Dec 2026 | Team | `task/network-and-live-clock` | Bot survives slow internet: 30 s Telegram timeouts, 3 send retries, immediate working notice + typing indicator, one-line error handler; an undelivered card leaves the plan pending. Live clock: the controller starts at the real current hour, `POST /reset` with no body returns to the last start (was a fixed 5 Dec), `{"clock":"now"}` supported; `seed.py --start now` shifts deadlines so the first is ≥ 10 h ahead; `cli.py` starts from now by default (`--start` for a fixed date); dashboard gets a forward-only Go to date/time control. README examples use relative dates. 456 checks |
 | 12 Dec 2026 | Team | `main` | Merged `task/judge-cli` and `task/proposal-features` into `main` at `1f9e8ee`; 442 checks pass (scheduler 108, controller 69, database 65, agent 88, telegram 73, cli 30, solar 9) |
 | 12 Dec 2026 | Team | `task/proposal-features` | Closed the gaps against the Phase 1 proposal: (step 4) every order gets energy class A/B/C; (step 5) `compare_alternatives` builds deliver-late (other orders stay on time) and priority-first plans, ranks them, and the agent proposes the best with the others listed; (step 8) `check_plan_forecast` re-checks an approved plan against a fresh forecast; (step 9) `monthly_report` CSV with deadline compliance and baseline savings; every solarflow plan carries a baseline comparison shown on the card; the agent re-plans automatically after an order is added, edited, or cancelled. Not built, by decision: OR-Tools (custom Python scheduler instead), shift changes (controller enforces 06:00–20:00), temperature/cloud inputs. Verified live in English and Arabic |

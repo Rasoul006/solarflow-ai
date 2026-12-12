@@ -6,9 +6,14 @@
     "longitude": 35.85,
     "timezone": "Asia/Amman"
   },
+  "tariff_class": "medium_industry",
   "work_hours": {
     "start": 6,
     "end": 20
+  },
+  "extended_hours": {
+    "start": 5,
+    "end": 22
   },
   "solar": {
     "peak_kw": 80,

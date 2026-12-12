@@ -127,6 +127,11 @@ class FakeHttp:
             )
         if url.endswith("/history"):
             return FakeResponse(200, {"history": []})
+        if "/commands" in url:
+            return FakeResponse(200, {"commands": [{
+                "at": "2026-12-16T08:00", "command": "QUEUE", "machine_id": "M1", "order_id": "ORD-1",
+                "units": 100, "start_at": "2026-12-16T11:00", "end_at": "2026-12-16T13:00", "plan_id": "PLAN-x",
+            }], "total": 1})
         if url.endswith("/clock"):
             return FakeResponse(200, {"clock": "2026-12-16T08:00"})
         raise AssertionError(f"unexpected GET {url}")
@@ -316,6 +321,34 @@ def run_checks() -> None:
         script = Script(["/tick", "/quit"])
         cli.run_chat(base, read=script.read, write=script.write, agent=never, http=FakeHttp(offline=True))
         check("an offline controller is reported", "unreachable" in script.text, script.text)
+
+    # 10. /commands shows the controller's command log.
+    with temp_db():
+        script = Script(["/commands", "/quit"])
+        cli.run_chat(base, read=script.read, write=script.write, agent=never, http=FakeHttp())
+        check("/commands lists logged commands", "QUEUE  M1 ORD-1 100u 11:00-13:00 (PLAN-x)" in script.text, script.text)
+
+    # 11. /monitor reports changes and asks before a replacement runs.
+    with temp_db():
+        database.save_order("ORD-1", 100, "2026-12-16T18:00", 1)
+        replacement = database.create_plan(dict(PLAN))
+        seen = []
+
+        def monitor(context, alerted):
+            seen.append(alerted)
+            return [{"plan_id": "PLAN-old", "message": "🌥 Forecast change for approved plan PLAN-old",
+                     "proposed_plan_id": replacement}]
+
+        script = Script(["/monitor", "no", "/quit"])
+        http = FakeHttp()
+        cli.run_chat(base, read=script.read, write=script.write, agent=never, http=http, monitor=monitor)
+        check("/monitor shows the forecast change", "Forecast change for approved plan PLAN-old" in script.text, script.text)
+        check("/monitor asks before the replacement runs", any(replacement in p for p in script.prompts), script.prompts)
+        check("a rejected replacement never calls the controller", http.calls == [] and status(replacement) == "rejected", http.calls)
+
+        script = Script(["/monitor", "/quit"])
+        cli.run_chat(base, read=script.read, write=script.write, agent=never, http=FakeHttp(), monitor=lambda c, a: [])
+        check("/monitor says when nothing changed", "No significant forecast change" in script.text, script.text)
 
 
 if __name__ == "__main__":

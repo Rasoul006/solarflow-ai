@@ -1,6 +1,10 @@
 """Seed the sample orders into the SolarFlow database.
 
-The sample orders in ``data/orders.json`` are dated 5-9 December 2026.
+``data/orders.json`` holds about one month of synthetic orders (20), in
+three weekly batches. Each run of the prototype plans one batch, so 5-10
+orders are active at a time, as in the proposal. Batch 1 (8 orders, dated
+5-9 December 2026) is the default demo.
+
 ``--start`` shifts every deadline by the same whole number of days, keeping
 their relative spacing, so the first deadline falls at least
 ``MIN_LEAD_HOURS`` after the start. ``--start now`` uses the real current
@@ -9,7 +13,8 @@ hour, matching the controller's clock.
 Run from the project root::
 
     python src/seed.py --start now
-    python src/seed.py --start 2026-12-16T08:00
+    python src/seed.py --start now --batch 2
+    python src/seed.py --start 2026-12-16T08:00 --batch all
 
 Seeding twice is safe: existing order IDs are skipped, never duplicated.
 """
@@ -43,13 +48,25 @@ def resolve_start(start: str | datetime) -> datetime:
     return datetime.fromisoformat(str(start))
 
 
-def load_orders(path: Path = ORDERS_PATH) -> list[dict[str, Any]]:
-    """Read the sample orders from JSON."""
+def load_orders(path: Path = ORDERS_PATH, batch: int | str = 1) -> list[dict[str, Any]]:
+    """Read the sample orders of one batch (or ``"all"``) from JSON.
+
+    An order without a ``batch`` field belongs to batch 1.
+    """
     with open(path, encoding="utf-8") as handle:
         orders = json.load(handle)
     if not isinstance(orders, list):
         raise ValueError(f"{path} must contain a JSON list of orders")
-    return orders
+    if str(batch).lower() == "all":
+        return orders
+    try:
+        wanted = int(batch)
+    except (TypeError, ValueError) as error:
+        raise ValueError("batch must be a number or 'all'") from error
+    selected = [order for order in orders if int(order.get("batch", 1)) == wanted]
+    if not selected:
+        raise ValueError(f"there is no batch {wanted} in {path}")
+    return selected
 
 
 def shift_orders(
@@ -83,10 +100,11 @@ def seed_orders(
     start: str | datetime | None = None,
     orders_path: Path = ORDERS_PATH,
     verbose: bool = True,
+    batch: int | str = 1,
 ) -> dict[str, list[str]]:
-    """Insert the sample orders once and return what was inserted or skipped."""
+    """Insert one batch of sample orders once; return what was inserted or skipped."""
     init_db()
-    orders = load_orders(orders_path)
+    orders = load_orders(orders_path, batch)
 
     days = 0
     if start is not None:
@@ -134,8 +152,13 @@ def main() -> None:
             "whole days so the first one is at least 10 hours later"
         ),
     )
+    parser.add_argument(
+        "--batch",
+        default="1",
+        help="which weekly batch of sample orders to seed: 1 (default), 2, 3, or all",
+    )
     args = parser.parse_args()
-    seed_orders(start=args.start)
+    seed_orders(start=args.start, batch=args.batch)
 
 
 if __name__ == "__main__":

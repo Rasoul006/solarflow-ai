@@ -521,6 +521,99 @@ def run_checks() -> None:
     asyncio.run(telegram_bot.on_error(None, Context(ValueError("no update"))))
     check("an error without an update does not crash", True)
 
+    # 16. The approval card shows the option, the shift, and the risks.
+    import approval
+
+    card_plan = dict(PLAN, option_description="An order may be split across two machines.",
+                     shift="extended 05:00-22:00")
+    card = approval.format_plan_card("PLAN-card", card_plan)
+    check("the card shows the chosen option", "split across two machines" in card, card)
+    check("the card shows the extended shift", "extended 05:00-22:00" in card, card)
+    check("the card lists risks", "Risks:" in card and "extended shift" in card, card)
+
+    # 17. Approving a replacement withdraws the old plan's unstarted jobs and
+    #     marks the old plan replaced.
+    with temp_db():
+        old_id = new_plan()
+        database.set_plan_status(old_id, "scheduled", approval_id="APR-old")
+        for order in PLAN["orders"]:
+            database.update_order_status(order["id"], "planned")
+        replacement = dict(PLAN, replaces_plan_id=old_id)
+        new_id = database.create_plan(replacement)
+        http = FakeHttp([
+            ok_approve(),
+            FakeResponse(200, {"scheduled": True, "clock": "2026-12-16T08:00", "cancelled_jobs": 2}),
+        ])
+        message = approval.approve_plan(new_id, http=http)
+        check("the replacement is scheduled", status(new_id) == "scheduled", message)
+        check("the old plan is marked replaced", status(old_id) == "replaced", status(old_id))
+        check(
+            "the exact replacement plan is sent with replaces_plan_id",
+            http.calls[1]["json"]["plan"]["replaces_plan_id"] == old_id,
+            http.calls[1]["json"],
+        )
+        check("the manager is told how many jobs were withdrawn", "2 unstarted job(s)" in message, message)
+
+        stale = database.create_plan(dict(PLAN, replaces_plan_id=old_id))
+        refused = approval.approve_plan(stale, http=FakeHttp([]))
+        check(
+            "a plan that replaces a no-longer-queued plan is refused",
+            status(stale) == "failed" and "no longer queued" in refused,
+            refused,
+        )
+
+    # 18. The monitor messages the manager and sends a replacement card.
+    class FakeBot:
+        def __init__(self):
+            self.sent = []
+
+        async def send_message(self, chat_id, text, reply_markup=None):
+            self.sent.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
+
+    with temp_db():
+        proposed = database.create_plan(dict(PLAN))
+        original = telegram_bot.monitor_approved_plans
+        telegram_bot.monitor_approved_plans = lambda context, alerted: [
+            {"plan_id": "PLAN-old", "message": "🌥 Forecast change for approved plan PLAN-old", "proposed_plan_id": proposed}
+        ]
+        try:
+            bot = FakeBot()
+            count = asyncio.run(telegram_bot.run_monitor_once(bot, 42, set()))
+        finally:
+            telegram_bot.monitor_approved_plans = original
+        check("one alert is sent", count == 1 and len(bot.sent) == 2, bot.sent)
+        check("the alert goes to the manager's chat", all(item["chat_id"] == 42 for item in bot.sent), bot.sent)
+        check(
+            "the replacement card has Approve and Reject buttons",
+            bot.sent[1]["reply_markup"] is not None and proposed in bot.sent[1]["text"],
+            bot.sent,
+        )
+
+    # 19. monitor_approved_plans reports a significant change only once.
+    with temp_db():
+        plan_id = new_plan()
+        database.set_plan_status(plan_id, "scheduled", approval_id="APR-m")
+        original_run_tool = agent.run_tool
+        calls = []
+
+        def fake_run_tool(name, arguments=None, context=None):
+            calls.append(name)
+            return {
+                "plan_id": plan_id, "significant": True, "solar_change_percent": -50.0,
+                "change": {"solar_kwh": -15.0, "grid_kwh": 15.0, "cost_jod": 0.9, "co2_kg": 6.88},
+                "advice": "The approved plan stays.",
+            }
+
+        agent.run_tool = fake_run_tool
+        try:
+            alerted = set()
+            first = agent.monitor_approved_plans(object(), alerted)
+            second = agent.monitor_approved_plans(object(), alerted)
+        finally:
+            agent.run_tool = original_run_tool
+        check("a significant change creates one alert", len(first) == 1 and "-15.0 kWh" in first[0]["message"], first)
+        check("the same plan is not reported twice", second == [], second)
+
 
 if __name__ == "__main__":
     main()

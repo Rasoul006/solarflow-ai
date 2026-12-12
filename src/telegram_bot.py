@@ -41,7 +41,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import database
-from agent import ask_agent  # No fallback: a missing agent must fail loudly.
+from agent import ask_agent, monitor_approved_plans  # No fallback: a missing agent must fail loudly.
 from approval import (  # Shared with the terminal chat (src/cli.py).
     PRIORITY_GUIDE,
     SIMULATION_LABEL,
@@ -62,6 +62,9 @@ SEND_ATTEMPTS = 3
 RETRY_DELAY = 2.0
 TYPING_INTERVAL = 4.0
 WORKING_TEXT = "⏳ Working on it… (planning can take up to a minute)"
+# How often approved plans are re-checked against the latest forecast
+# (proposal step 8). 0 turns the monitor off.
+MONITOR_MINUTES = float(os.getenv("MONITOR_MINUTES", "60") or 0)
 
 
 async def send_with_retry(send, *, attempts: int = SEND_ATTEMPTS, delay: float = RETRY_DELAY):
@@ -129,7 +132,7 @@ WELCOME_TEXT = (
     "👋 Hi! I'm SolarFlow AI, the factory's solar-aware production planner.\n"
     "Ask me in plain English or Arabic, for example:\n"
     "• What orders are active?\n"
-    "• Add order ORD-20: 300 units by tomorrow 16:00, priority 2\n"
+    "• Add order ORD-21: 300 units by tomorrow 16:00, priority 2\n"
     "• Plan all active orders\n\n"
     + PRIORITY_GUIDE
     + "\n\nI only propose plans. Nothing starts until you press Approve.\n"
@@ -215,6 +218,52 @@ async def handle_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await send_with_retry(lambda: query.edit_message_text(outcome))
 
 
+async def run_monitor_once(bot, chat_id: int, alerted: set[str]) -> int:
+    """Check approved plans once and message the manager about real changes.
+
+    Returns how many alerts were sent. A proposed replacement comes with
+    Approve and Reject buttons; nothing changes until the manager decides.
+    """
+    alerts = await asyncio.to_thread(monitor_approved_plans, None, alerted)
+    sent = 0
+    for alert in alerts:
+        await send_with_retry(lambda: bot.send_message(chat_id, short(alert["message"])))
+        new_id = alert.get("proposed_plan_id")
+        if new_id:
+            plan = await asyncio.to_thread(database.get_plan, new_id)
+            if plan is not None:
+                card = format_plan_card(new_id, plan)
+                await send_with_retry(
+                    lambda: bot.send_message(chat_id, card, reply_markup=decision_keyboard(new_id))
+                )
+        sent += 1
+    return sent
+
+
+async def monitor_loop(app: Application) -> None:
+    """Background task: re-check approved plans every MONITOR_MINUTES."""
+    chat_id = int(os.environ["MANAGER_USER_ID"])
+    alerted: set[str] = set()
+    while True:
+        await asyncio.sleep(MONITOR_MINUTES * 60)
+        try:
+            await run_monitor_once(app.bot, chat_id, alerted)
+        except Exception as error:  # The monitor must never stop the bot.
+            print(f"[monitor] {type(error).__name__}: {error}")
+
+
+async def start_monitor(app: Application) -> None:
+    """post_init hook: start the plan monitor when it can message the manager."""
+    if MONITOR_MINUTES <= 0:
+        print("[monitor] off (MONITOR_MINUTES=0)")
+        return
+    if not os.getenv("MANAGER_USER_ID", "").strip().isdigit():
+        print("[monitor] off: set MANAGER_USER_ID so alerts know where to go")
+        return
+    app.create_task(monitor_loop(app))
+    print(f"[monitor] checking approved plans every {MONITOR_MINUTES:g} minute(s)")
+
+
 def build_application(token: str) -> Application:
     app = (
         Application.builder()
@@ -226,6 +275,7 @@ def build_application(token: str) -> Application:
         .get_updates_connect_timeout(NETWORK_TIMEOUT)
         .get_updates_read_timeout(NETWORK_TIMEOUT)
         .get_updates_pool_timeout(NETWORK_TIMEOUT)
+        .post_init(start_monitor)
         .build()
     )
     app.add_handler(CommandHandler("start", start))

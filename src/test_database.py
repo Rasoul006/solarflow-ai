@@ -420,6 +420,27 @@ def main() -> None:
                 [row["deadline"] for row in deadlines],
             )
 
+            # --- Sample batches -----------------------------------------
+            every = seed.load_orders(batch="all")
+            check("the sample file holds about a month of orders (20)", len(every) == 20, len(every))
+            check(
+                "each batch has 5 to 10 orders",
+                all(5 <= len(seed.load_orders(batch=b)) <= 10 for b in (1, 2, 3)),
+                [len(seed.load_orders(batch=b)) for b in (1, 2, 3)],
+            )
+            check("batch 1 is the default demo", [o["id"] for o in seed.load_orders()] == [o["id"] for o in samples])
+            second_batch = seed.seed_orders(start="2026-12-23T08:00", verbose=False, batch=2)
+            check(
+                "batch 2 seeds its own orders",
+                second_batch["inserted"] == [o["id"] for o in seed.load_orders(batch=2)],
+                second_batch,
+            )
+            try:
+                seed.load_orders(batch=9)
+                check("an unknown batch is rejected", False)
+            except ValueError:
+                check("an unknown batch is rejected", True)
+
             # --- Isolation from the real database -----------------------
             check(
                 "tests used the temporary database",
