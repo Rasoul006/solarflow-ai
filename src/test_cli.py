@@ -307,6 +307,7 @@ def run_checks() -> None:
         check("/history explains an empty history", "No finished jobs yet" in script.text, script.text)
         check("/dashboard shows the address", f"{base}/dashboard" in script.text, script.text)
         check("/help lists example requests", "Plan all active orders" in script.text, script.text)
+        check("/help explains priorities", "1 = urgent" in script.text and "3 = low" in script.text, script.text)
         check("a bad /tick shows usage", "Usage: /tick 3" in script.text, script.text)
         check("an unknown command is explained", "Unknown command /what" in script.text, script.text)
 

@@ -58,6 +58,8 @@ HELP = """Type a request in plain language (English or Arabic), for example:
   Cancel ORD-6
   Run the baseline plan for comparison
 
+{priorities}
+
 Commands:
   /tick [hours]   advance the simulated clock (default 1 hour)
   /schedule       show each machine's queue
@@ -151,7 +153,7 @@ def run_command(command: str, base: str, write: Callable[[str], None], http: Any
         if name in ("/quit", "/exit"):
             return False
         if name == "/help":
-            write(HELP)
+            write(HELP.format(priorities=approval.PRIORITY_GUIDE))
         elif name == "/dashboard":
             write(f"Dashboard: {base}/dashboard")
         elif name == "/tick":
@@ -320,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Dashboard (open in a browser): {base}/dashboard")
         if notes.get("manager_key") == "generated":
             print("MANAGER_KEY: generated for this session only.")
+        print("\n" + approval.PRIORITY_GUIDE)
         print("\nTry first:  Plan all active orders   → then answer yes")
         print("Type /help for more examples and commands.\n")
         run_chat(base)

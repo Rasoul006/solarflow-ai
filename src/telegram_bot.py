@@ -43,6 +43,7 @@ if str(SRC_DIR) not in sys.path:
 import database
 from agent import ask_agent  # No fallback: a missing agent must fail loudly.
 from approval import (  # Shared with the terminal chat (src/cli.py).
+    PRIORITY_GUIDE,
     SIMULATION_LABEL,
     approve_plan,
     format_plan_card,
@@ -124,16 +125,20 @@ def decision_keyboard(plan_id: str) -> InlineKeyboardMarkup:
     )
 
 
+WELCOME_TEXT = (
+    "👋 Hi! I'm SolarFlow AI, the factory's solar-aware production planner.\n"
+    "Ask me in plain English or Arabic, for example:\n"
+    "• What orders are active?\n"
+    "• Add order ORD-20: 300 units by tomorrow 16:00, priority 2\n"
+    "• Plan all active orders\n\n"
+    + PRIORITY_GUIDE
+    + "\n\nI only propose plans. Nothing starts until you press Approve.\n"
+    + SIMULATION_LABEL
+)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        "👋 Hi! I'm SolarFlow AI.\n"
-        "Ask me in plain English, for example:\n"
-        "• What orders are active?\n"
-        "• Add order ORD-20: 300 units by tomorrow 16:00, priority 2\n"
-        "• Plan all active orders\n\n"
-        "I only propose plans. Nothing starts until you press Approve.\n"
-        + SIMULATION_LABEL
-    )
+    await send_with_retry(lambda: update.message.reply_text(WELCOME_TEXT))
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

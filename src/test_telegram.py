@@ -440,6 +440,18 @@ def run_checks() -> None:
     check("an agent failure sends the notice and one error", len(message.sent) == 2, message.sent)
     check("an agent failure says nothing was scheduled", "Nothing was scheduled" in message.sent[1]["text"], message.sent)
 
+    # 12b. The welcome message explains priorities.
+    message = FakeMessage("/start")
+    asyncio.run(telegram_bot.start(FakeUpdate(1, message=message), None))
+    welcome = message.sent[0]["text"] if message.sent else ""
+    check(
+        "the welcome message explains the priority levels",
+        "1 = urgent" in welcome and "2 = normal" in welcome and "3 = low" in welcome
+        and "lower number is more important" in welcome,
+        welcome,
+    )
+    check("the welcome message still says nothing starts without approval", "Nothing starts until you press Approve" in welcome, welcome)
+
     # 13. A send that hits a network error is retried, and gives up cleanly.
     from telegram.error import NetworkError, TimedOut
 

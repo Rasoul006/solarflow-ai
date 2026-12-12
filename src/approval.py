@@ -32,6 +32,18 @@ MESSAGE_LIMIT = 4000  # Telegram allows 4096 characters per message.
 MAX_CARD_LINES = 8
 SIMULATION_LABEL = "Simulation: synthetic factory, real solar forecast and tariff."
 
+# Shown in the bot's welcome message and the terminal help, so both explain
+# priorities the same way the scheduler uses them.
+PRIORITY_GUIDE = (
+    "Order priorities (a lower number is more important):\n"
+    "• 1 = urgent\n"
+    "• 2 = normal\n"
+    "• 3 = low, can wait\n"
+    "Plans follow deadlines first. Priority decides who goes first when two "
+    "orders share a deadline, and, if an order cannot make its deadline, the "
+    "\"priority first\" option lets priority 1 orders take capacity before the others."
+)
+
 # One decision at a time, so a double click cannot approve a plan twice.
 DECISION_LOCK = threading.Lock()
 
