@@ -271,7 +271,9 @@ async def start_monitor(app: Application) -> None:
     if not os.getenv("MANAGER_USER_ID", "").strip().isdigit():
         print("[monitor] off: set MANAGER_USER_ID so alerts know where to go")
         return
-    app.create_task(monitor_loop(app))
+    # The loop is already running here; keep a reference so the task is not
+    # garbage-collected. (app.create_task warns before polling starts.)
+    app.bot_data["monitor_task"] = asyncio.get_running_loop().create_task(monitor_loop(app))
     print(f"[monitor] checking approved plans every {MONITOR_MINUTES:g} minute(s)")
 
 
