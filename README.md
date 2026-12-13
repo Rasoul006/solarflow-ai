@@ -73,6 +73,7 @@ Expected numbers for these 8 orders from 13 Dec 2026 08:00 (real forecast of
 English or Arabic:
 
 - `What orders are active?` · `خطط كل الطلبيات`
+- `What are the machines doing now?` · `شو عم تعمل الماكينات هلق؟`: live machine status, running jobs, and load/solar/grid kW
 - `Add order ORD-21: 300 units by tomorrow 16:00, priority 2`
 - `ORD-3 should be 1200 units` · `Cancel ORD-6`
 - `Run the baseline plan for comparison` · `Find a cheaper plan`

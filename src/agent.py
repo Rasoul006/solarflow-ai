@@ -72,6 +72,9 @@ Rules you must follow:
   costs, or CO2 numbers.
 - Never do arithmetic yourself. Copy numbers exactly from tool results.
 - Use get_clock for the simulated time and list_orders for the active orders.
+- When the manager asks what the machines are doing now, which jobs are
+  running or queued, or the current load, solar, or grid draw, call
+  get_factory_status and copy its values.
 - When the manager wants to change an order (quantity, deadline, or
   priority), call update_order with only the fields that change. When the
   manager wants to drop an order, call cancel_order. If it is unclear which
@@ -213,6 +216,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "get_clock",
         "description": "Read the controller's simulated clock.",
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_factory_status",
+        "description": (
+            "Read the live factory state now: each machine's status, the job it "
+            "is running, its queued jobs, the live meter (load, solar, and grid "
+            "kW), and the last finished jobs. Read-only."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {},
@@ -507,6 +523,36 @@ def tool_get_clock(arguments: dict, context: AgentContext) -> dict:
     if not clock:
         raise ValueError("the controller did not return a clock")
     return {"clock": clock}
+
+
+def tool_get_factory_status(arguments: dict, context: AgentContext) -> dict:
+    """Live machines, meter, and recent finished jobs from the controller."""
+    schedule = context.get_json(f"{context.factory_url}/schedule")
+    meter = context.get_json(f"{context.factory_url}/meter")
+    history = context.get_json(f"{context.factory_url}/history").get("history", [])
+    machines = []
+    for machine in schedule.get("machines", []):
+        current = machine.get("current")
+        machines.append(
+            {
+                "id": machine.get("id"),
+                "status": machine.get("status"),
+                "running_job": current,
+                "queued_jobs": len(machine.get("queue", [])),
+                "queue": machine.get("queue", []),
+            }
+        )
+    return {
+        "clock": schedule.get("clock"),
+        "machines": machines,
+        "running_count": sum(1 for m in machines if m["running_job"]),
+        "meter_kw": {
+            "load": meter.get("load_kw"),
+            "solar": meter.get("solar_kw"),
+            "grid": meter.get("grid_kw"),
+        },
+        "recent_finished_jobs": history[-5:],
+    }
 
 
 def tool_get_solar_forecast(arguments: dict, context: AgentContext) -> dict:
@@ -1226,6 +1272,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict, AgentContext], dict]] = {
     "cancel_order": tool_cancel_order,
     "get_factory_config": tool_get_factory_config,
     "get_clock": tool_get_clock,
+    "get_factory_status": tool_get_factory_status,
     "get_solar_forecast": tool_get_solar_forecast,
     "get_tariff": tool_get_tariff,
     "run_scheduler": tool_run_scheduler,

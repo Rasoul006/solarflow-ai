@@ -18,7 +18,7 @@ CO₂, and risks, and nothing runs until the manager approves.
 ## 2. Architecture and tools
 
 ```text
-Manager ─► Telegram bot ─► LLM agent (Claude, tool calling, 14 tools)
+Manager ─► Telegram bot ─► LLM agent (Claude, tool calling, 15 tools)
    ▲            │              ├─ controller: config, clock, queue (HTTP)
    │            │              ├─ Open-Meteo: radiation, temperature, cloud
    │            │              ├─ tariff + emission factor (EMRC, MoEnv)

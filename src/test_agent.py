@@ -818,6 +818,29 @@ def main() -> None:
         no_replan = run_tool("propose_plan", {"strategy": "replan"}, make_context())
         check("a replan cannot be proposed before check_plan_forecast", "check_plan_forecast" in no_replan.get("error", ""), no_replan)
 
+    # 17. get_factory_status reads live machines, meter, and history.
+    def status_stub(url: str, timeout: float = 10.0) -> dict:
+        if url.endswith("/schedule"):
+            job = {"job_id": "J1", "order_id": "ORD-1", "units": 100}
+            return {
+                "clock": "2026-12-16T10:00",
+                "machines": [
+                    {"id": "M1", "status": "running", "current": job, "queue": [job]},
+                    {"id": "M2", "status": "idle", "current": None, "queue": []},
+                ],
+            }
+        if url.endswith("/meter"):
+            return {"load_kw": 20, "solar_kw": 15.5, "grid_kw": 4.5}
+        if url.endswith("/history"):
+            return {"history": [{"job_id": f"H{i}"} for i in range(8)]}
+        return stub_get_json(url, timeout)
+
+    status = run_tool("get_factory_status", {}, make_context(get_json=status_stub))
+    check("status shows the running machine", status.get("running_count") == 1 and status["machines"][0]["running_job"]["order_id"] == "ORD-1", status)
+    check("status copies the live meter", status.get("meter_kw") == {"load": 20, "solar": 15.5, "grid": 4.5}, status)
+    check("status keeps the last five finished jobs", [j["job_id"] for j in status.get("recent_finished_jobs", [])] == ["H3", "H4", "H5", "H6", "H7"], status)
+    check("get_factory_status is offered to the model", any(t["name"] == "get_factory_status" for t in agent.TOOL_SCHEMAS), [t["name"] for t in agent.TOOL_SCHEMAS])
+
     # 11. Unknown tools and forbidden tools never execute.
     unknown = run_tool("approve", {"approval_id": "APR-X"}, make_context())
     check("unknown/forbidden tools are refused", "unknown tool" in unknown.get("error", ""), unknown)
