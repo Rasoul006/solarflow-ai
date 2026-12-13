@@ -118,7 +118,9 @@ Rules you must follow:
   decides, and the customer's deadline itself is never changed.
 - Use get_tariff for prices and the emission factor (both customer classes).
 - Use check_plan_forecast when the manager asks whether an approved plan still
-  holds, or about a weather change. If it returns a "replan", tell the manager
+  holds, or about a weather change or low solar now. It compares the latest
+  forecast and the factory's live solar meter; if it has a "meter_note", tell
+  the manager what the meter shows. If it returns a "replan", tell the manager
   what changed and call propose_plan(strategy="replan"); the new plan replaces
   the jobs of the old plan that have not started, only after a new approval.
 - Use monthly_report for a monthly summary and create_report for one plan;
@@ -310,6 +312,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "same jobs, new forecast. Returns the change in solar, grid, cost, "
             "and CO2, and whether it is significant. When it is, it also "
             "recomputes the jobs that have not started and returns a 'replan' "
+            "(it also compares the factory's live solar meter with the forecast "
+            "for this hour; a meter far below the forecast counts as a change) "
             "that can be proposed for a new approval."
         ),
         "input_schema": {
@@ -902,6 +906,60 @@ def tool_compare_alternatives(arguments: dict, context: AgentContext) -> dict:
     }
 
 
+# The factory's solar meter counts as a significant shortfall when it reads at
+# least this share, and this many kW, below the forecast for the same hour.
+METER_SHORTFALL_SHARE = 0.30
+METER_SHORTFALL_KW = 5.0
+
+
+def _meter_check(context: AgentContext, curve_for: Callable[[str], list]) -> dict | None:
+    """Compare the factory's live solar meter with the forecast for this hour.
+
+    Returns None when the meter cannot be read. ``curve_for(date)`` gives the
+    forecast hours for a date. The comparison is only meaningful in daylight,
+    so an hour with less than METER_SHORTFALL_KW forecast never counts.
+    """
+    try:
+        clock = context.get_json(f"{context.factory_url}/clock").get("clock")
+        reading = context.get_json(f"{context.factory_url}/meter")
+        measured = float(reading["solar_kw"])
+    except Exception:  # No meter: the forecast check still runs.
+        return None
+    if not clock:
+        return None
+    day, hour = clock[:10], clock[:13] + ":00"
+    expected = next(
+        (float(item["solar_kw"]) for item in curve_for(day) if item["time"] == hour), None
+    )
+    if expected is None:
+        return None
+    shortfall = round(expected - measured, 2)
+    significant = expected >= METER_SHORTFALL_KW and shortfall >= max(
+        METER_SHORTFALL_KW, METER_SHORTFALL_SHARE * expected
+    )
+    return {
+        "clock": clock,
+        "date": day,
+        "hour": hour,
+        "meter_solar_kw": round(measured, 2),
+        "forecast_solar_kw": round(expected, 2),
+        "shortfall_kw": shortfall,
+        "ratio": round(measured / expected, 3) if expected > 0 else 1.0,
+        "significant": significant,
+    }
+
+
+def _scale_rest_of_day(curve: list[dict], hour: str, ratio: float) -> list[dict]:
+    """The forecast with every hour from ``hour`` on scaled by ``ratio``."""
+    scaled = []
+    for item in curve:
+        item = dict(item)
+        if item["time"] >= hour:
+            item["solar_kw"] = round(float(item["solar_kw"]) * ratio, 3)
+        scaled.append(item)
+    return scaled
+
+
 def _plan_dates(jobs: list[dict]) -> list[str]:
     return sorted({job["start_at"][:10] for job in jobs})
 
@@ -1073,6 +1131,18 @@ def tool_check_plan_forecast(arguments: dict, context: AgentContext) -> dict:
     if unavailable and not latest:
         raise ValueError("the latest forecast could not be fetched; try again later")
 
+    # Step 8 "actual vs forecast": the factory's solar meter for this hour.
+    meter = _meter_check(
+        context,
+        lambda day: latest.get(day) or list(
+            context.solar_curve(day, peak_kw=peak_kw, loss_factor=loss_factor)
+        ),
+    )
+    meter_low = bool(meter and meter["significant"])
+    if meter_low and meter["date"] in latest:
+        # Assume the rest of today stays as far below the forecast as now.
+        latest[meter["date"]] = _scale_rest_of_day(latest[meter["date"]], meter["hour"], meter["ratio"])
+
     now_totals = scheduler.evaluate_jobs(plan["jobs"], factory, latest, tariff)["totals"]
     planned = plan["totals"]
     change = {
@@ -1080,7 +1150,7 @@ def tool_check_plan_forecast(arguments: dict, context: AgentContext) -> dict:
         for key in ("solar_kwh", "grid_kwh", "cost_jod", "co2_kg")
     }
     solar_percent = round(100.0 * change["solar_kwh"] / planned["solar_kwh"], 1) if planned["solar_kwh"] else 0.0
-    significant = abs(change["solar_kwh"]) >= max(5.0, 0.10 * planned["solar_kwh"])
+    significant = abs(change["solar_kwh"]) >= max(5.0, 0.10 * planned["solar_kwh"]) or meter_low
     result = {
         "plan_id": record["plan_id"],
         "planned": {k: planned[k] for k in change},
@@ -1089,6 +1159,14 @@ def tool_check_plan_forecast(arguments: dict, context: AgentContext) -> dict:
         "solar_change_percent": solar_percent,
         "significant": significant,
     }
+    if meter is not None:
+        result["meter"] = meter
+        if meter_low:
+            result["meter_note"] = (
+                f"The factory meter reads {meter['meter_solar_kw']} kW solar at {meter['hour']}, "
+                f"{meter['shortfall_kw']} kW below the forecast {meter['forecast_solar_kw']} kW. "
+                "The rest of today is assumed to stay at the same share of the forecast."
+            )
     if unavailable:
         result["warning"] = f"No fresh forecast for {', '.join(unavailable)}; those dates were left out."
 
@@ -1107,12 +1185,17 @@ def tool_check_plan_forecast(arguments: dict, context: AgentContext) -> dict:
         )
         return result
     inputs = _planning_inputs(context, orders=orders, busy=busy)
+    if meter_low and meter["date"] in inputs["solar_by_date"]:
+        inputs["solar_by_date"][meter["date"]] = _scale_rest_of_day(
+            inputs["solar_by_date"][meter["date"]], meter["hour"], meter["ratio"]
+        )
     keep_cost = scheduler.evaluate_jobs(unstarted, factory, inputs["solar_by_date"], tariff)["totals"]
     replan = _build(inputs, context, "solarflow", allow_late=True)
     replan["replaces_plan_id"] = record["plan_id"]
     replan["option"] = "replan"
     replan["option_description"] = (
-        f"Replaces the jobs of {record['plan_id']} that have not started, using the latest forecast."
+        f"Replaces the jobs of {record['plan_id']} that have not started, using the latest forecast"
+        + (" and the factory's solar meter (rest of today scaled to the measured share)." if meter_low else ".")
     )
     old_late = sum(
         1 for row in plan["orders"] if row["id"] in {o["id"] for o in orders} and row["status"] == "late"
@@ -1374,8 +1457,19 @@ def monitor_approved_plans(
             continue
         alerted.add(plan_id)
         change = result["change"]
-        lines = [
-            f"🌥 Forecast change for approved plan {plan_id} (simulation):",
+        meter = result.get("meter") or {}
+        title = (
+            f"🌥 Solar below forecast for approved plan {plan_id} (simulation):"
+            if meter.get("significant")
+            else f"🌥 Forecast change for approved plan {plan_id} (simulation):"
+        )
+        lines = [title]
+        if meter.get("significant"):
+            lines.append(
+                f"Factory meter {meter['meter_solar_kw']} kW vs forecast "
+                f"{meter['forecast_solar_kw']} kW at {meter['hour'][11:]}."
+            )
+        lines += [
             f"Solar {change['solar_kwh']:+} kWh ({result['solar_change_percent']:+}%), "
             f"grid {change['grid_kwh']:+} kWh, cost {change['cost_jod']:+} JOD, "
             f"CO₂ {change['co2_kg']:+} kg.",

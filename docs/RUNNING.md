@@ -69,7 +69,12 @@ An order that is not yet queued changes at once, and a plan made before the
 change can no longer be approved. An order that is already queued is changed
 or cancelled through a replacement plan: its unstarted jobs are withdrawn and
 the order changes only after the manager approves; started jobs still finish. With `MANAGER_USER_ID` set, the bot re-checks
-approved plans on its own every `MONITOR_MINUTES`.
+approved plans on its own every `MONITOR_MINUTES` (real minutes, not simulated
+time). Each check compares the latest forecast and the factory's solar meter for
+the current simulated hour: a meter at least 30% and 5 kW below the forecast
+counts as a significant change. To try it, move the clock to daylight on the
+dashboard, then lower the solar slider (it stays a manual value until the
+dashboard is reloaded or reset).
 
 ## Approval boundary check
 

@@ -948,6 +948,53 @@ def main() -> None:
         else:
             os.environ["MANAGER_KEY"] = previous_key
 
+    # 19. The factory's solar meter far below the forecast counts as a
+    #     change (proposal step 8, actual vs forecast) and can offer a replan.
+    with temp_db():
+        database.save_order("ORD-M", 300, "2026-12-18T17:00", 1)
+
+        def morning_get_json(url: str, timeout: float = 10.0) -> dict:
+            if url.endswith("/clock"):
+                return {"clock": "2026-12-16T10:00"}
+            return stub_get_json(url, timeout)
+
+        context = make_context(get_json=morning_get_json)
+        run_tool("run_scheduler", {}, context)
+        plan_m = run_tool("propose_plan", {}, context)["plan_id"]
+        stored_m = database.get_plan(plan_m)
+        database.set_plan_status(plan_m, "scheduled", approval_id="APR-m")
+        database.update_order_status("ORD-M", "planned")
+        check("the plan uses today's sun", any(j["start_at"].startswith("2026-12-16") for j in stored_m["jobs"]), stored_m["jobs"])
+        queue_m = [dict(job, plan_id=plan_m, started=False) for job in stored_m["jobs"]]
+
+        def meter_stub(solar_kw: float, clock: str = "2026-12-16T10:00"):
+            def get_json(url: str, timeout: float = 10.0) -> dict:
+                if url.endswith("/clock"):
+                    return {"clock": clock}
+                if url.endswith("/meter"):
+                    return {"load_kw": 20, "solar_kw": solar_kw, "grid_kw": 0}
+                if url.endswith("/schedule"):
+                    return {
+                        "clock": clock,
+                        "machines": [{"id": "ALL", "status": "scheduled", "current": None, "queue": queue_m}],
+                    }
+                return stub_get_json(url, timeout)
+            return get_json
+
+        normal = run_tool("check_plan_forecast", {"plan_id": plan_m}, make_context(get_json=meter_stub(40.0)))
+        check("a meter that matches the forecast is not a change", normal.get("significant") is False and normal["meter"]["significant"] is False, normal)
+        night = run_tool("check_plan_forecast", {"plan_id": plan_m}, make_context(get_json=meter_stub(0.0, "2026-12-16T20:00")))
+        check("no sun at night is not a shortfall", night.get("meter", {}).get("significant") is False, night)
+        low = run_tool("check_plan_forecast", {"plan_id": plan_m}, make_context(get_json=meter_stub(4.0)))
+        check("a meter far below the forecast is significant", low.get("significant") is True and low["meter"]["shortfall_kw"] == 36.0, low)
+        check("the result explains the meter reading", "meter_note" in low and "4.0 kW" in low["meter_note"], low)
+        check("the low meter raises grid use for the plan", low["change"]["grid_kwh"] > 0, low["change"])
+        check("a cheaper replan moves work away from the cloudy day", "replan" in low and low["replan"]["saved_vs_current"]["cost_jod"] > 0, low)
+
+        alerts = agent.monitor_approved_plans(make_context(get_json=meter_stub(4.0)), set())
+        check("the monitor alerts on the meter", len(alerts) == 1 and "Solar below forecast" in alerts[0]["message"] and "Factory meter 4.0 kW" in alerts[0]["message"], alerts)
+        check("the monitor proposes the replan for approval", alerts[0]["proposed_plan_id"] and database.get_plan_record(alerts[0]["proposed_plan_id"])["status"] == "pending_approval", alerts)
+
     # 11. Unknown tools and forbidden tools never execute.
     unknown = run_tool("approve", {"approval_id": "APR-X"}, make_context())
     check("unknown/forbidden tools are refused", "unknown tool" in unknown.get("error", ""), unknown)
