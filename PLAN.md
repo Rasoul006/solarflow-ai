@@ -105,11 +105,11 @@ These are mandatory. A missing item can disqualify the submission.
 
 | # | Deliverable | Owner | Status |
 |---|---|---|---|
-| 1 | Working prototype, runnable on a laptop | Everyone | Not yet end-to-end |
-| 2 | Source code in the GitHub repository | Everyone | In progress |
-| 3 | `README.md` with setup, keys, run, and demo steps | Member C | Written (`task/integration-fixes`) |
-| 4 | Two-page technical description | Member D | Draft: `docs/TECHNICAL_DESCRIPTION.md` |
-| 5 | Data source statement | Member A | Draft: `docs/DATA_SOURCES.md` (re-check tariff and emission citations) |
+| 1 | Working prototype, runnable on a laptop | Everyone | Done: fresh clone + `python src/cli.py` runs end to end (13 Dec) |
+| 2 | Source code in the GitHub repository | Everyone | Done; give judges access before submission |
+| 3 | `README.md` with setup, keys, run, and demo steps | Member C | Done; a teammate who did not build it should follow it once |
+| 4 | Two-page technical description | Member D | Done: `docs/TECHNICAL_DESCRIPTION.md` (~880 words; tools, LLM choice, approval point, done/not done, monthly cost) |
+| 5 | Data source statement | Member A | Done: `docs/DATA_SOURCES.md` names the official category of each source (re-check tariff and emission citations) |
 | 6 | Screen recording, **10 minutes maximum** | Member D (lead), Member B (security clip) | Not started |
 
 ### Non-negotiable rules
@@ -1315,6 +1315,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 9 Dec 2026 | Team | `task/integration-fixes` | Review fixes: real Telegram approval flow + `test_telegram.py` (57); scheduler grid-cost-per-unit score + `busy` hours (82); `propose_plan` stores the scheduler's own plan; controller clock/empty-plan/key hardening (69); `get_plan_record` (53); Windows-safe agent test (40). Real no-LLM end-to-end run passed. Seeded demo (16 Dec): solarflow 707.33 kWh solar / 326.67 kWh grid / 20.956 JOD / 149.77 kg CO₂ vs baseline 241.12 / 805.88 / 52.400 / 369.49 (simulation) |
 | 13 Dec 2026 | Team | `main` | **Security:** removed `.env` from every commit on every branch with `git filter-repo` and force-pushed all 10 branches. The two leaked Telegram bot tokens are no longer in the repository or its history. The code tree is unchanged (same tree hash) and all tests still pass. The live token for @SolarFlowAI_Bot was revoked in BotFather the same day (verified dead: `getMe` returns Unauthorized). Commit hashes in older changelog rows refer to the pre-rewrite history. |
 |  |  |  |  |
+| 13 Dec 2026 | Team | `main` | Phase 2 guide check: technical description cut to ~2 pages and adds LLM choice (Haiku 5.5) and estimated monthly cost (~$7); data statement names the guide's three categories; `.env.example` defaults `ANTHROPIC_MODEL=claude-haiku-5-5` |
 |  |  |  |  |
 
 ---

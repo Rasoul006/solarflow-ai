@@ -5,7 +5,19 @@ This statement lists every input, where it comes from, and how it is used.
 All cost, energy, and CO₂ results produced by the prototype are simulation
 outputs. They are not measurements from a real factory.
 
-## Real data
+## Category of each source
+
+The competition allows three categories. SolarFlow AI uses only the first two.
+
+| Source | Category |
+|---|---|
+| Open-Meteo weather and solar forecast | Official open data (CC BY 4.0) |
+| EMRC electricity tariff | Official open data (published regulator decision) |
+| Ministry of Environment grid emission factor | Official open data (published government figure) |
+| Factory, machines, orders, customers | Team-generated synthetic data |
+| Real data with written consent | **Not used.** No personal or company data |
+
+## Official open data
 
 ### 1. Weather and solar forecast — Open-Meteo
 
@@ -68,7 +80,7 @@ prototype.
 Solar electricity used on site is counted as zero emissions. Only grid
 electricity is multiplied by the factor.
 
-## Synthetic data
+## Team-generated synthetic data
 
 | Data | File | Notes |
 |---|---|---|

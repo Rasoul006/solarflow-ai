@@ -174,7 +174,7 @@ Fill in `.env` (it is git-ignored; never commit it):
 | Variable | What it is |
 |---|---|
 | `ANTHROPIC_API_KEY` | Your Anthropic API key |
-| `ANTHROPIC_MODEL` | A model available to your key, e.g. `claude-sonnet-5-5` |
+| `ANTHROPIC_MODEL` | A model available to your key, e.g. `claude-haiku-5-5` (used in our tests) |
 | `TELEGRAM_BOT_TOKEN` | Your bot token from BotFather |
 | `FACTORY_URL` | Controller address, normally `http://127.0.0.1:5000` |
 | `MANAGER_KEY` | Shared secret between the bot and the controller (see below) |
