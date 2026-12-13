@@ -191,12 +191,15 @@ def update_order(
     units: int | None = None,
     deadline: str | None = None,
     priority: int | None = None,
+    allow_planned: bool = False,
 ) -> dict[str, Any]:
     """Change an active order's units, deadline, or priority.
 
     Only ``active`` orders can change: a planned order is already queued in
-    the factory, and a done or cancelled order is history. Every change is
-    logged with its old and new values. Returns the updated order.
+    the factory, and a done or cancelled order is history. ``allow_planned``
+    is used only by the approval flow, after the manager approved a
+    replacement plan for that order. Every change is logged with its old and
+    new values. Returns the updated order.
     """
     changes: dict[str, Any] = {}
     if units is not None:
@@ -222,7 +225,8 @@ def update_order(
         row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
         if row is None:
             raise ValueError(f"unknown order: {order_id}")
-        if row["status"] != "active":
+        allowed = ("active", "planned") if allow_planned else ("active",)
+        if row["status"] not in allowed:
             raise ValueError(
                 f"order {order_id} is {row['status']}; only active orders can be changed"
             )

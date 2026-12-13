@@ -591,11 +591,12 @@ def schedule():
     jobs = plan.get("jobs")
     if not isinstance(jobs, list):
         return jsonify({"error": "plan.jobs must be a list"}), 400
-    if not jobs:
+    replaces = plan.get("replaces_plan_id")
+    if not jobs and replaces is None:
         # An empty plan would use up the approval without doing anything.
+        # An empty replacement is allowed: it only withdraws unstarted jobs.
         return jsonify({"error": "plan.jobs must contain at least one job"}), 400
 
-    replaces = plan.get("replaces_plan_id")
     if replaces is not None and (not isinstance(replaces, str) or not replaces.strip()):
         return jsonify({"error": "plan.replaces_plan_id must be a plan ID"}), 400
 

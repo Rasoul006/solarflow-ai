@@ -387,7 +387,11 @@ def main() -> None:
 
         database.update_order_status("ORD-1", "planned")
         result = run_tool("cancel_order", {"order_id": "ORD-1"}, context)
-        check("a planned order cannot be cancelled from chat", "only active" in result.get("error", ""), result)
+        check(
+            "a planned order with nothing left to withdraw is not cancelled",
+            "already started" in result.get("error", "") and database.get_order("ORD-1")["status"] == "planned",
+            result,
+        )
         result = run_tool("cancel_order", {"order_id": "ORD-404"}, context)
         check("cancel_order rejects an unknown order", "unknown order" in result.get("error", ""), result)
 
@@ -840,6 +844,97 @@ def main() -> None:
     check("status copies the live meter", status.get("meter_kw") == {"load": 20, "solar": 15.5, "grid": 4.5}, status)
     check("status keeps the last five finished jobs", [j["job_id"] for j in status.get("recent_finished_jobs", [])] == ["H3", "H4", "H5", "H6", "H7"], status)
     check("get_factory_status is offered to the model", any(t["name"] == "get_factory_status" for t in agent.TOOL_SCHEMAS), [t["name"] for t in agent.TOOL_SCHEMAS])
+
+    # 18. Cancelling or changing a planned order returns a replacement plan;
+    #     the order changes only when the manager approves it.
+    import approval
+
+    class FakeHttpResponse:
+        def __init__(self, body):
+            self.status_code = 200
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class FakeHttp:
+        def __init__(self):
+            self.calls = []
+
+        def post(self, url, json=None, headers=None, timeout=None):
+            self.calls.append((url, json))
+            if "/approve/" in url:
+                return FakeHttpResponse({"approved": True})
+            return FakeHttpResponse({"clock": "2026-12-16T08:00", "cancelled_jobs": 2})
+
+    previous_key = os.environ.get("MANAGER_KEY")
+    os.environ["MANAGER_KEY"] = "test-key"
+    try:
+        with temp_db():
+            database.save_order("ORD-A", 200, "2026-12-17T17:00", 1)
+            database.save_order("ORD-B", 100, "2026-12-17T17:00", 2)
+            context = make_context()
+            run_tool("run_scheduler", {}, context)
+            old_id = run_tool("propose_plan", {}, context)["plan_id"]
+            old_plan = database.get_plan(old_id)
+            database.set_plan_status(old_id, "scheduled", approval_id="APR-old")
+            for oid in ("ORD-A", "ORD-B"):
+                database.update_order_status(oid, "planned")
+            queue = [dict(job, plan_id=old_id, started=False) for job in old_plan["jobs"]]
+
+            def planned_get_json(url: str, timeout: float = 10.0) -> dict:
+                if url.endswith("/schedule"):
+                    return {
+                        "clock": "2026-12-16T08:00",
+                        "machines": [{"id": "ALL", "status": "scheduled", "current": None, "queue": queue}],
+                    }
+                return stub_get_json(url, timeout)
+
+            planned_context = make_context(get_json=planned_get_json)
+            cancel = run_tool("cancel_order", {"order_id": "ORD-B"}, planned_context)
+            check("cancelling a planned order changes nothing yet", cancel.get("changed_now") is False and database.get_order("ORD-B")["status"] == "planned", cancel)
+            check("the cancel replan keeps only the other order", cancel.get("replan", {}).get("orders") == ["ORD-A"], cancel)
+            proposed = run_tool("propose_plan", {"strategy": "replan"}, planned_context)
+            stored = database.get_plan(proposed["plan_id"])
+            check("the cancel plan records the order change", stored.get("order_change", {}).get("action") == "cancel" and stored.get("replaces_plan_id") == old_id, stored)
+            check("the cancel plan is not stale", approval.changed_orders(stored) == [], approval.changed_orders(stored))
+            card = approval.format_plan_card(proposed["plan_id"], stored)
+            check("the card says the order is cancelled after approval", "Cancels order ORD-B" in card, card)
+            message = approval.approve_plan(proposed["plan_id"], http=FakeHttp())
+            check("approval cancels the order", database.get_order("ORD-B")["status"] == "cancelled" and "ORD-B cancelled" in message, message)
+            check("the old plan is replaced", database.get_plan_record(old_id)["status"] == "replaced", database.get_plan_record(old_id)["status"])
+            check("the other order stays planned", database.get_order("ORD-A")["status"] == "planned", database.get_order("ORD-A"))
+
+            # Change the units of the remaining planned order.
+            new_id = proposed["plan_id"]
+            new_plan = database.get_plan(new_id)
+            queue[:] = [dict(job, plan_id=new_id, started=False) for job in new_plan["jobs"]]
+            update = run_tool("update_order", {"order_id": "ORD-A", "units": 260}, planned_context)
+            check("changing a planned order waits for approval", update.get("changed_now") is False and database.get_order("ORD-A")["units"] == 200, update)
+            proposed2 = run_tool("propose_plan", {"strategy": "replan"}, planned_context)
+            stored2 = database.get_plan(proposed2["plan_id"])
+            check("the update plan makes the new quantity", sum(j["units"] for j in stored2["jobs"]) == 260, stored2["jobs"])
+            approval.approve_plan(proposed2["plan_id"], http=FakeHttp())
+            check("approval applies the new quantity", database.get_order("ORD-A")["units"] == 260, database.get_order("ORD-A"))
+
+            # A rejected replan changes nothing.
+            queue[:] = [dict(job, plan_id=proposed2["plan_id"], started=False) for job in stored2["jobs"]]
+            run_tool("cancel_order", {"order_id": "ORD-A"}, planned_context)
+            proposed3 = run_tool("propose_plan", {"strategy": "replan"}, planned_context)
+            check("cancelling the last order gives a withdraw-only plan", proposed3.get("jobs") == 0 and "order_change" in proposed3, proposed3)
+            approval.reject_plan(proposed3["plan_id"])
+            check("a rejected cancel leaves the order planned", database.get_order("ORD-A")["status"] == "planned", database.get_order("ORD-A"))
+
+            # Jobs that already started cannot be withdrawn.
+            for job in queue:
+                job["started"] = True
+            started = run_tool("cancel_order", {"order_id": "ORD-A"}, planned_context)
+            check("an order whose jobs all started cannot be cancelled", "already started" in started.get("error", ""), started)
+    finally:
+        if previous_key is None:
+            os.environ.pop("MANAGER_KEY", None)
+        else:
+            os.environ["MANAGER_KEY"] = previous_key
 
     # 11. Unknown tools and forbidden tools never execute.
     unknown = run_tool("approve", {"approval_id": "APR-X"}, make_context())

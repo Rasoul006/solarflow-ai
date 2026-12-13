@@ -154,13 +154,23 @@ class FakeUser:
         self.id = user_id
 
 
+class FakeSentMessage:
+    def __init__(self, record: dict):
+        self.record = record
+
+    async def delete(self):
+        self.record["deleted"] = True
+
+
 class FakeMessage:
     def __init__(self, text: str = ""):
         self.text = text
         self.sent: list[dict] = []
 
     async def reply_text(self, text, reply_markup=None):
-        self.sent.append({"text": text, "reply_markup": reply_markup})
+        record = {"text": text, "reply_markup": reply_markup}
+        self.sent.append(record)
+        return FakeSentMessage(record)
 
 
 class FakeQuery:
@@ -421,6 +431,7 @@ def run_checks() -> None:
         finally:
             telegram_bot.ask_agent = original
         check("a working notice is sent first", message.sent[0]["text"] == telegram_bot.WORKING_TEXT, message.sent)
+        check("the working notice is removed once the agent answers", message.sent[0].get("deleted") is True, message.sent)
         check("the agent reply follows", message.sent[1]["text"] == "Here is the plan.", message.sent)
         check("a plan card follows", plan_id in message.sent[2]["text"], message.sent)
         check("the card has Approve/Reject buttons", message.sent[2]["reply_markup"] is not None)

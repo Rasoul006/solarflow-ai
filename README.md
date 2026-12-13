@@ -15,7 +15,8 @@ RoboCraft 2.0.0 · Green Economy & Energy track · Team 3lBaraka
 
 ## Requirements
 
-- Python 3.10 or newer, and internet access
+- Python 3.10 or newer (tested on Python 3.12), and internet access
+- The libraries in `requirements.txt` (exact tested versions; installed in the steps below)
 - An Anthropic API key
 - Only for the Telegram bot: a bot token from [@BotFather](https://t.me/BotFather)
 
@@ -77,7 +78,9 @@ English or Arabic:
 - `What orders are active?` · `خطط كل الطلبيات`
 - `What are the machines doing now?` · `شو عم تعمل الماكينات هلق؟`: live machine status, running jobs, and load/solar/grid kW
 - `Add order ORD-21: 300 units by tomorrow 16:00, priority 2`
-- `ORD-3 should be 1200 units` · `Cancel ORD-6`
+- `ORD-3 should be 1200 units` · `Cancel ORD-6`: works before and after a plan
+  is approved; after approval it becomes a replacement plan that changes the
+  order only when you approve it (jobs that already started still finish)
 - `Run the baseline plan for comparison` · `Find a cheaper plan`
 - `Add order ORD-RUSH: 4000 units by tomorrow 10:00, priority 1`: the order
   cannot meet its deadline (class C), so the agent compares alternatives (two
@@ -91,7 +94,7 @@ English or Arabic:
 
 ## Tests
 
-744 automated checks, no API key needed:
+763 automated checks, no API key needed:
 `python src/test_scheduler.py` (and `test_controller`, `test_database`,
 `test_agent`, `test_telegram`, `test_cli`, `test_solar`).
 

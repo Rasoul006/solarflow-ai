@@ -84,6 +84,16 @@ async def send_with_retry(send, *, attempts: int = SEND_ATTEMPTS, delay: float =
     return None
 
 
+async def remove_message(message) -> None:
+    """Delete a temporary notice such as "Working on it"; ignore failures."""
+    if message is None:
+        return
+    try:
+        await message.delete()
+    except Exception as error:  # Already gone, too old, or network trouble.
+        print(f"[notice] could not remove the working message: {type(error).__name__}")
+
+
 async def keep_typing(update: Update, stop: asyncio.Event) -> None:
     """Show "typing…" in the chat until ``stop`` is set."""
     chat = getattr(update, "effective_chat", None)
@@ -149,7 +159,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     user_id = update.effective_user.id
     text = update.message.text or ""
 
-    await send_with_retry(lambda: update.message.reply_text(WORKING_TEXT))
+    working = await send_with_retry(lambda: update.message.reply_text(WORKING_TEXT))
     stop_typing = asyncio.Event()
     typing = asyncio.create_task(keep_typing(update, stop_typing))
     try:
@@ -163,6 +173,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     finally:
         stop_typing.set()
         await typing
+        await remove_message(working)
 
     if result is None:
         await send_with_retry(lambda: update.message.reply_text(failure))

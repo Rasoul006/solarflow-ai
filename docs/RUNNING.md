@@ -65,8 +65,10 @@ curl http://127.0.0.1:5000/history
 curl http://127.0.0.1:5000/commands
 ```
 
-Only orders that are not yet queued can be changed; a plan made before a change
-can no longer be approved. With `MANAGER_USER_ID` set, the bot re-checks
+An order that is not yet queued changes at once, and a plan made before the
+change can no longer be approved. An order that is already queued is changed
+or cancelled through a replacement plan: its unstarted jobs are withdrawn and
+the order changes only after the manager approves; started jobs still finish. With `MANAGER_USER_ID` set, the bot re-checks
 approved plans on its own every `MONITOR_MINUTES`.
 
 ## Approval boundary check

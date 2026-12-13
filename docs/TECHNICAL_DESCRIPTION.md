@@ -90,7 +90,7 @@ medium-industry tariff:
 | Alternative: two machines | 306.40 | 18.608 | 140.49 | 8/8 |
 
 Same orders, forecast, and accounting in every row; the saving comes only from
-when and where jobs run. 744 automated checks pass (`src/test_*.py`).
+when and where jobs run. 763 automated checks pass (`src/test_*.py`).
 
 ## 6. Estimated monthly operating cost
 
@@ -109,7 +109,8 @@ deployment also needs a paid Open-Meteo plan.
 
 ## 7. Done and not done
 
-**Done:** proposal steps 1–9 end to end: chat ordering, real forecast, OR-Tools
+**Done:** proposal steps 1–9 end to end: chat ordering (add, change, or cancel,
+also after approval through a replacement plan), real forecast, OR-Tools
 plan, A/B/C classes, alternatives, approval in Telegram, simulated execution
 with command log, hourly monitoring and re-plan, monthly CSV + PDF report.
 

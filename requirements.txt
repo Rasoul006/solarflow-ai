@@ -1,7 +1,7 @@
-requests
-python-dotenv
-flask
-anthropic
-python-telegram-bot
-ortools
-fpdf2
+requests==2.34.2
+python-dotenv==1.2.4
+flask==3.1.3
+anthropic==2.16.0
+python-telegram-bot==22.8
+ortools==9.15.6755
+fpdf2==2.9.0
