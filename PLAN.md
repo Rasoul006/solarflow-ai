@@ -107,7 +107,7 @@ These are mandatory. A missing item can disqualify the submission.
 |---|---|---|---|
 | 1 | Working prototype, runnable on a laptop | Everyone | Done: fresh clone + `python src/cli.py` runs end to end (13 Dec) |
 | 2 | Source code in the GitHub repository | Everyone | Done; give judges access before submission |
-| 3 | `README.md` with setup, keys, run, and demo steps | Member C | Done; a teammate who did not build it should follow it once |
+| 3 | `README.md` with setup, keys, run, and demo steps | Member C | Done: ~100 lines (requirements, run, sample case, sample inputs); details in `docs/RUNNING.md`. A teammate who did not build it should follow it once |
 | 4 | Two-page technical description | Member D | Done: `docs/TECHNICAL_DESCRIPTION.md` (~880 words; tools, LLM choice, approval point, done/not done, monthly cost) |
 | 5 | Data source statement | Member A | Done: `docs/DATA_SOURCES.md` names the official category of each source (re-check tariff and emission citations) |
 | 6 | Screen recording, **10 minutes maximum** | Member D (lead), Member B (security clip) | Not started |
@@ -209,7 +209,8 @@ owner. `PLAN.md` is the exception: everyone must update it.
 | Path | What it is | Owner |
 |---|---|---|
 | `PLAN.md` | This plan | Everyone (required update) |
-| `README.md` | Judge-facing setup and demo guide | Member C |
+| `README.md` | Judge-facing setup and demo guide (short) | Member C |
+| `docs/RUNNING.md` | Telegram setup, settings, tests, file map, troubleshooting | Member C |
 | `requirements.txt` | Python dependencies | Member D |
 | `.env.example` | Key template, no real values | Member D |
 | `data/factory.json` | Machines, work hours, PV settings | Frozen |
@@ -1110,7 +1111,7 @@ A deliverable is done only when all of these are true:
 
 - [ ] Working prototype runs locally.
 - [ ] Code is on GitHub `main`.
-- [ ] `README.md` covers install, keys, seed, run, demo, troubleshooting.
+- [ ] `README.md` covers install, keys, run, sample case, sample inputs; `docs/RUNNING.md` covers seed, Telegram, troubleshooting.
 - [ ] Two-page technical description is finished.
 - [ ] Data source statement is finished.
 - [ ] Video is 10 minutes or less and shows a real run.
@@ -1316,6 +1317,7 @@ unsure where to put an update, add it to the changelog and tell the team.
 | 13 Dec 2026 | Team | `main` | **Security:** removed `.env` from every commit on every branch with `git filter-repo` and force-pushed all 10 branches. The two leaked Telegram bot tokens are no longer in the repository or its history. The code tree is unchanged (same tree hash) and all tests still pass. The live token for @SolarFlowAI_Bot was revoked in BotFather the same day (verified dead: `getMe` returns Unauthorized). Commit hashes in older changelog rows refer to the pre-rewrite history. |
 |  |  |  |  |
 | 13 Dec 2026 | Team | `main` | Phase 2 guide check: technical description cut to ~2 pages and adds LLM choice (Haiku 5.5) and estimated monthly cost (~$7); data statement names the guide's three categories; `.env.example` defaults `ANTHROPIC_MODEL=claude-haiku-5-5` |
+| 13 Dec 2026 | Team | `main` | Shortened `README.md` to the guide's four parts (requirements, run steps, sample inputs, sample case with expected output, ~100 lines); moved Telegram setup, settings, tests, file map, and troubleshooting to new `docs/RUNNING.md` |
 |  |  |  |  |
 
 ---
