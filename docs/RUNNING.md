@@ -117,6 +117,7 @@ run); `python src/fetch_weather.py` (stores 30 days of hourly weather in
 
 | Symptom | Fix |
 |---|---|
+| PowerShell: running `venv\Scripts\activate` is blocked | Run `Set-ExecutionPolicy -Scope Process Bypass` once in that window, then activate again |
 | `ModuleNotFoundError: flask` | Activate the venv, then `pip install -r requirements.txt` |
 | Port 5000 already in use | Stop the old server, or use `--port 5001` and update `FACTORY_URL` |
 | `ANTHROPIC_API_KEY is missing` | Fill in `.env` and save the file |

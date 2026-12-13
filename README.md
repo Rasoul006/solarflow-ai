@@ -26,6 +26,7 @@ git clone https://github.com/Rasoul006/solarflow-ai.git
 cd solarflow-ai
 python -m venv venv
 # Windows: venv\Scripts\activate    macOS/Linux: source venv/bin/activate
+# (on macOS/Linux use python3 if python is not found)
 pip install -r requirements.txt
 ```
 
@@ -44,7 +45,8 @@ python src/cli.py
 This starts the simulated factory, loads 8 sample orders, fetches the real
 solar forecast, and opens a chat. Watch the factory at
 <http://127.0.0.1:5000/dashboard>. Options: `--batch 2` / `--batch 3` (other
-orders), `--keep` (keep the last run's data), `--port 5001`.
+orders), `--keep` (keep the last run's data), `--port 5001` (if port 5000 is
+busy; on macOS it is often taken by AirPlay).
 
 To use Telegram instead, see [docs/RUNNING.md](docs/RUNNING.md).
 
@@ -55,7 +57,7 @@ To use Telegram instead, see [docs/RUNNING.md](docs/RUNNING.md).
 | 1 | `Plan all active orders` | A plan card: each order's machine and hours, solar kWh, grid kWh, cost (JOD), CO₂ (kg), class A/B/C, risks |
 | 2 | (the chat asks `Approve plan PLAN-…? (yes/no)`) | **Human approval point.** Nothing has run yet |
 | 3 | `yes` | The controller queues the jobs and confirms |
-| 4 | `/tick 4` | The clock moves 4 hours; machines start and finish jobs (also on the dashboard) |
+| 4 | `/tick 16` | The clock moves 16 hours. Machines work only 06:00–20:00, so this reaches the next work day from any start time; jobs start and finish (also on the dashboard) |
 | 5 | `/commands` | The controller's log: QUEUE, START, FINISH |
 
 Answer `no` at step 2 and nothing is queued.
