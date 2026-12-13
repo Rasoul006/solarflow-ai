@@ -153,6 +153,19 @@ def get_order(order_id: str) -> dict[str, Any] | None:
         return _row_to_dict(row)
 
 
+def get_orders(statuses: list[str]) -> list[dict[str, Any]]:
+    """Return the orders with any of these statuses, earliest deadline first."""
+    for status in statuses:
+        _check_order_status(status)
+    marks = ", ".join("?" for _ in statuses)
+    with closing(_connect()) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM orders WHERE status IN ({marks}) ORDER BY deadline, priority, id",
+            tuple(statuses),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
 def get_active_orders() -> list[dict[str, Any]]:
     """Return every order whose status is ``active``, earliest deadline first."""
     with closing(_connect()) as conn:

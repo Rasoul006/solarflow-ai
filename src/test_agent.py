@@ -304,8 +304,20 @@ def main() -> None:
         context = make_context()
         database.save_order("ORD-1", 100, "2026-12-16T18:00", 1)
         orders = run_tool("list_orders", {}, context)
-        check("list_orders returns active orders", orders["count"] == 1, orders)
+        check("list_orders returns active orders", orders["count"] == 1 and orders["active"] == 1, orders)
         check("list_orders includes the order", orders["orders"][0]["id"] == "ORD-1", orders)
+        database.save_order("ORD-P", 50, "2026-12-17T18:00", 2)
+        database.update_order_status("ORD-P", "planned")
+        database.save_order("ORD-C", 50, "2026-12-17T18:00", 2)
+        database.update_order_status("ORD-C", "cancelled")
+        orders = run_tool("list_orders", {}, context)
+        check(
+            "list_orders also shows planned orders, not cancelled ones",
+            [(o["id"], o["status"]) for o in orders["orders"]] == [("ORD-1", "active"), ("ORD-P", "planned")]
+            and orders["planned"] == 1,
+            orders,
+        )
+        database.update_order_status("ORD-P", "cancelled")
 
         bad = run_tool(
             "add_order",

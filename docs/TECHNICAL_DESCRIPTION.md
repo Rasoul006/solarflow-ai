@@ -90,7 +90,7 @@ medium-industry tariff:
 | Alternative: two machines | 306.40 | 18.608 | 140.49 | 8/8 |
 
 Same orders, forecast, and accounting in every row; the saving comes only from
-when and where jobs run. 763 automated checks pass (`src/test_*.py`).
+when and where jobs run. 764 automated checks pass (`src/test_*.py`).
 
 ## 6. Estimated monthly operating cost
 

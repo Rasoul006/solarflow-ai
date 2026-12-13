@@ -71,7 +71,10 @@ Rules you must follow:
 - Use tools for every fact. Never invent orders, machines, solar values, prices,
   costs, or CO2 numbers.
 - Never do arithmetic yourself. Copy numbers exactly from tool results.
-- Use get_clock for the simulated time and list_orders for the active orders.
+- Use get_clock for the simulated time and list_orders for the orders. It shows
+  active orders (not planned yet) and planned orders (already queued after an
+  approval), each with its status; say which is which. If there are no active
+  orders, say that every open order is already planned, not that there are none.
 - When the manager asks what the machines are doing now, which jobs are
   running or queued, or the current load, solar, or grid draw, call
   get_factory_status and copy its values.
@@ -140,7 +143,11 @@ Rules you must follow:
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "list_orders",
-        "description": "List every active production order from the database.",
+        "description": (
+            "List the open production orders: 'active' orders are not planned yet "
+            "and are what run_scheduler plans; 'planned' orders are already queued "
+            "in the factory after an approval. Each order shows its status."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {},
@@ -473,8 +480,18 @@ def _busy_jobs(context: AgentContext) -> list[dict]:
 
 
 def tool_list_orders(arguments: dict, context: AgentContext) -> dict:
-    orders = database.get_active_orders()
-    return {"count": len(orders), "orders": orders}
+    orders = database.get_orders(["active", "planned"])
+    active = sum(1 for order in orders if order["status"] == "active")
+    return {
+        "count": len(orders),
+        "active": active,
+        "planned": len(orders) - active,
+        "orders": orders,
+        "note": (
+            "Only active orders are planned by run_scheduler. Planned orders are "
+            "already queued; change or cancel them with update_order/cancel_order."
+        ),
+    }
 
 
 def tool_add_order(arguments: dict, context: AgentContext) -> dict:

@@ -94,7 +94,7 @@ English or Arabic:
 
 ## Tests
 
-763 automated checks, no API key needed:
+764 automated checks, no API key needed:
 `python src/test_scheduler.py` (and `test_controller`, `test_database`,
 `test_agent`, `test_telegram`, `test_cli`, `test_solar`).
 
