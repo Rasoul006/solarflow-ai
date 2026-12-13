@@ -2,7 +2,7 @@
 
 The scheduler has no LLM, no database, and no network calls inside
 ``build_plan``. It receives the orders, factory settings, solar curves, tariff,
-and current time, then returns the Plan JSON described in ``PLAN.md``.
+and current time, then returns a Plan dictionary (jobs, totals, order classes).
 
 Two strategies are supported:
 

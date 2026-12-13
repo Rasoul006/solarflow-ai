@@ -1,4 +1,4 @@
-"""Fake factory controller for SolarFlow AI.
+"""Simulated factory controller for SolarFlow AI.
 
 This is a small web server that pretends to be a factory. It keeps the
 machine states and the simulated clock in memory, so restarting the server
@@ -348,7 +348,7 @@ def index():
     return jsonify(
         {
             "name": FACTORY["name"],
-            "message": "Fake factory controller is running.",
+            "message": "Simulated factory controller is running.",
             "routes": [
                 "GET /config",
                 "GET /machines",

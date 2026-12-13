@@ -10,7 +10,7 @@ Telegram, and the controller enforces the approval boundary.
 The Anthropic client is injectable so the tests never need a live API key::
 
     from agent import ask_agent
-    result = ask_agent(1, "Plan all active orders.", client=fake_client)
+    result = ask_agent(1, "Plan all active orders.", client=test_client)
 
 Run one real request from the project root (needs a real key in ``.env``)::
 
