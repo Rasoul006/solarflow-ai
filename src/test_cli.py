@@ -352,4 +352,9 @@ def run_checks() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # The whole run uses a temporary database, so no test can ever write to
+    # the real data/solarflow.db (some tests call the agent without temp_db).
+    with tempfile.TemporaryDirectory() as run_directory:
+        os.environ["SOLARFLOW_DB"] = str(Path(run_directory) / "run.db")
+        database.init_db()
+        main()

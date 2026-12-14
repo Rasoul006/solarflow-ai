@@ -41,7 +41,14 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import database
-from agent import ask_agent, monitor_approved_plans  # No fallback: a missing agent must fail loudly.
+from agent import (  # No fallback: a missing agent must fail loudly.
+    AgentContext,
+    ask_agent,
+    forget_conversation,
+    monitor_approved_plans,
+    react_to_changes,
+    remember_alert,
+)
 from approval import (  # Shared with the terminal chat (src/cli.py).
     PRIORITY_GUIDE,
     SIMULATION_LABEL,
@@ -146,12 +153,25 @@ WELCOME_TEXT = (
     "• Plan all active orders\n\n"
     + PRIORITY_GUIDE
     + "\n\nI only propose plans. Nothing starts until you press Approve.\n"
+    + "I remember our last messages; /new starts a fresh conversation.\n"
     + SIMULATION_LABEL
 )
+
+# How often the bot looks for dashboard changes (weather, solar, reset).
+# A cheap HTTP call; the AI model is not used for it.
+CHANGE_POLL_SECONDS = float(os.getenv("CHANGE_POLL_SECONDS", "30") or 0)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_with_retry(lambda: update.message.reply_text(WELCOME_TEXT))
+
+
+async def new_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/new: forget the conversation and start fresh."""
+    await asyncio.to_thread(forget_conversation, update.effective_user.id)
+    await send_with_retry(
+        lambda: update.message.reply_text("🆕 New conversation. Earlier messages are forgotten.")
+    )
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -236,8 +256,14 @@ async def run_monitor_once(bot, chat_id: int, alerted: set[str]) -> int:
     Approve and Reject buttons; nothing changes until the manager decides.
     """
     alerts = await asyncio.to_thread(monitor_approved_plans, None, alerted)
+    return await send_alerts(bot, chat_id, alerts)
+
+
+async def send_alerts(bot, chat_id: int, alerts: list[dict]) -> int:
+    """Send alerts (with plan cards for proposed plans) and remember them."""
     sent = 0
     for alert in alerts:
+        await asyncio.to_thread(remember_alert, chat_id, alert["message"])
         await send_with_retry(lambda: bot.send_message(chat_id, short(alert["message"])))
         new_id = alert.get("proposed_plan_id")
         if new_id:
@@ -251,10 +277,10 @@ async def run_monitor_once(bot, chat_id: int, alerted: set[str]) -> int:
     return sent
 
 
-async def monitor_loop(app: Application) -> None:
+async def monitor_loop(app: Application, alerted: set[str] | None = None) -> None:
     """Background task: re-check approved plans every MONITOR_MINUTES."""
     chat_id = int(os.environ["MANAGER_USER_ID"])
-    alerted: set[str] = set()
+    alerted = alerted if alerted is not None else set()
     while True:
         await asyncio.sleep(MONITOR_MINUTES * 60)
         try:
@@ -263,17 +289,57 @@ async def monitor_loop(app: Application) -> None:
             print(f"[monitor] {type(error).__name__}: {error}")
 
 
+async def check_changes_once(bot, chat_id: int, state: dict, alerted: set[str]) -> int:
+    """React to new dashboard changes once. Returns how many alerts were sent.
+
+    ``state["revision"]`` is the last change already handled; on the first
+    call it is set to the controller's current revision without reporting.
+    """
+    context = AgentContext()
+    since = state.get("revision")
+    data = await asyncio.to_thread(
+        context.get_json, f"{context.factory_url}/changes?since={since or 0}"
+    )
+    state["revision"] = int(data.get("revision", 0))
+    if since is None:
+        return 0
+    changes = data.get("changes") or []
+    if not changes:
+        return 0
+    alerts = await asyncio.to_thread(react_to_changes, changes, context, alerted)
+    return await send_alerts(bot, chat_id, alerts)
+
+
+async def change_watch_loop(app: Application, alerted: set[str]) -> None:
+    """Background task: react to dashboard changes within CHANGE_POLL_SECONDS."""
+    chat_id = int(os.environ["MANAGER_USER_ID"])
+    state: dict = {}
+    while True:
+        try:
+            await check_changes_once(app.bot, chat_id, state, alerted)
+        except Exception as error:  # Controller offline: try again later.
+            if state.get("revision") is not None:
+                print(f"[changes] {type(error).__name__}: {error}")
+        await asyncio.sleep(CHANGE_POLL_SECONDS)
+
+
 async def start_monitor(app: Application) -> None:
     """post_init hook: start the plan monitor when it can message the manager."""
-    if MONITOR_MINUTES <= 0:
-        print("[monitor] off (MONITOR_MINUTES=0)")
-        return
     if not os.getenv("MANAGER_USER_ID", "").strip().isdigit():
         print("[monitor] off: set MANAGER_USER_ID so alerts know where to go")
         return
-    # The loop is already running here; keep a reference so the task is not
+    # Shared, so a change reported at once is not reported again an hour later.
+    alerted: set[str] = app.bot_data.setdefault("alerted", set())
+    loop = asyncio.get_running_loop()
+    # The loop is already running here; keep references so the tasks are not
     # garbage-collected. (app.create_task warns before polling starts.)
-    app.bot_data["monitor_task"] = asyncio.get_running_loop().create_task(monitor_loop(app))
+    if CHANGE_POLL_SECONDS > 0:
+        app.bot_data["change_task"] = loop.create_task(change_watch_loop(app, alerted))
+        print(f"[changes] reacting to dashboard changes every {CHANGE_POLL_SECONDS:g} s")
+    if MONITOR_MINUTES <= 0:
+        print("[monitor] off (MONITOR_MINUTES=0)")
+        return
+    app.bot_data["monitor_task"] = loop.create_task(monitor_loop(app, alerted))
     print(f"[monitor] checking approved plans every {MONITOR_MINUTES:g} minute(s)")
 
 
@@ -292,6 +358,7 @@ def build_application(token: str) -> Application:
         .build()
     )
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("new", new_conversation))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(CallbackQueryHandler(handle_decision))
     app.add_error_handler(on_error)

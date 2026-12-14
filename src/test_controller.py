@@ -578,6 +578,22 @@ def main():
         controller_module.get_solar_curve = real_curve
         client.post("/reset", json={"clock": "now"})
 
+    # 24. Operator changes are numbered so the bot can react to them.
+    start = client.get("/changes").get_json()["revision"]
+    client.post("/tick", json={"hours": 1})
+    check("time passing is not a change", client.get(f"/changes?since={start}").get_json()["changes"] == [])
+    client.post("/weather/events", json={"start": "2026-12-20T08:00", "end": "2026-12-21T08:00", "percent": 40})
+    client.post("/solar", json={"kw": 12})
+    client.post("/reset")
+    changes = client.get(f"/changes?since={start}").get_json()
+    check("weather, solar, and reset are logged in order",
+          [c["kind"] for c in changes["changes"]] == ["weather", "solar", "reset"]
+          and changes["revision"] == start + 3, changes)
+    check("a change says what happened", "40% of forecast" in changes["changes"][0]["detail"], changes["changes"][0])
+    check("since the latest revision there is nothing new",
+          client.get(f"/changes?since={changes['revision']}").get_json()["changes"] == [])
+    check("a bad since is 400", client.get("/changes?since=x").status_code == 400)
+
     print("\nAll controller tests passed.")
 
 

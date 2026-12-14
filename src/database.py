@@ -54,7 +54,16 @@ CREATE TABLE IF NOT EXISTS events (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS orders_status_idx ON orders (status);
+CREATE INDEX IF NOT EXISTS chat_user_idx ON chat_messages (user_id, id);
 CREATE INDEX IF NOT EXISTS events_kind_idx ON events (kind);
 """
 
@@ -411,4 +420,51 @@ def log_event(kind: str, detail: Any) -> None:
         raise ValueError("event kind must not be empty")
     with closing(_connect()) as conn:
         _log_event(conn, kind, detail)
+        conn.commit()
+
+
+# --- Conversation memory -------------------------------------------------
+
+CHAT_ROLES = ("user", "assistant")
+
+
+def add_chat_message(user_id: int, role: str, text: str) -> None:
+    """Remember one chat message (the manager's text or the agent's reply)."""
+    if role not in CHAT_ROLES:
+        raise ValueError(f"role must be one of {CHAT_ROLES}")
+    with closing(_connect()) as conn:
+        conn.executescript(SCHEMA)
+        conn.execute(
+            "INSERT INTO chat_messages (user_id, role, text, created_at) VALUES (?, ?, ?, ?)",
+            (int(user_id), role, str(text), _now()),
+        )
+        conn.commit()
+
+
+def get_chat_history(user_id: int, limit: int = 20, idle_hours: float = 2.0) -> list[dict[str, str]]:
+    """The last ``limit`` messages of this user's conversation, oldest first.
+
+    A conversation idle for ``idle_hours`` is over: nothing is returned, so
+    the next message starts fresh.
+    """
+    with closing(_connect()) as conn:
+        conn.executescript(SCHEMA)
+        rows = conn.execute(
+            "SELECT role, text, created_at FROM chat_messages WHERE user_id = ? "
+            "ORDER BY id DESC LIMIT ?",
+            (int(user_id), int(limit)),
+        ).fetchall()
+    if not rows:
+        return []
+    last = datetime.strptime(rows[0]["created_at"], "%Y-%m-%dT%H:%M:%S")
+    if (datetime.now() - last).total_seconds() > idle_hours * 3600:
+        return []
+    return [{"role": row["role"], "text": row["text"]} for row in reversed(rows)]
+
+
+def clear_chat_history(user_id: int) -> None:
+    """Forget this user's conversation (the /new command)."""
+    with closing(_connect()) as conn:
+        conn.executescript(SCHEMA)
+        conn.execute("DELETE FROM chat_messages WHERE user_id = ?", (int(user_id),))
         conn.commit()

@@ -99,7 +99,23 @@ STATE = {
     # days). The agent reads them through GET /weather/events and uses them
     # like a forecast update; the PV meter follows them on /solar/sync.
     "weather_events": [],
+    # Operator changes to the simulated world (weather, solar meter, clock,
+    # reset), numbered so the bot can react to what changed since it last
+    # looked: GET /changes?since=N. Time passing (/tick) is not a change.
+    "revision": 0,
+    "changes": [],
 }
+
+MAX_CHANGES = 100
+
+
+def record_change(kind: str, detail: str) -> None:
+    """Note an operator change to the simulated world."""
+    STATE["revision"] += 1
+    STATE["changes"].append(
+        {"revision": STATE["revision"], "at": iso(STATE["clock"]), "kind": kind, "detail": detail}
+    )
+    del STATE["changes"][:-MAX_CHANGES]
 
 MAX_EVENT_PERCENT = 300.0
 MAX_EVENTS = 20
@@ -382,6 +398,7 @@ def index():
                 "GET /weather/events",
                 "POST /weather/events",
                 "DELETE /weather/events[/<id>]",
+                "GET /changes?since=N",
                 "POST /approve/<approval_id>",
                 "POST /schedule",
                 "POST /machines/<id>/start",
@@ -491,6 +508,7 @@ def set_clock():
     if not value:
         return jsonify({"error": "clock is required, for example 2026-12-05T08:00"}), 400
     STATE["clock"] = parse_clock(value)
+    record_change("clock", f"clock set to {iso(STATE['clock'])}")
     return jsonify({"clock": iso(STATE["clock"])})
 
 
@@ -505,6 +523,7 @@ def set_solar():
     if solar_kw < 0:
         return jsonify({"error": "kw cannot be negative"}), 400
     STATE["solar_kw"] = solar_kw
+    record_change("solar", f"solar meter set by hand to {solar_kw:g} kW")
     return jsonify(meter())
 
 
@@ -550,6 +569,19 @@ def sync_solar():
     )
 
 
+@app.get("/changes")
+def get_changes():
+    """Operator changes after revision ``?since=N`` (default: all kept)."""
+    try:
+        since = int(request.args.get("since", 0))
+    except ValueError:
+        return jsonify({"error": "since must be an integer"}), 400
+    return jsonify({
+        "revision": STATE["revision"],
+        "changes": [c for c in STATE["changes"] if c["revision"] > since],
+    })
+
+
 @app.get("/weather/events")
 def get_weather_events():
     """The simulated weather events, oldest first."""
@@ -582,12 +614,19 @@ def add_weather_event():
     number = max((int(e["id"].split("-")[1]) for e in STATE["weather_events"]), default=0) + 1
     event = {"id": f"EV-{number}", "start": iso(start), "end": iso(end), "percent": round(percent, 1)}
     STATE["weather_events"].append(event)
+    record_change(
+        "weather",
+        f"weather event {event['id']} added: solar {event['percent']:g}% of forecast, "
+        f"{event['start']} to {event['end']}",
+    )
     return jsonify({"event": event, "events": STATE["weather_events"]}), 201
 
 
 @app.delete("/weather/events")
 def clear_weather_events():
     """Remove every simulated weather event."""
+    if STATE["weather_events"]:
+        record_change("weather", "all weather events removed")
     STATE["weather_events"].clear()
     return jsonify({"events": []})
 
@@ -599,6 +638,7 @@ def delete_weather_event(event_id):
     STATE["weather_events"][:] = [e for e in STATE["weather_events"] if e["id"] != event_id]
     if len(STATE["weather_events"]) == before:
         raise RequestError(f"unknown event {event_id}", 404)
+    record_change("weather", f"weather event {event_id} removed")
     return jsonify({"events": STATE["weather_events"]})
 
 
@@ -860,6 +900,7 @@ def reset():
     STATE["history"].clear()
     STATE["commands"].clear()
     STATE["weather_events"].clear()
+    record_change("reset", f"factory reset to {iso(reset_clock)}")
     for machine in MACHINES.values():
         machine.update(
             {

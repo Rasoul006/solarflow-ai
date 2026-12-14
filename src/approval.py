@@ -198,6 +198,41 @@ def _fail(plan_id: str, reason: str) -> str:
     return f"⚠️ Plan {plan_id} was NOT scheduled.\nReason: {reason}\nNothing was started."
 
 
+def _event_keys(events: list, first_day: str, last_day: str) -> set[tuple]:
+    """The weather events that touch the plan's days, comparable as tuples."""
+    keys = set()
+    for event in events or []:
+        try:
+            start, end = str(event["start"])[:16], str(event["end"])[:16]
+            if start[:10] <= last_day and end > f"{first_day}T00:00":
+                keys.add((str(event["id"]), start, end, round(float(event["percent"]), 1)))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return keys
+
+
+def weather_changed(plan: dict, http: Any = requests, base: str | None = None) -> bool:
+    """True if the weather events on the plan's days differ from when it was made.
+
+    A plan built before a weather update would be approved with out-of-date
+    solar. An unreadable controller does not block the approval here; the
+    approval call itself will fail then.
+    """
+    days = sorted({job["start_at"][:10] for job in plan.get("jobs", [])})
+    if not days:
+        return False
+    try:
+        response = http.get(f"{base or factory_url()}/weather/events", timeout=HTTP_TIMEOUT)
+        if getattr(response, "status_code", 200) != 200:
+            return False
+        current = response.json().get("events", [])
+    except Exception:
+        return False
+    return _event_keys(current, days[0], days[-1]) != _event_keys(
+        plan.get("weather_events", []), days[0], days[-1]
+    )
+
+
 def changed_orders(plan: dict) -> list[str]:
     """Orders in the plan that were edited, cancelled, or planned since.
 
@@ -287,6 +322,11 @@ def approve_plan(plan_id: str, http: Any = requests) -> str:
             return _fail(plan_id, "MANAGER_KEY is not set, so approvals cannot be sent")
 
         base = factory_url()
+        if weather_changed(plan, http, base):
+            return _fail(
+                plan_id,
+                "the weather changed after this plan was made; ask for a new plan",
+            )
         approval_id = f"APR-{uuid.uuid4().hex[:12]}"
 
         try:

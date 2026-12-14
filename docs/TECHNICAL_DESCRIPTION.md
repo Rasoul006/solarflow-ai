@@ -37,7 +37,7 @@ Manager ─► Telegram bot ─► LLM agent (Claude, tool calling, 15 tools)
 | Tool | Role |
 |---|---|
 | Open-Meteo API | Real hourly radiation, temperature, cloud cover for Irbid; PV = radiation/1000 × 80 kW × 0.8 |
-| OR-Tools CP-SAT | Minimises grid cost under deadlines, one order per machine-hour, max machines per order |
+| OR-Tools CP-SAT | Minimises grid cost (plus a small penalty per grid kWh, so solar comes first) under deadlines, one order per machine-hour, max machines per order |
 | SQLite | Orders, plans, approvals, events |
 | Flask controller | Simulated factory PLC: validates approvals, queues jobs, logs QUEUE/START/FINISH/CANCEL |
 | python-telegram-bot | Manager chat and Approve/Reject/Alternatives buttons |
@@ -48,7 +48,9 @@ forecast, and tariff; runs the scheduler; classifies each order (A on time on
 solar, B on time with grid, C late); on class C or high cost compares
 alternatives (two machines, priority first, extended shift, deliver late);
 then sends the approval card. Every number comes from a tool; `propose_plan`
-stores only the plan Python computed.
+stores only the plan Python computed. The bot remembers the last 20 chat
+messages (follow-ups such as "propose the second option" work; `/new` starts
+over) and reacts within 30 s to factory-side changes (weather, solar, reset).
 
 ## 3. LLM used and why
 
@@ -91,21 +93,22 @@ medium-industry tariff:
 | Alternative: two machines | 306.40 | 18.608 | 140.49 | 8/8 |
 
 Same orders, forecast, and accounting in every row; the saving comes only from
-when and where jobs run. 821 automated checks pass (`src/test_*.py`).
+when and where jobs run. 897 automated checks pass (`src/test_*.py`).
 
 ## 6. Estimated monthly operating cost
 
-Assumption: 300 manager requests a month (10 a day), about 50,000 input and
-3,000 output tokens each (several tool calls per request).
+Assumption: 300 manager requests a month (10 a day), about 80,000 input and
+3,000 output tokens each (several tool calls per request, each carrying the
+last 20 chat messages).
 
 | Item | Per month |
 |---|---:|
-| Claude Haiku 5.5: 15 M input × $0.10 + 0.9 M output × $0.50 | ≈ $2 |
+| Claude Haiku 5.5: 24 M input × $0.10 + 0.9 M output × $0.50 | ≈ $3 |
 | Small cloud server for bot + controller | ≈ $5 |
 | Open-Meteo, Telegram, OR-Tools, SQLite | $0 (free / open source) |
-| **Total** | **≈ $7** |
+| **Total** | **≈ $8** |
 
-With Claude Sonnet 5.5 instead, the LLM line would be about $39. A commercial
+With Claude Sonnet 5.5 instead, the LLM line would be about $57. A commercial
 deployment also needs a paid Open-Meteo plan.
 
 ## 7. Done and not done
@@ -113,7 +116,8 @@ deployment also needs a paid Open-Meteo plan.
 **Done:** proposal steps 1–9 end to end: chat ordering (add, change, or cancel,
 also after approval through a replacement plan), real forecast, OR-Tools
 plan, A/B/C classes, alternatives, approval in Telegram, simulated execution
-with command log, hourly monitoring and re-plan, monthly CSV + PDF report.
+with command log, hourly monitoring and re-plan, instant reaction to
+weather changes, chat memory, monthly CSV + PDF report.
 
 **Not done:** the factory and orders are synthetic; the PV model is a single
 linear conversion; the "actual" solar in monitoring is the simulated factory

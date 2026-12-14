@@ -1109,10 +1109,20 @@ def main() -> None:
     # 22. Small change in kWh but a real cost change still counts, and a
     #     plan that stays explains why.
     check("the cost threshold is 0.5 JOD", agent.SIGNIFICANT_COST_JOD == 0.5)
-    keep = {"cost_jod": 3.0}
-    base_replan = {"infeasible": [], "totals": {"cost_jod": 3.2, "late": 0}}
-    check("no cheaper hours is explained",
-          "no cheaper hours" in agent._no_replan_reason(base_replan, keep, 0, {"cost_jod": 0.8}))
+    keep = {"cost_jod": 3.0, "grid_kwh": 20.0}
+    base_replan = {"infeasible": [], "totals": {"cost_jod": 3.2, "grid_kwh": 21.0, "late": 0}}
+    check("no better plan is explained",
+          "no plan uses less grid or costs less" in agent._no_replan_reason(base_replan, keep, 0, {"cost_jod": 0.8}))
+    # Solar first: less grid for a little more money is better; a lot more is not.
+    keep20 = {"cost_jod": 20.0, "grid_kwh": 100.0}
+    check("cheaper with no more grid is better", agent._replan_is_better({"cost_jod": 19.0, "grid_kwh": 100.0}, keep20))
+    check("less grid for a little more money is better", agent._replan_is_better({"cost_jod": 20.8, "grid_kwh": 90.0}, keep20))
+    check("less grid for much more money is not", not agent._replan_is_better({"cost_jod": 21.5, "grid_kwh": 90.0}, keep20))
+    check("cheaper but more grid is not", not agent._replan_is_better({"cost_jod": 19.9, "grid_kwh": 105.0}, keep20))
+    check("a tiny grid saving does not justify a higher cost", not agent._replan_is_better({"cost_jod": 20.3, "grid_kwh": 99.5}, keep20))
+    check("the replan line explains a higher cost for less grid",
+          "less from the grid" in agent._replan_line({"cost_jod": -0.4, "grid_kwh": 10.0, "co2_kg": 4.6})
+          and "0.4 JOD more" in agent._replan_line({"cost_jod": -0.4, "grid_kwh": 10.0, "co2_kg": 4.6}))
     check("extra sun already used is explained",
           "already uses the extra solar" in agent._no_replan_reason(base_replan, keep, 0, {"cost_jod": -0.9}))
     check("more late orders is explained",
@@ -1124,6 +1134,145 @@ def main() -> None:
               keep, 0, {"cost_jod": 0.8}))
     check("no events when the controller has none or is unreachable", agent._weather_events(make_context()) == [])
 
+    # 23. The conversation is remembered between messages; /new forgets it.
+    with temp_db():
+        revision = {"value": 4, "changes": []}
+
+        def change_stub(url: str, timeout: float = 10.0) -> dict:
+            if "/changes" in url:
+                since = int(url.split("since=")[1])
+                return {"revision": revision["value"],
+                        "changes": [c for c in revision["changes"] if c["revision"] > since]}
+            return stub_get_json(url, timeout)
+
+        chat_context = make_context(get_json=change_stub)
+        first = FakeClient([FakeResponse([text("ORD-1 has 100 units.")])])
+        ask_agent(55, "How big is ORD-1?", client=first, context=chat_context)
+        check("the first message is sent alone", len(first.messages.calls[0]["messages"]) == 1)
+        second = FakeClient([FakeResponse([text("Its deadline is tomorrow.")])])
+        ask_agent(55, "And its deadline?", client=second, context=chat_context)
+        sent = second.messages.calls[0]["messages"]
+        check("the next message carries the earlier conversation",
+              [m["role"] for m in sent] == ["user", "assistant", "user"]
+              and sent[0]["content"] == "How big is ORD-1?" and sent[1]["content"] == "ORD-1 has 100 units."
+              and sent[2]["content"] == "And its deadline?", sent)
+        other = FakeClient([FakeResponse([text("Hi.")])])
+        ask_agent(56, "Hello", client=other, context=make_context(get_json=change_stub))
+        check("another manager's chat is separate", len(other.messages.calls[0]["messages"]) == 1)
+
+        # A dashboard change between messages is announced and drops old plans.
+        chat_context.last_plans["solarflow"] = {"jobs": []}
+        revision["value"] = 5
+        revision["changes"] = [{"revision": 5, "kind": "weather", "detail": "weather event EV-1 added: solar 20% of forecast"}]
+        third = FakeClient([FakeResponse([text("Noted.")])])
+        ask_agent(55, "Is the plan still fine?", client=third, context=chat_context)
+        last = third.messages.calls[0]["messages"][-1]["content"]
+        check("a dashboard change is announced to the model",
+              last.startswith("[Factory update since the last message: weather event EV-1") and last.endswith("Is the plan still fine?"), last)
+        check("plans computed before the change are dropped", chat_context.last_plans == {})
+        check("the stored history keeps the manager's own words",
+              database.get_chat_history(55)[-2]["text"] == "Is the plan still fine?")
+        fourth = FakeClient([FakeResponse([text("Ok.")])])
+        ask_agent(55, "Thanks", client=fourth, context=chat_context)
+        check("the same change is announced once", not fourth.messages.calls[0]["messages"][-1]["content"].startswith("["))
+
+        agent.remember_alert(55, "🌦 Weather change for approved plan PLAN-x")
+        fifth = FakeClient([FakeResponse([text("It is about PLAN-x.")])])
+        ask_agent(55, "Why?", client=fifth, context=chat_context)
+        sent = fifth.messages.calls[0]["messages"]
+        check("an automatic alert is part of the conversation, roles still alternate",
+              "PLAN-x" in sent[-2]["content"] and all(a["role"] != b["role"] for a, b in zip(sent, sent[1:])), sent)
+        check("history is capped", len(agent._history_messages(database.get_chat_history(55, 20))) <= 20)
+        agent.forget_conversation(55)
+        sixth = FakeClient([FakeResponse([text("Hi again.")])])
+        ask_agent(55, "Hello", client=sixth, context=chat_context)
+        check("/new starts a fresh conversation", len(sixth.messages.calls[0]["messages"]) == 1)
+        check("the context is kept per manager", agent.context_for(77) is agent.context_for(77)
+              and agent.context_for(77) is not agent.context_for(78))
+        check("history alternation drops a leading reply",
+              agent._history_messages([{"role": "assistant", "text": "a"}, {"role": "user", "text": "b"}])
+              == [{"role": "user", "content": "b"}, {"role": "assistant", "content": "(no reply)"}])
+
+    # 24. Dashboard changes get an answer at once, also when the plan stays.
+    with temp_db():
+        database.save_order("ORD-C", 300, "2026-12-18T17:00", 1)
+        events_c: list[dict] = []
+        queue_c: list[dict] = []
+
+        def react_stub(url: str, timeout: float = 10.0) -> dict:
+            if url.endswith("/clock"):
+                return {"clock": "2026-12-16T10:00"}
+            if url.endswith("/weather/events"):
+                return {"events": list(events_c)}
+            if url.endswith("/meter"):
+                return {"load_kw": 0, "solar_kw": 40.0, "grid_kw": 0}
+            if "/approvals?plan_id=" in url:
+                return {"approvals": [{"approval_id": "APR-c"}]}
+            if url.endswith("/schedule"):
+                return {"clock": "2026-12-16T10:00",
+                        "machines": [{"id": "ALL", "status": "scheduled", "current": None, "queue": queue_c}]}
+            return stub_get_json(url, timeout)
+
+        weather_change = [{"revision": 1, "kind": "weather", "detail": "weather event EV-1 added"}]
+        no_plan = agent.react_to_changes(weather_change, make_context(get_json=react_stub))
+        check("with no plan the manager hears about the orders without a plan",
+              len(no_plan) == 1 and "1 order(s) have no plan yet" in no_plan[0]["message"], no_plan)
+        check("time passing alone gets no message",
+              agent.react_to_changes([{"revision": 2, "kind": "clock_tick"}], make_context(get_json=react_stub)) == [])
+
+        context_c = make_context(get_json=react_stub)
+        run_tool("run_scheduler", {}, context_c)
+        plan_c = run_tool("propose_plan", {}, context_c)["plan_id"]
+        stored_c = database.get_plan(plan_c)
+        database.set_plan_status(plan_c, "scheduled", approval_id="APR-c")
+        database.update_order_status("ORD-C", "planned")
+        queue_c.extend(dict(job, plan_id=plan_c, started=False) for job in stored_c["jobs"])
+
+        events_c.append({"id": "EV-1", "start": "2026-12-20T08:00", "end": "2026-12-20T12:00", "percent": 90.0})
+        small = agent.react_to_changes(weather_change, make_context(get_json=react_stub))
+        check("a small change says the plan stays", len(small) == 1 and "plan stays as approved" in small[0]["message"]
+              and small[0]["proposed_plan_id"] is None, small)
+        events_c[0] = {"id": "EV-2", "start": "2026-12-16T00:00", "end": "2026-12-17T00:00", "percent": 10.0}
+        seen_c: set[str] = set()
+        big = agent.react_to_changes(weather_change, make_context(get_json=react_stub), seen_c)
+        check("a big change proposes a better plan at once", len(big) == 1 and big[0]["proposed_plan_id"]
+              and "Change: weather event EV-1 added" in big[0]["message"], big)
+        check("the hourly monitor does not repeat it",
+              agent.monitor_approved_plans(make_context(get_json=react_stub), seen_c) == [])
+        again_context = make_context(get_json=react_stub)
+        run_tool("check_plan_forecast", {"plan_id": plan_c}, again_context)
+        second_proposal = run_tool("propose_plan", {"strategy": "replan"}, again_context)
+        check("a newer proposal withdraws the older one for the same work",
+              second_proposal.get("superseded") == [big[0]["proposed_plan_id"]]
+              and database.get_plan_record(big[0]["proposed_plan_id"])["status"] == "rejected", second_proposal)
+
+        # A plan made before a weather change cannot be approved.
+        import approval as approval_check
+
+        class EventsHttp:
+            def __init__(self, events):
+                self.events = events
+
+            def get(self, url, timeout=None):
+                return FakeHttpEvents(self.events)
+
+        class FakeHttpEvents:
+            status_code = 200
+
+            def __init__(self, events):
+                self.events = events
+
+            def json(self):
+                return {"events": self.events}
+
+        check("an unchanged weather lets the plan through",
+              not approval_check.weather_changed(stored_c, EventsHttp([]), "http://x"))
+        check("a weather event on the plan's days makes the plan stale",
+              approval_check.weather_changed(stored_c, EventsHttp([events_c[0]]), "http://x"))
+        check("an event on other days does not",
+              not approval_check.weather_changed(stored_c, EventsHttp([{"id": "EV-9", "start": "2027-01-05T08:00",
+                                                                          "end": "2027-01-06T08:00", "percent": 10}]), "http://x"))
+
     # 11. Unknown tools and forbidden tools never execute.
     unknown = run_tool("approve", {"approval_id": "APR-X"}, make_context())
     check("unknown/forbidden tools are refused", "unknown tool" in unknown.get("error", ""), unknown)
@@ -1132,4 +1281,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # The whole run uses a temporary database, so no test can ever write to
+    # the real data/solarflow.db (some tests call the agent without temp_db).
+    with tempfile.TemporaryDirectory() as run_directory:
+        os.environ["SOLARFLOW_DB"] = str(Path(run_directory) / "run.db")
+        database.init_db()
+        main()

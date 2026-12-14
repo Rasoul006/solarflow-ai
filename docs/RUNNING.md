@@ -14,6 +14,7 @@ Telegram setup, fixed-date runs, tests, the file map, and troubleshooting.
 | `MANAGER_KEY` | Shared secret between the bot and the controller |
 | `MANAGER_USER_ID` | Optional: your numeric Telegram user ID; only you can approve, and forecast alerts go to you |
 | `MONITOR_MINUTES` | Optional: minutes between re-checks of approved plans (default 60, `0` = off) |
+| `CHANGE_POLL_SECONDS` | Optional: seconds between checks for dashboard changes (default 30, `0` = off) |
 
 Generate `MANAGER_KEY` once with
 `python -c "import secrets; print(secrets.token_urlsafe(32))"`. The agent never
@@ -79,9 +80,18 @@ To try it, use **Simulated weather event** on the dashboard: pick a from and to
 time (hours or days) and a solar percentage, for example 20% for two cloudy
 days or 150% for clear skies, and press Apply. The agent treats the event like
 a forecast update: new plans include it (the approval card says so), the check
-of approved plans uses it, and the solar meter follows it. A replacement plan
-is offered only if it is cheaper without more late orders; otherwise the reply
-says why. Clear all (or Reset) removes the events. The solar slider still sets
+of approved plans uses it, and the solar meter follows it. The bot reacts
+within `CHANGE_POLL_SECONDS` (30 s) without calling the AI model: it re-checks
+every approved plan and either proposes a replacement for approval or says
+the conditions changed but the plan stays, and why. After a Reset it says
+which plans were closed and how many orders need a new plan. A plan proposed
+before a weather change can no longer be approved, and a new proposal
+withdraws an older one for the same work.
+
+SolarFlow puts solar first: a replacement is offered if it is cheaper without
+more grid, or if it draws at least 1 kWh less from the grid for at most 5%
+more cost (at most 1 JOD), never with more late orders. Clear all (or Reset)
+removes the events. The solar slider still sets
 a one-hour manual meter value; it stays until the dashboard is reloaded or
 reset.
 
@@ -89,7 +99,12 @@ reset.
 curl -X POST http://127.0.0.1:5000/weather/events -H "Content-Type: application/json" -d "{\"start\":\"2026-12-15T08:00\",\"end\":\"2026-12-17T18:00\",\"percent\":20}"
 curl http://127.0.0.1:5000/weather/events
 curl -X DELETE http://127.0.0.1:5000/weather/events
+curl "http://127.0.0.1:5000/changes?since=0"
 ```
+
+The bot keeps the last 20 messages of each manager's chat in the database
+(automatic alerts included), so follow-up questions work. A chat idle for two
+hours starts fresh; `/new` clears it at once.
 
 ## Approval boundary check
 

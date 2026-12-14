@@ -76,10 +76,27 @@ def main() -> None:
             database.init_db()  # must be safe to call twice
             check("init_db creates the database file", db_path.exists(), db_path)
             check(
-                "all three tables exist",
-                table_names(db_path) == {"orders", "plans", "events"},
+                "all four tables exist",
+                table_names(db_path) == {"orders", "plans", "events", "chat_messages"},
                 table_names(db_path),
             )
+
+            # --- Conversation memory ------------------------------------
+            check("a new user has no history", database.get_chat_history(7) == [])
+            for i in range(25):
+                database.add_chat_message(7, "user" if i % 2 == 0 else "assistant", f"m{i}")
+            history = database.get_chat_history(7, limit=20)
+            check("history keeps the last 20 messages, oldest first",
+                  len(history) == 20 and history[0]["text"] == "m5" and history[-1]["text"] == "m24", history[:2])
+            check("another user's history is separate", database.get_chat_history(8) == [])
+            check("an idle conversation is over", database.get_chat_history(7, idle_hours=-1) == [])
+            try:
+                database.add_chat_message(7, "system", "x")
+                check("an unknown role is rejected", False)
+            except ValueError:
+                check("an unknown role is rejected", True)
+            database.clear_chat_history(7)
+            check("/new clears the history", database.get_chat_history(7) == [])
 
             # --- Orders -------------------------------------------------
             database.save_order("ORD-A", 400, "2026-12-16T18:00", 2)

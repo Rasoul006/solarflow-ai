@@ -625,6 +625,48 @@ def run_checks() -> None:
         check("a significant change creates one alert", len(first) == 1 and "-15.0 kWh" in first[0]["message"], first)
         check("the same plan is not reported twice", second == [], second)
 
+    # 20. Dashboard changes reach the manager within seconds, and the
+    #     alerts become part of the conversation.
+    with temp_db():
+        responses = [
+            {"revision": 3, "changes": []},
+            {"revision": 4, "changes": [{"revision": 4, "kind": "weather", "detail": "weather event EV-1 added"}]},
+            {"revision": 4, "changes": []},
+        ]
+
+        class FakeContext:
+            factory_url = "http://factory.test"
+
+            def get_json(self, url, timeout=10.0):
+                return responses.pop(0)
+
+        original_context = telegram_bot.AgentContext
+        original_react = telegram_bot.react_to_changes
+        reacted = []
+        telegram_bot.AgentContext = FakeContext
+        telegram_bot.react_to_changes = lambda changes, context, alerted: reacted.append(changes) or [
+            {"plan_id": None, "message": "🌦 Conditions changed: weather event EV-1 added.", "proposed_plan_id": None}
+        ]
+        try:
+            bot = FakeBot()
+            state: dict = {}
+            first = asyncio.run(telegram_bot.check_changes_once(bot, 42, state, set()))
+            second = asyncio.run(telegram_bot.check_changes_once(bot, 42, state, set()))
+            third = asyncio.run(telegram_bot.check_changes_once(bot, 42, state, set()))
+        finally:
+            telegram_bot.AgentContext = original_context
+            telegram_bot.react_to_changes = original_react
+        check("changes from before the bot started are not reported", first == 0 and state["revision"] >= 3)
+        check("a new dashboard change is reported", second == 1 and "EV-1" in bot.sent[0]["text"], bot.sent)
+        check("nothing new, nothing sent", third == 0 and len(bot.sent) == 1 and len(reacted) == 1, bot.sent)
+        check("the alert is remembered in the chat",
+              database.get_chat_history(42)[-1]["text"].startswith("🌦 Conditions changed"))
+
 
 if __name__ == "__main__":
-    main()
+    # The whole run uses a temporary database, so no test can ever write to
+    # the real data/solarflow.db (some tests call the agent without temp_db).
+    with tempfile.TemporaryDirectory() as run_directory:
+        os.environ["SOLARFLOW_DB"] = str(Path(run_directory) / "run.db")
+        database.init_db()
+        main()

@@ -486,6 +486,10 @@ ORTOOLS_WORKERS = 8
 _COST_WEIGHT = 100     # per (fils/kWh x 0.1 kW) of grid draw
 _START_WEIGHT = 10000  # per machine start: about 10 fils, a small changeover cost
 _TENTH_KW = 10         # power is modelled in tenths of a kW as integers
+# Solar first: every grid kWh also costs this many "penalty" fils in the
+# objective (not in the reported cost). A plan that draws less from the grid
+# wins when it costs at most this much more per grid kWh saved.
+GRID_PENALTY_FILS = 30
 
 
 def _optimize_with_ortools(
@@ -594,7 +598,7 @@ def _optimize_with_ortools(
         max_load = fixed_load[hour] + sum(power for power, _ in entries)
         grid = model.NewIntVar(0, max_load, f"g_{hour:%m%d%H}")
         model.Add(grid >= fixed_load[hour] + sum(power * var for power, var in entries) - solar10)
-        cost_terms.append(price * grid)
+        cost_terms.append((price + GRID_PENALTY_FILS) * grid)
 
     # Machine starts: a machine that runs in an hour after standing still
     # (or at the start of a shift) costs a small changeover penalty. One

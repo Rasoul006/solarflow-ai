@@ -42,7 +42,7 @@ if str(SRC_DIR) not in sys.path:
 import approval
 import database
 import seed
-from agent import ask_agent, monitor_approved_plans  # The real agent; there is no fallback.
+from agent import ask_agent, forget_conversation, monitor_approved_plans  # The real agent; there is no fallback.
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 DEFAULT_START = "now"
@@ -69,6 +69,7 @@ Commands:
   /history        show finished jobs
   /commands       show the controller's operating-command log
   /monitor        re-check approved plans against the latest forecast
+  /new            start a new conversation (the agent remembers the last messages)
   /dashboard      show the dashboard address
   /help           show this help
   /quit           stop (also stops the controller started here)
@@ -249,6 +250,10 @@ def run_chat(
             write("")
             return
         if not text:
+            continue
+        if text.lower() == "/new":
+            forget_conversation(0)
+            write("New conversation. Earlier messages are forgotten.")
             continue
         if text.lower() == "/monitor":
             write("… checking approved plans against the latest forecast")

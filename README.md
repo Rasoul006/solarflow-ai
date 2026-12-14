@@ -93,11 +93,12 @@ English or Arabic:
 - `Give me the monthly report`: writes `reports/monthly-*.csv` and `.pdf`
 - An off-topic question: the agent politely declines
 
+The agent remembers the last 20 messages; `/new` starts a fresh conversation.
 `/help` lists all chat commands; `/quit` stops.
 
 ## Tests
 
-821 automated checks, no API key needed:
+897 automated checks, no API key needed:
 `python src/test_scheduler.py` (and `test_controller`, `test_database`,
 `test_agent`, `test_telegram`, `test_cli`, `test_solar`).
 
