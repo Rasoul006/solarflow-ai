@@ -59,6 +59,18 @@ def main() -> None:
     check("second call came from cache", second.source == "cache", second.source)
     check("cached values match the first call", second == curve, "cache differs")
 
+    # One request fills the whole forecast range, so other dates come from the cache.
+    from datetime import timedelta
+    if date_str == datetime.now().strftime("%Y-%m-%d"):
+        tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+        check("one request cached the next days too", get_solar_curve(tomorrow).source == "cache")
+
+    # Beyond the 16-day forecast range no request is made.
+    far = (datetime.now() + timedelta(days=40)).strftime("%Y-%m-%d")
+    with patch("solar.requests.get", side_effect=AssertionError("no request expected")):
+        beyond = get_solar_curve(far, force_refresh=True)
+    check("a date beyond the forecast range makes no request", beyond.source == "fallback", beyond.source)
+
     print()
     print(f"{'time':<22}{'solar_kw'}")
     for item in curve:

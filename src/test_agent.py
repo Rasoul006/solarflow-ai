@@ -991,9 +991,138 @@ def main() -> None:
         check("the low meter raises grid use for the plan", low["change"]["grid_kwh"] > 0, low["change"])
         check("a cheaper replan moves work away from the cloudy day", "replan" in low and low["replan"]["saved_vs_current"]["cost_jod"] > 0, low)
 
-        alerts = agent.monitor_approved_plans(make_context(get_json=meter_stub(4.0)), set())
+        high = run_tool("check_plan_forecast", {"plan_id": plan_m}, make_context(get_json=meter_stub(70.0)))
+        check("a meter far above the forecast is significant", high.get("significant") is True and high["meter"]["direction"] == "above", high)
+        check("more sun lowers the plan's grid use", high["change"]["grid_kwh"] <= 0 and high["change"]["solar_kwh"] >= 0, high["change"])
+        check("the extra sun is capped at the array's output", high["meter"]["ratio"] <= agent.METER_MAX_RATIO, high["meter"])
+
+        seen: set[str] = set()
+        alerts = agent.monitor_approved_plans(make_context(get_json=meter_stub(4.0)), seen)
         check("the monitor alerts on the meter", len(alerts) == 1 and "Solar below forecast" in alerts[0]["message"] and "Factory meter 4.0 kW" in alerts[0]["message"], alerts)
         check("the monitor proposes the replan for approval", alerts[0]["proposed_plan_id"] and database.get_plan_record(alerts[0]["proposed_plan_id"])["status"] == "pending_approval", alerts)
+        again = agent.monitor_approved_plans(make_context(get_json=meter_stub(4.0)), seen)
+        check("the same low reading is reported once", again == [], again)
+        sunny = agent.monitor_approved_plans(make_context(get_json=meter_stub(70.0)), seen)
+        check("a later reading above the forecast is reported too", len(sunny) == 1 and "Solar above forecast" in sunny[0]["message"], sunny)
+
+    # 20. After a controller reset, approved plans it no longer knows are
+    #     closed and their orders can be planned again.
+    with temp_db():
+        database.save_order("ORD-K", 100, "2026-12-17T17:00", 1)
+        database.save_order("ORD-L", 100, "2026-12-17T17:00", 1)
+        context = make_context()
+        run_tool("run_scheduler", {}, context)
+        kept = run_tool("propose_plan", {}, context)["plan_id"]
+        database.set_plan_status(kept, "scheduled", approval_id="APR-k")
+        for oid in ("ORD-K", "ORD-L"):
+            database.update_order_status(oid, "planned")
+
+        def approvals_stub(known: bool):
+            def get_json(url: str, timeout: float = 10.0) -> dict:
+                if "/approvals?plan_id=" in url:
+                    plan = url.split("plan_id=")[1]
+                    return {"approvals": [{"approval_id": "APR-k", "plan_id": plan}] if known else []}
+                return stub_get_json(url, timeout)
+            return get_json
+
+        check("a plan the controller knows stays", agent.reconcile_with_controller(make_context(get_json=approvals_stub(True))) == [])
+        check("its orders stay planned", database.get_order("ORD-K")["status"] == "planned")
+        closed = agent.reconcile_with_controller(make_context(get_json=approvals_stub(False)))
+        check("a plan lost in a reset is closed", closed == [kept] and database.get_plan_record(kept)["status"] == "failed", closed)
+        check("its orders are active again", all(database.get_order(o)["status"] == "active" for o in ("ORD-K", "ORD-L")))
+        check("an unreachable controller changes nothing", agent.reconcile_with_controller(make_context()) == [])
+
+    # 21. A simulated weather event (from-to range, % of forecast) counts like
+    #     a forecast update: new plans, the plan check, and the monitor.
+    with temp_db():
+        database.save_order("ORD-W", 300, "2026-12-18T17:00", 1)
+        events: list[dict] = []
+
+        def weather_stub(meter_kw: float | None = None):
+            def get_json(url: str, timeout: float = 10.0) -> dict:
+                if url.endswith("/clock"):
+                    return {"clock": "2026-12-16T10:00"}
+                if url.endswith("/weather/events"):
+                    return {"events": list(events)}
+                if url.endswith("/meter"):
+                    return {"load_kw": 20, "solar_kw": meter_kw, "grid_kw": 0}
+                if url.endswith("/schedule"):
+                    return {
+                        "clock": "2026-12-16T10:00",
+                        "machines": [{"id": "ALL", "status": "scheduled", "current": None, "queue": queue_w}],
+                    }
+                return stub_get_json(url, timeout)
+            return get_json
+
+        queue_w: list[dict] = []
+        context = make_context(get_json=weather_stub())
+        plain = run_tool("run_scheduler", {}, context)
+        check("without events a plan has no weather note", "weather_note" not in plain, plain.get("weather_note"))
+        plan_w = run_tool("propose_plan", {}, context)["plan_id"]
+        stored_w = database.get_plan(plan_w)
+        database.set_plan_status(plan_w, "scheduled", approval_id="APR-w")
+        database.update_order_status("ORD-W", "planned")
+        queue_w.extend(dict(job, plan_id=plan_w, started=False) for job in stored_w["jobs"])
+
+        events.append({"id": "EV-1", "start": "2026-12-16T00:00", "end": "2026-12-17T00:00", "percent": 10.0})
+        forecast = run_tool("get_solar_forecast", {"date": "2026-12-16"}, make_context(get_json=weather_stub()))
+        noon = next(h for h in forecast["hours"] if h["time"] == "2026-12-16T12:00")
+        check("the forecast tool applies the event and keeps the real value",
+              noon["solar_kw"] == 4.0 and noon["forecast_kw"] == 40.0 and noon["weather_event"] == "EV-1", noon)
+        check("the forecast tool explains the event", "weather_note" in forecast, forecast)
+        other_day = run_tool("get_solar_forecast", {"date": "2026-12-17"}, make_context(get_json=weather_stub()))
+        check("a day outside the event is unchanged", "weather_note" not in other_day
+              and all("forecast_kw" not in h for h in other_day["hours"]), other_day.get("weather_note"))
+
+        # The meter follows the event (4 kW = 10% of 40 kW), so only the
+        # forecast change counts, not the meter a second time.
+        cloudy = run_tool("check_plan_forecast", {"plan_id": plan_w}, make_context(get_json=weather_stub(4.0)))
+        check("a cloudy-day event is significant", cloudy.get("significant") is True, cloudy)
+        check("the meter that follows the event is not counted twice", cloudy["meter"]["significant"] is False, cloudy["meter"])
+        check("the check names the weather event", cloudy.get("weather_events", [{}])[0].get("id") == "EV-1"
+              and "weather update" in cloudy.get("weather_note", ""), cloudy)
+        check("the cloudy event raises the plan's grid use", cloudy["change"]["grid_kwh"] > 0, cloudy["change"])
+        check("a cheaper replan moves work away from the cloudy day",
+              "replan" in cloudy and cloudy["replan"]["saved_vs_current"]["cost_jod"] > 0, cloudy)
+
+        seen_w: set[str] = set()
+        alerts = agent.monitor_approved_plans(make_context(get_json=weather_stub(4.0)), seen_w)
+        check("the monitor reports the weather event", len(alerts) == 1
+              and "Weather change" in alerts[0]["message"] and "EV-1" in alerts[0]["message"], alerts)
+        check("the same event is reported once", agent.monitor_approved_plans(make_context(get_json=weather_stub(4.0)), seen_w) == [])
+        events[0] = dict(events[0], percent=5.0)
+        check("a changed event is reported again",
+              len(agent.monitor_approved_plans(make_context(get_json=weather_stub(2.0)), seen_w)) == 1)
+
+        # A new plan made during the event includes it and says so.
+        database.update_order_status("ORD-W", "active")
+        event_plan = run_tool("run_scheduler", {}, make_context(get_json=weather_stub()))
+        check("a plan made during an event carries the weather note",
+              "Weather update included" in event_plan.get("weather_note", "") and event_plan["weather_events"][0]["id"] == "EV-1",
+              event_plan.get("weather_note"))
+        import approval as approval_module
+        card = approval_module.format_plan_card("PLAN-test", event_plan)
+        check("the approval card shows the weather event", "🌦" in card and "EV-1" in card, card)
+        check("the event plan avoids the cloudy day", not any(j["start_at"].startswith("2026-12-16") for j in event_plan["jobs"])
+              or event_plan["totals"]["solar_kwh"] >= plain["totals"]["solar_kwh"] * 0.5, event_plan["jobs"])
+
+    # 22. Small change in kWh but a real cost change still counts, and a
+    #     plan that stays explains why.
+    check("the cost threshold is 0.5 JOD", agent.SIGNIFICANT_COST_JOD == 0.5)
+    keep = {"cost_jod": 3.0}
+    base_replan = {"infeasible": [], "totals": {"cost_jod": 3.2, "late": 0}}
+    check("no cheaper hours is explained",
+          "no cheaper hours" in agent._no_replan_reason(base_replan, keep, 0, {"cost_jod": 0.8}))
+    check("extra sun already used is explained",
+          "already uses the extra solar" in agent._no_replan_reason(base_replan, keep, 0, {"cost_jod": -0.9}))
+    check("more late orders is explained",
+          "1 more order(s) late" in agent._no_replan_reason(
+              {"infeasible": [], "totals": {"cost_jod": 2.0, "late": 1}}, keep, 0, {"cost_jod": 0.8}))
+    check("orders left out is explained",
+          "ORD-Z left out" in agent._no_replan_reason(
+              {"infeasible": [{"order_id": "ORD-Z", "reason": "x"}], "totals": {"cost_jod": 2.0, "late": 0}},
+              keep, 0, {"cost_jod": 0.8}))
+    check("no events when the controller has none or is unreachable", agent._weather_events(make_context()) == [])
 
     # 11. Unknown tools and forbidden tools never execute.
     unknown = run_tool("approve", {"approval_id": "APR-X"}, make_context())

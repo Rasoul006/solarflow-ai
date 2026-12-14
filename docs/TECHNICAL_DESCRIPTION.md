@@ -30,8 +30,8 @@ Manager ─► Telegram bot ─► LLM agent (Claude, tool calling, 15 tools)
    │            └─ POST /schedule    + approval + exact plan
    │                      ▼
    │      Simulated controller ─► queue ─► /tick ─► command log
-   └── monitor: re-checks approved plans against the latest forecast and the
-       factory's solar meter (hourly)
+   └── monitor: re-checks approved plans against the latest forecast, weather
+       updates (hours or days), and the factory's solar meter (hourly)
 ```
 
 | Tool | Role |
@@ -91,7 +91,7 @@ medium-industry tariff:
 | Alternative: two machines | 306.40 | 18.608 | 140.49 | 8/8 |
 
 Same orders, forecast, and accounting in every row; the saving comes only from
-when and where jobs run. 773 automated checks pass (`src/test_*.py`).
+when and where jobs run. 821 automated checks pass (`src/test_*.py`).
 
 ## 6. Estimated monthly operating cost
 
@@ -117,6 +117,6 @@ with command log, hourly monitoring and re-plan, monthly CSV + PDF report.
 
 **Not done:** the factory and orders are synthetic; the PV model is a single
 linear conversion; the "actual" solar in monitoring is the simulated factory
-meter (set from the forecast or by hand on the dashboard), not a real PV meter; CP-SAT stops at a time limit (best found, not a proven optimum);
+meter (set from the forecast, a simulated multi-hour weather event, or by hand on the dashboard), not a real PV meter; CP-SAT stops at a time limit (best found, not a proven optimum);
 the controller keeps state in memory; no battery or grid export; no real
 equipment is connected.

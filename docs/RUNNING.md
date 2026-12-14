@@ -71,10 +71,25 @@ or cancelled through a replacement plan: its unstarted jobs are withdrawn and
 the order changes only after the manager approves; started jobs still finish. With `MANAGER_USER_ID` set, the bot re-checks
 approved plans on its own every `MONITOR_MINUTES` (real minutes, not simulated
 time). Each check compares the latest forecast and the factory's solar meter for
-the current simulated hour: a meter at least 30% and 5 kW below the forecast
-counts as a significant change. To try it, move the clock to daylight on the
-dashboard, then lower the solar slider (it stays a manual value until the
-dashboard is reloaded or reset).
+the current simulated hour: a meter at least 30% and 5 kW below or above the
+forecast counts as a significant change. A change of at least 10% of the
+plan's solar (and 5 kWh), or 0.5 JOD in cost, also counts.
+
+To try it, use **Simulated weather event** on the dashboard: pick a from and to
+time (hours or days) and a solar percentage, for example 20% for two cloudy
+days or 150% for clear skies, and press Apply. The agent treats the event like
+a forecast update: new plans include it (the approval card says so), the check
+of approved plans uses it, and the solar meter follows it. A replacement plan
+is offered only if it is cheaper without more late orders; otherwise the reply
+says why. Clear all (or Reset) removes the events. The solar slider still sets
+a one-hour manual meter value; it stays until the dashboard is reloaded or
+reset.
+
+```bash
+curl -X POST http://127.0.0.1:5000/weather/events -H "Content-Type: application/json" -d "{\"start\":\"2026-12-15T08:00\",\"end\":\"2026-12-17T18:00\",\"percent\":20}"
+curl http://127.0.0.1:5000/weather/events
+curl -X DELETE http://127.0.0.1:5000/weather/events
+```
 
 ## Approval boundary check
 
@@ -135,4 +150,5 @@ run); `python src/fetch_weather.py` (stores 30 days of hourly weather in
 | All orders look late | Seed date and controller clock differ; rerun the seed and reset commands |
 | Dashboard solar is zero | `POST /solar/sync`; check internet. Without a forecast the system uses zero solar and says so |
 | `UnicodeEncodeError` on Windows | PowerShell: `$env:PYTHONIOENCODING="utf-8"` |
+| After **Reset** on the dashboard, plans look lost | Expected: the controller forgets its queue. On the next message or check the bot closes those plans and makes their orders active again, so you can plan anew |
 | No internet during the demo | The last forecast is cached in `data/`; the plan card warns about any date with no forecast |

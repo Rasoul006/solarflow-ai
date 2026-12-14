@@ -94,7 +94,24 @@ STATE = {
     # out: QUEUE, START, FINISH, CANCEL. This is the "program that records
     # operating commands" of the proposal; no real machine is driven.
     "commands": [],
+    # Simulated weather events from the dashboard: from-to ranges in which
+    # the solar forecast is scaled to a percentage (cloudy days, clear
+    # days). The agent reads them through GET /weather/events and uses them
+    # like a forecast update; the PV meter follows them on /solar/sync.
+    "weather_events": [],
 }
+
+MAX_EVENT_PERCENT = 300.0
+MAX_EVENTS = 20
+
+
+def event_percent(hour: str) -> float | None:
+    """The solar percentage of the newest weather event covering ``hour``."""
+    percent = None
+    for event in STATE["weather_events"]:
+        if event["start"] <= hour < event["end"]:
+            percent = event["percent"]
+    return percent
 
 
 def log_command(command: str, job: dict, **extra) -> None:
@@ -362,6 +379,9 @@ def index():
                 "POST /clock",
                 "POST /solar",
                 "POST /solar/sync",
+                "GET /weather/events",
+                "POST /weather/events",
+                "DELETE /weather/events[/<id>]",
                 "POST /approve/<approval_id>",
                 "POST /schedule",
                 "POST /machines/<id>/start",
@@ -398,7 +418,12 @@ def get_clock():
 
 @app.get("/approvals")
 def get_approvals():
-    """The approvals registered by the manager, newest last."""
+    """The approvals registered by the manager, newest last.
+
+    ``?plan_id=PLAN-…`` returns every approval for that plan (none after a
+    reset), so the bot can tell whether the controller still knows a plan.
+    """
+    wanted = request.args.get("plan_id")
     items = [
         {
             "approval_id": approval_id,
@@ -407,8 +432,9 @@ def get_approvals():
             "used": bool(info["used"]),
         }
         for approval_id, info in STATE["approvals"].items()
+        if wanted is None or info["plan_id"] == wanted
     ]
-    return jsonify({"approvals": items[-10:]})
+    return jsonify({"approvals": items if wanted is not None else items[-10:]})
 
 
 @app.get("/history")
@@ -506,15 +532,74 @@ def sync_solar():
     if match is None:
         return jsonify({"error": f"no forecast entry for {hour}"}), 404
 
-    STATE["solar_kw"] = match["solar_kw"]
+    solar_kw = float(match["solar_kw"])
+    percent = event_percent(hour)
+    if percent is not None:
+        max_kw = float(solar_config["peak_kw"]) * float(solar_config["loss_factor"])
+        solar_kw = round(min(solar_kw * percent / 100.0, max_kw), 3)
+    STATE["solar_kw"] = solar_kw
     return jsonify(
         {
             "clock": iso(clock),
-            "solar_kw": match["solar_kw"],
+            "solar_kw": solar_kw,
+            "forecast_solar_kw": match["solar_kw"],
+            "weather_event_percent": percent,
             "source": curve.source,
             "meter": meter(),
         }
     )
+
+
+@app.get("/weather/events")
+def get_weather_events():
+    """The simulated weather events, oldest first."""
+    return jsonify({"events": STATE["weather_events"]})
+
+
+@app.post("/weather/events")
+def add_weather_event():
+    """Add a simulated weather event: solar at ``percent`` of the forecast.
+
+    Body: ``{"start": "2026-12-15T08:00", "end": "2026-12-17T18:00",
+    "percent": 30}``. Hours from start up to (not including) end are
+    affected; a newer event wins where two overlap. Demo operator only.
+    """
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data.get("start"), str) or not isinstance(data.get("end"), str):
+        raise RequestError("start and end are required, for example 2026-12-15T08:00")
+    start = parse_clock(data.get("start")).replace(minute=0, second=0, microsecond=0)
+    end = parse_clock(data.get("end")).replace(minute=0, second=0, microsecond=0)
+    if end <= start:
+        raise RequestError("end must be after start")
+    try:
+        percent = float(data["percent"])
+    except (KeyError, TypeError, ValueError):
+        raise RequestError("percent is required and must be a number")
+    if not 0 <= percent <= MAX_EVENT_PERCENT:
+        raise RequestError(f"percent must be between 0 and {MAX_EVENT_PERCENT:g}")
+    if len(STATE["weather_events"]) >= MAX_EVENTS:
+        raise RequestError(f"at most {MAX_EVENTS} events; clear some first")
+    number = max((int(e["id"].split("-")[1]) for e in STATE["weather_events"]), default=0) + 1
+    event = {"id": f"EV-{number}", "start": iso(start), "end": iso(end), "percent": round(percent, 1)}
+    STATE["weather_events"].append(event)
+    return jsonify({"event": event, "events": STATE["weather_events"]}), 201
+
+
+@app.delete("/weather/events")
+def clear_weather_events():
+    """Remove every simulated weather event."""
+    STATE["weather_events"].clear()
+    return jsonify({"events": []})
+
+
+@app.delete("/weather/events/<event_id>")
+def delete_weather_event(event_id):
+    """Remove one simulated weather event."""
+    before = len(STATE["weather_events"])
+    STATE["weather_events"][:] = [e for e in STATE["weather_events"] if e["id"] != event_id]
+    if len(STATE["weather_events"]) == before:
+        raise RequestError(f"unknown event {event_id}", 404)
+    return jsonify({"events": STATE["weather_events"]})
 
 
 @app.post("/approve/<approval_id>")
@@ -774,6 +859,7 @@ def reset():
     STATE["approvals"].clear()
     STATE["history"].clear()
     STATE["commands"].clear()
+    STATE["weather_events"].clear()
     for machine in MACHINES.values():
         machine.update(
             {

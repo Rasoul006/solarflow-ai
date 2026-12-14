@@ -97,6 +97,15 @@
   .control input[type="range"] { width: 100%; accent-color: var(--green); cursor: pointer; }
   .control input[type="range"]:disabled { cursor: not-allowed; opacity: .5; }
   .control-note { color: var(--muted); font-size: .75rem; margin-top: 4px; }
+  .weather { margin-top: 18px; padding-top: 14px; border-top: 1px dashed var(--line); }
+  .weather-row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; margin-top: 8px; }
+  .weather-row label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: .75rem; }
+  .weather-row input { background: #0b1220; color: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font: inherit; font-size: .82rem; color-scheme: dark; }
+  .weather-row input[type="number"] { width: 90px; }
+  .event-list { list-style: none; margin: 10px 0 0; padding: 0; font-size: .82rem; }
+  .event-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 5px 0; border-bottom: 1px dashed rgba(34,48,74,.8); }
+  .event-list li:last-child { border-bottom: 0; }
+  .event-list button { padding: 4px 8px; font-size: .75rem; }
   .control-message { color: var(--amber); font-size: .8rem; min-height: 1em; margin-top: 8px; }
   @media (max-width: 820px) {
     .control-grid { grid-template-columns: 1fr; }
@@ -180,6 +189,18 @@
         <div class="control-note">Moves forward only; machines produce through every hour. Reset returns to the start shown above.</div>
       </div>
     </div>
+    <div class="weather">
+      <div class="control-top"><span>Simulated weather event (hours or days)</span><span class="control-value" id="eventCount">none</span></div>
+      <div class="control-note">Scales the solar forecast between two times, e.g. 30% for two cloudy days or 150% for clear skies. The agent treats it like a forecast update for new plans and approved plans; the solar meter follows it.</div>
+      <div class="weather-row">
+        <label>From<input id="eventStart" type="datetime-local" step="3600" aria-label="Weather event start"></label>
+        <label>To<input id="eventEnd" type="datetime-local" step="3600" aria-label="Weather event end"></label>
+        <label>Solar % of forecast<input id="eventPercent" type="number" min="0" max="300" step="5" value="30" aria-label="Solar percentage of the forecast"></label>
+        <button id="eventApply" type="button">Apply event</button>
+        <button id="eventClear" type="button" class="ghost">Clear all</button>
+      </div>
+      <ul class="event-list" id="eventList"></ul>
+    </div>
     <div class="control-message" id="controlMessage"></div>
   </section>
 
@@ -246,6 +267,8 @@
     $("resetBtn").disabled = !enabled;
     $("gotoInput").disabled = !enabled;
     $("gotoBtn").disabled = !enabled;
+    $("eventApply").disabled = !enabled;
+    $("eventClear").disabled = !enabled;
   }
 
   function hourOf(value) {
@@ -268,6 +291,53 @@
     });
     if (!response.ok) throw new Error(`${url} returned ${response.status}`);
     return response.json();
+  }
+
+  async function sendJSON(method, url, body) {
+    const response = await fetch(url, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store",
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `${url} returned ${response.status}`);
+    return data;
+  }
+
+  function addHours(value, hours) {
+    const d = new Date(value);
+    d.setHours(d.getHours() + hours);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:00`;
+  }
+
+  function renderEvents(events) {
+    const list = $("eventList");
+    setText("eventCount", events.length ? `${events.length} active` : "none");
+    list.innerHTML = "";
+    for (const event of events) {
+      const li = document.createElement("li");
+      const text = document.createElement("span");
+      text.textContent = `${event.id}: solar ${event.percent}% · ${fmtClock(event.start)} → ${fmtClock(event.end)}`;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "ghost";
+      remove.textContent = "Remove";
+      remove.addEventListener("click", async () => {
+        try {
+          await sendJSON("DELETE", `/weather/events/${encodeURIComponent(event.id)}`);
+          await syncSolar();
+          setMessage(`Removed ${event.id}.`);
+        } catch (error) {
+          setMessage(`Could not remove the event: ${error.message}`);
+        } finally {
+          refresh();
+        }
+      });
+      li.append(text, remove);
+      list.append(li);
+    }
   }
 
   function renderMachines(machines) {
@@ -351,7 +421,11 @@
       const response = await fetch("/solar/sync", { method: "POST", cache: "no-store" });
       if (!response.ok) throw new Error(`/solar/sync returned ${response.status}`);
       const data = await response.json();
-      setText("solarSub", solarSourceLabels[data.source] || "forecast");
+      const label = solarSourceLabels[data.source] || "forecast";
+      setText(
+        "solarSub",
+        data.weather_event_percent == null ? label : `${label} × ${data.weather_event_percent}% (weather event)`
+      );
       return data;
     } catch (error) {
       console.warn("Solar sync failed", error);
@@ -448,6 +522,17 @@
         text.textContent = "IDLE";
       }
 
+      try {
+        renderEvents((await getJSON("/weather/events")).events || []);
+      } catch (error) {
+        console.warn("Weather events unavailable", error);
+      }
+
+      const startInput = $("eventStart");
+      const endInput = $("eventEnd");
+      if (!startInput.value && document.activeElement !== startInput) startInput.value = clock.clock;
+      if (!endInput.value && document.activeElement !== endInput) endInput.value = addHours(clock.clock, 48);
+
       $("offline").classList.remove("show");
       setText("updated", new Date().toLocaleTimeString());
     } catch (error) {
@@ -543,6 +628,38 @@
       setMessage(`Advanced ${delta} hour${delta > 1 ? "s" : ""}.`);
     } catch (error) {
       setMessage("Could not advance time. Is the controller running?");
+    } finally {
+      refresh();
+    }
+  });
+
+  $("eventApply").addEventListener("click", async () => {
+    const start = $("eventStart").value;
+    const end = $("eventEnd").value;
+    const percent = Number($("eventPercent").value);
+    if (!start || !end || end <= start) {
+      setMessage("Choose a start and a later end for the weather event.");
+      return;
+    }
+    try {
+      const result = await sendJSON("POST", "/weather/events", { start, end, percent });
+      manualSolar = false;  // The meter follows the forecast and the event again.
+      await syncSolar();
+      setMessage(`${result.event.id}: solar at ${percent}% of the forecast from ${fmtClock(result.event.start)} to ${fmtClock(result.event.end)}.`);
+    } catch (error) {
+      setMessage(`Could not add the event: ${error.message}`);
+    } finally {
+      refresh();
+    }
+  });
+
+  $("eventClear").addEventListener("click", async () => {
+    try {
+      await sendJSON("DELETE", "/weather/events");
+      await syncSolar();
+      setMessage("Weather events cleared; solar follows the real forecast.");
+    } catch (error) {
+      setMessage(`Could not clear the events: ${error.message}`);
     } finally {
       refresh();
     }

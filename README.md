@@ -87,9 +87,9 @@ English or Arabic:
   machines, priority first, extended shift, deliver late) and recommends one
 - `Does the approved plan still hold with the latest forecast?`: re-checks an
   approved plan against the latest forecast and the factory's solar meter, and
-  offers a replacement if a cheaper one exists. To try a cloudy hour: move the
-  clock to daytime on the dashboard, lower the solar slider, then ask again
-  (or wait for the automatic check in Telegram)
+  offers a replacement if a cheaper one exists. To try it: on the dashboard add
+  a simulated weather event (for example solar at 20% for the next two days),
+  then ask again (or wait for the automatic check in Telegram)
 - `Give me the monthly report`: writes `reports/monthly-*.csv` and `.pdf`
 - An off-topic question: the agent politely declines
 
@@ -97,7 +97,7 @@ English or Arabic:
 
 ## Tests
 
-773 automated checks, no API key needed:
+821 automated checks, no API key needed:
 `python src/test_scheduler.py` (and `test_controller`, `test_database`,
 `test_agent`, `test_telegram`, `test_cli`, `test_solar`).
 

@@ -140,6 +140,10 @@ def format_plan_card(plan_id: str, plan: dict) -> str:
         lines.append("")
         lines.append(f"⚠️ {plan['solar_warning']}")
 
+    if plan.get("weather_note"):
+        lines.append("")
+        lines.append(f"🌦 {plan['weather_note']}")
+
     infeasible = plan.get("infeasible", [])
     if infeasible:
         lines.append("")

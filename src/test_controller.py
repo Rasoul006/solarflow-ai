@@ -116,6 +116,12 @@ def main():
             for item in client.get("/approvals").get_json()["approvals"]
         ),
     )
+    by_plan = client.get("/approvals?plan_id=PLAN-0000000a").get_json()["approvals"]
+    check("approvals can be filtered by plan", [i["approval_id"] for i in by_plan] == ["APR-OK"], by_plan)
+    check(
+        "an unknown plan has no approvals",
+        client.get("/approvals?plan_id=PLAN-unknown").get_json()["approvals"] == [],
+    )
 
     # 3. Scheduling needs an approval and the matching plan ID.
     response = schedule("APR-MISSING", {"plan_id": "PLAN-0000000a", "jobs": []})
@@ -516,6 +522,61 @@ def main():
     check("an overlap without a replacement is still 400", response.status_code == 400, response.text)
     check("reset clears the command log", client.post("/reset").status_code == 200
           and client.get("/commands").get_json()["total"] == 0)
+
+    # 23. Simulated weather events: a from-to range scales the solar forecast.
+    import controller as controller_module
+    from solar import SolarCurve
+
+    def fake_curve(date_str, peak_kw=80.0, loss_factor=0.8, force_refresh=False):
+        curve = SolarCurve(
+            [{"time": f"{date_str}T{h:02d}:00", "solar_kw": 40.0 if 8 <= h < 16 else 0.0} for h in range(24)]
+        )
+        curve.source = "test"
+        return curve
+
+    real_curve = controller_module.get_solar_curve
+    controller_module.get_solar_curve = fake_curve
+    try:
+        client.post("/reset", json={"clock": "2026-12-16T10:00"})
+        check("no weather events at first", client.get("/weather/events").get_json()["events"] == [])
+        for body, label in [
+            ({"start": "2026-12-16T10:00", "end": "2026-12-16T09:00", "percent": 30}, "end before start"),
+            ({"start": "2026-12-16T10:00", "end": "2026-12-17T10:00", "percent": -5}, "a negative percent"),
+            ({"start": "2026-12-16T10:00", "end": "2026-12-17T10:00", "percent": 500}, "a percent over 300"),
+            ({"end": "2026-12-17T10:00", "percent": 30}, "a missing start"),
+            ({"start": "2026-12-16T10:00", "end": "2026-12-17T10:00"}, "a missing percent"),
+        ]:
+            response = client.post("/weather/events", json=body)
+            check(f"a weather event with {label} is 400", response.status_code == 400, response.text)
+        response = client.post(
+            "/weather/events", json={"start": "2026-12-16T08:00", "end": "2026-12-18T00:00", "percent": 25}
+        )
+        check("a valid weather event is 201", response.status_code == 201, response.text)
+        event = response.get_json()["event"]
+        check("the event has an id and the range", event == {
+            "id": "EV-1", "start": "2026-12-16T08:00", "end": "2026-12-18T00:00", "percent": 25.0,
+        }, event)
+        synced = client.post("/solar/sync").get_json()
+        check("the PV meter follows the event", synced["solar_kw"] == 10.0
+              and synced["forecast_solar_kw"] == 40.0 and synced["weather_event_percent"] == 25.0, synced)
+        client.post("/weather/events", json={"start": "2026-12-16T10:00", "end": "2026-12-16T11:00", "percent": 300})
+        synced = client.post("/solar/sync").get_json()
+        check("the newest overlapping event wins, capped at the PV array", synced["solar_kw"] == 64.0, synced)
+        response = client.delete("/weather/events/EV-2")
+        check("one event can be removed", [e["id"] for e in response.get_json()["events"]] == ["EV-1"], response.text)
+        check("removing an unknown event is 404", client.delete("/weather/events/EV-9").status_code == 404)
+        client.post("/tick", json={"hours": 14})  # 2026-12-17T00:00, still inside EV-1 but night
+        client.post("/reset", json={"clock": "2026-12-18T10:00"})
+        check("reset clears the weather events", client.get("/weather/events").get_json()["events"] == [])
+        client.post("/weather/events", json={"start": "2026-12-18T08:00", "end": "2026-12-18T12:00", "percent": 50})
+        client.delete("/weather/events")
+        check("clear all removes every event", client.get("/weather/events").get_json()["events"] == [])
+        synced = client.post("/solar/sync").get_json()
+        check("without an event the meter is the forecast", synced["solar_kw"] == 40.0
+              and synced["weather_event_percent"] is None, synced)
+    finally:
+        controller_module.get_solar_curve = real_curve
+        client.post("/reset", json={"clock": "now"})
 
     print("\nAll controller tests passed.")
 
