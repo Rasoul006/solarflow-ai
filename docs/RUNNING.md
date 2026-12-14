@@ -69,31 +69,62 @@ curl http://127.0.0.1:5000/commands
 An order that is not yet queued changes at once, and a plan made before the
 change can no longer be approved. An order that is already queued is changed
 or cancelled through a replacement plan: its unstarted jobs are withdrawn and
-the order changes only after the manager approves; started jobs still finish. With `MANAGER_USER_ID` set, the bot re-checks
-approved plans on its own every `MONITOR_MINUTES` (real minutes, not simulated
-time). Each check compares the latest forecast and the factory's solar meter for
-the current simulated hour: a meter at least 30% and 5 kW below or above the
-forecast counts as a significant change. A change of at least 10% of the
-plan's solar (and 5 kWh), or 0.5 JOD in cost, also counts.
+the order changes only after the manager approves; started jobs still finish.
+
+### Solar forecast decreases
+
+With `MANAGER_USER_ID` set, the bot watches the **latest approved plan** (older
+approved plans are ignored). A simulated weather event and a real Open-Meteo
+forecast change are handled the same way. The bot sends one notice only when
+all of these are true:
+
+1. an approved plan is queued, and some of its jobs have not started;
+2. for a weather event: the event covers at least one working hour that an
+   unstarted order could still use before its deadline;
+3. those same unstarted jobs, at their current hours, get at least 10% less
+   solar under the new forecast than under the forecast the plan was approved with.
+
+Anything else (more sun, a smaller drop, no approved plan, nothing left to
+start, a forecast that cannot be fetched) is silent. Each change is reported
+once, also after a restart; changes made while the bot was off are skipped.
+Weather events are checked within `CHANGE_POLL_SECONDS` (30 s), the real
+forecast every `MONITOR_MINUTES` (real minutes, not simulated time).
+
+The notice starts with "The solar forecast changed for approved plan PLAN-…"
+and compares three whole-plan rows, all computed in Python (cost, CO2, solar
+kWh, grid kWh, on time, late):
+
+- **Old plan**: the plan exactly as approved;
+- **If we stay on the current plan**: the same jobs under the new forecast;
+- **New plan**: the best replacement for the unstarted jobs. Plans are ranked by
+  fewest orders that cannot be scheduled, then fewest late orders weighted by
+  priority (P1 = 10, P2 = 3, P3 = 1), then late hours, grid kWh, cost, and CO2.
+  Deadlines never change. Delayed orders are listed as
+  `ORD-12 · P1 · deadline … · finishes … · 3h late`, and orders that cannot be
+  scheduled are listed separately.
+
+Work that already started keeps its original figures in every row. If the
+new plan is worse, the notice says that staying is better. The agent writes
+the wording in the manager's language and copies the numbers. If it fails or
+changes a number, a fixed Python text with the same rows is sent instead.
+
+The notice has no plan card and no buttons, and nothing is pending. Ask
+"propose it" to see the card. Within 30 minutes, and if the forecast has not
+changed, the card shows exactly the plan from the notice. Otherwise the plan is
+recomputed and the bot says what changed. The card is a **draft**: the plan
+record is created only when you press Approve. Approve checks the latest
+forecast first and then queues the plan. The old plan's unstarted jobs are
+withdrawn; started jobs always finish. Reject discards the draft and changes
+nothing.
 
 To try it, use **Simulated weather event** on the dashboard: pick a from and to
 time (hours or days) and a solar percentage, for example 20% for two cloudy
-days or 150% for clear skies, and press Apply. The agent treats the event like
-a forecast update: new plans include it (the approval card says so), the check
-of approved plans uses it, and the solar meter follows it. The bot reacts
-within `CHANGE_POLL_SECONDS` (30 s) without calling the AI model: it re-checks
-every approved plan and either proposes a replacement for approval or says
-the conditions changed but the plan stays, and why. After a Reset it says
-which plans were closed and how many orders need a new plan. A plan proposed
-before a weather change can no longer be approved, and a new proposal
-withdraws an older one for the same work.
-
-SolarFlow puts solar first: a replacement is offered if it is cheaper without
-more grid, or if it draws at least 1 kWh less from the grid for at most 5%
-more cost (at most 1 JOD), never with more late orders. Clear all (or Reset)
-removes the events. The solar slider still sets
-a one-hour manual meter value; it stays until the dashboard is reloaded or
-reset.
+days, and press Apply. The solar meter on the dashboard is read-only: it
+always follows the forecast and the weather events (there is no manual
+slider). New plans include the events (the approval card says so). After a
+Reset the bot says which plans were closed and how many orders need a new
+plan. Clear all (or Reset) removes the events. Order priorities are 1, 2, or 3
+only.
 
 ```bash
 curl -X POST http://127.0.0.1:5000/weather/events -H "Content-Type: application/json" -d "{\"start\":\"2026-12-15T08:00\",\"end\":\"2026-12-17T18:00\",\"percent\":20}"
@@ -128,6 +159,7 @@ python src/test_agent.py
 python src/test_telegram.py
 python src/test_cli.py
 python src/test_solar.py
+python src/test_forecast.py
 ```
 
 Other commands: `python src/agent.py "Plan all active orders."` (one live agent
@@ -141,13 +173,14 @@ run); `python src/fetch_weather.py` (stores 30 days of hourly weather in
 | `src/controller.py` | Simulated factory HTTP server; enforces approvals |
 | `src/scheduler.py` | Deterministic planner (greedy + OR-Tools CP-SAT) and baseline |
 | `src/agent.py` | LLM agent and its tools |
+| `src/forecast_watch.py` | Solar forecast decreases: detection, three-row comparison, drafts |
 | `src/approval.py` | Approval flow shared by the bot and the terminal chat |
 | `src/telegram_bot.py` | Telegram UI for the manager |
 | `src/cli.py` | One-command terminal demo with yes/no approval |
 | `src/database.py`, `src/seed.py` | SQLite orders, plans, events; demo seeding |
 | `src/solar.py`, `src/fetch_weather.py` | Open-Meteo forecast → PV power; 30-day weather file |
 | `src/reports.py` | PDF reports (plan and monthly) |
-| `src/static/dashboard.html` | Read-only factory dashboard |
+| `src/static/dashboard.html` | Factory dashboard (read-only solar meter, clock and weather-event controls) |
 | `data/` | Factory, tariff, 20 sample orders, 30-day weather |
 
 ## Troubleshooting

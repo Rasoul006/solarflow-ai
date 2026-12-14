@@ -76,8 +76,9 @@ def main() -> None:
             database.init_db()  # must be safe to call twice
             check("init_db creates the database file", db_path.exists(), db_path)
             check(
-                "all four tables exist",
-                table_names(db_path) == {"orders", "plans", "events", "chat_messages"},
+                "all tables exist",
+                table_names(db_path) == {"orders", "plans", "events", "chat_messages",
+                                         "plan_drafts", "forecast_notices"},
                 table_names(db_path),
             )
 

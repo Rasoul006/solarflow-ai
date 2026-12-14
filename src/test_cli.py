@@ -328,28 +328,25 @@ def run_checks() -> None:
         cli.run_chat(base, read=script.read, write=script.write, agent=never, http=FakeHttp())
         check("/commands lists logged commands", "QUEUE  M1 ORD-1 100u 11:00-13:00 (PLAN-x)" in script.text, script.text)
 
-    # 11. /monitor reports changes and asks before a replacement runs.
+    # 11. /monitor shows a comparison notice only: no card, no question.
     with temp_db():
-        database.save_order("ORD-1", 100, "2026-12-16T18:00", 1)
-        replacement = database.create_plan(dict(PLAN))
-        seen = []
+        report = {"plan_id": "PLAN-old"}
 
         def monitor(context, alerted):
-            seen.append(alerted)
-            return [{"plan_id": "PLAN-old", "message": "🌥 Forecast change for approved plan PLAN-old",
-                     "proposed_plan_id": replacement}]
+            return [{"kind": "forecast_notice", "plan_id": "PLAN-old", "report": report,
+                     "draft_id": "DRAFT-x", "message": "fallback", "proposed_plan_id": None}]
 
-        script = Script(["/monitor", "no", "/quit"])
+        script = Script(["/monitor", "/quit"])
         http = FakeHttp()
-        cli.run_chat(base, read=script.read, write=script.write, agent=never, http=http, monitor=monitor)
-        check("/monitor shows the forecast change", "Forecast change for approved plan PLAN-old" in script.text, script.text)
-        check("/monitor asks before the replacement runs", any(replacement in p for p in script.prompts), script.prompts)
-        check("a rejected replacement never calls the controller", http.calls == [] and status(replacement) == "rejected", http.calls)
+        cli.run_chat(base, read=script.read, write=script.write, agent=never, http=http, monitor=monitor,
+                     notice=lambda user, rep: "The solar forecast changed for approved plan PLAN-old.")
+        check("/monitor shows the forecast notice", "The solar forecast changed for approved plan PLAN-old" in script.text, script.text)
+        check("/monitor asks no approval question", not any("Approve" in p for p in script.prompts), script.prompts)
+        check("/monitor never calls the controller", http.calls == [], http.calls)
 
         script = Script(["/monitor", "/quit"])
         cli.run_chat(base, read=script.read, write=script.write, agent=never, http=FakeHttp(), monitor=lambda c, a: [])
         check("/monitor says when nothing changed", "No significant forecast change" in script.text, script.text)
-
 
 if __name__ == "__main__":
     # The whole run uses a temporary database, so no test can ever write to

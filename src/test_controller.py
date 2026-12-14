@@ -81,10 +81,21 @@ def main():
     )
     check(
         "dashboard has simulation controls",
-        b"Simulation controls" in response.data and b"solarSlider" in response.data
-        and b"gotoInput" in response.data,
+        b"Simulation controls" in response.data and b"gotoInput" in response.data
+        and b"eventApply" in response.data,
         response.status_code,
     )
+    page = response.data.decode("utf-8")
+    check(
+        "the manual solar slider is gone from the dashboard",
+        all(word not in page for word in ("solarSlider", "solarDragging", "manualSolar", "Manual override", '"/solar"')),
+    )
+    check(
+        "the read-only solar display and the forecast sync stay",
+        'id="solar"' in page and "/solar/sync" in page,
+    )
+    check("POST /solar no longer exists", client.post("/solar", json={"kw": 5}).status_code in (404, 405))
+    check("POST /solar is not listed", "POST /solar" not in client.get("/").get_json()["routes"])
 
     # 1. Without MANAGER_KEY the controller cannot enforce approval.
     os.environ.pop("MANAGER_KEY", None)
@@ -336,8 +347,11 @@ def main():
     )
     check("unknown machine gives 404", response.status_code == 404, response.text)
 
-    # 11. Meter maths: M1 draws 10 kW, solar is 6 kW, so grid is 4 kW.
-    client.post("/solar", json={"kw": 6})
+    # 11. Meter maths: M1 draws 10 kW, solar is 6 kW, so grid is 4 kW. The
+    #     meter is set only by /solar/sync in real use; the test sets the
+    #     simulated reading directly.
+    import controller as controller_state
+    controller_state.STATE["solar_kw"] = 6.0
     reading = client.get("/meter").get_json()
     check(
         "meter shows 10 / 6 / 4",
@@ -583,12 +597,12 @@ def main():
     client.post("/tick", json={"hours": 1})
     check("time passing is not a change", client.get(f"/changes?since={start}").get_json()["changes"] == [])
     client.post("/weather/events", json={"start": "2026-12-20T08:00", "end": "2026-12-21T08:00", "percent": 40})
-    client.post("/solar", json={"kw": 12})
+    client.post("/solar/sync")
     client.post("/reset")
     changes = client.get(f"/changes?since={start}").get_json()
-    check("weather, solar, and reset are logged in order",
-          [c["kind"] for c in changes["changes"]] == ["weather", "solar", "reset"]
-          and changes["revision"] == start + 3, changes)
+    check("weather and reset are logged in order; a meter sync is not a change",
+          [c["kind"] for c in changes["changes"]] == ["weather", "reset"]
+          and changes["revision"] == start + 2, changes)
     check("a change says what happened", "40% of forecast" in changes["changes"][0]["detail"], changes["changes"][0])
     check("since the latest revision there is nothing new",
           client.get(f"/changes?since={changes['revision']}").get_json()["changes"] == [])

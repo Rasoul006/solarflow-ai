@@ -35,7 +35,7 @@ SIMULATION_LABEL = "Simulation: synthetic factory, real solar forecast and tarif
 # Shown in the bot's welcome message and the terminal help, so both explain
 # priorities the same way the scheduler uses them.
 PRIORITY_GUIDE = (
-    "Order priorities (a lower number is more important):\n"
+    "Order priorities (only 1, 2, or 3; a lower number is more important):\n"
     "• 1 = urgent\n"
     "• 2 = normal\n"
     "• 3 = low, can wait\n"
@@ -45,7 +45,8 @@ PRIORITY_GUIDE = (
 )
 
 # One decision at a time, so a double click cannot approve a plan twice.
-DECISION_LOCK = threading.Lock()
+# Re-entrant: approving a draft creates its plan and then approves it.
+DECISION_LOCK = threading.RLock()
 
 
 def factory_url() -> str:
@@ -78,14 +79,14 @@ def hm(value: str) -> str:
     return value[5:].replace("T", " ") if isinstance(value, str) else str(value)
 
 
-def format_plan_card(plan_id: str, plan: dict) -> str:
+def format_plan_card(plan_id: str, plan: dict, title: str | None = None) -> str:
     """A short approval card. Every number is copied from the stored plan."""
     totals = plan.get("totals", {})
     jobs = plan.get("jobs", [])
     orders = plan.get("orders", [])
     machines = sorted({job["machine_id"] for job in jobs})
 
-    lines = [f"📋 Plan {plan_id}"]
+    lines = [title or f"📋 Plan {plan_id}"]
     if plan.get("option_description") and not plan.get("order_change"):
         lines.append(f"🔀 {plan['option_description']}")
     if plan.get("replaces_plan_id"):
@@ -160,6 +161,18 @@ def format_plan_card(plan_id: str, plan: dict) -> str:
     lines.append("")
     lines.append(SIMULATION_LABEL)
     return short("\n".join(lines))
+
+
+def format_draft_card(draft: dict) -> str:
+    """The card for a forecast-change draft. It has no plan ID yet."""
+    return format_plan_card(
+        draft["draft_id"],
+        draft["plan"],
+        title=(
+            f"📋 Proposed replacement (draft {draft['draft_id']}): no plan is "
+            "pending until you press Approve"
+        ),
+    )
 
 
 def plan_risks(plan: dict) -> list[str]:
@@ -415,3 +428,64 @@ def reject_plan(plan_id: str) -> str:
             return f"ℹ️ Plan {plan_id} is already {record['status']}. Nothing changed."
         database.set_plan_status(plan_id, "rejected")
     return f"❌ Plan {plan_id} rejected. No machines were started."
+
+
+def _draft_revision(draft: dict) -> str:
+    """The forecast revision now, on the draft's dates (the real check)."""
+    import forecast_watch  # Imported here: it pulls in the agent module.
+
+    return forecast_watch.current_revision(draft["report"]["forecast_dates"])
+
+
+def approve_draft(draft_id: str, http: Any = requests, revision: Any = None) -> str:
+    """Approve a forecast-change draft: only now does it become a plan.
+
+    1. The draft must still be open.
+    2. It is validated against the latest forecast: a new forecast revision
+       since the card was made expires it.
+    3. The pending plan record is created atomically from the draft.
+    4. The usual approval flow queues the exact stored plan, which withdraws
+       the old plan's unstarted jobs. Jobs that already started finish.
+
+    ``revision(draft)`` returns the current forecast revision; tests inject it.
+    """
+    with DECISION_LOCK:
+        draft = database.get_draft(draft_id)
+        if draft is None:
+            return f"⚠️ Draft {draft_id} was not found. Nothing was started."
+        if draft["status"] != "draft":
+            return f"ℹ️ Draft {draft_id} is already {draft['status']}. Nothing new was started."
+        try:
+            current = (revision or _draft_revision)(draft)
+        except Exception as error:
+            return (
+                f"⚠️ The latest forecast could not be checked ({type(error).__name__}), so "
+                f"draft {draft_id} was not approved. Nothing was started; try again."
+            )
+        if current != draft["forecast_revision"]:
+            database.set_draft_status(draft_id, "expired")
+            return (
+                f"⚠️ The solar forecast changed after draft {draft_id} was made, so it was "
+                "not approved. Nothing was started. Ask me to propose it again."
+            )
+        plan_id = f"PLAN-{uuid.uuid4().hex[:8]}"
+        try:
+            database.promote_draft(draft_id, plan_id)
+        except ValueError as error:
+            return f"⚠️ {error}. Nothing was started."
+        return approve_plan(plan_id, http=http)
+
+
+def reject_draft(draft_id: str) -> str:
+    """Discard a draft. The factory and the approved plan stay unchanged."""
+    with DECISION_LOCK:
+        draft = database.get_draft(draft_id)
+        if draft is None:
+            return f"⚠️ Draft {draft_id} was not found. Nothing changed."
+        if draft["status"] != "draft":
+            return f"ℹ️ Draft {draft_id} is already {draft['status']}. Nothing changed."
+        database.set_draft_status(draft_id, "rejected")
+    return (
+        f"❌ Draft {draft_id} discarded. Nothing changed in the factory; "
+        f"approved plan {draft['base_plan_id']} stays."
+    )

@@ -52,13 +52,17 @@ from agent import (  # No fallback: a missing agent must fail loudly.
 from approval import (  # Shared with the terminal chat (src/cli.py).
     PRIORITY_GUIDE,
     SIMULATION_LABEL,
+    approve_draft,
     approve_plan,
+    format_draft_card,
     format_plan_card,
     is_manager,
     plain_text,
+    reject_draft,
     reject_plan,
     short,
 )
+from forecast_watch import prime as prime_forecast_notices, write_notice
 
 load_dotenv()
 
@@ -133,13 +137,15 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
-def decision_keyboard(plan_id: str) -> InlineKeyboardMarkup:
-    # The approval ID does not exist yet; only the plan ID goes in the button.
+def decision_keyboard(plan_id: str, draft: bool = False) -> InlineKeyboardMarkup:
+    # The approval ID does not exist yet; only the plan (or draft) ID goes in
+    # the button. A draft becomes a plan only when Approve is pressed.
+    suffix = "_draft" if draft else ""
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("✅ Approve", callback_data=f"approve:{plan_id}"),
-                InlineKeyboardButton("❌ Reject", callback_data=f"reject:{plan_id}"),
+                InlineKeyboardButton("✅ Approve", callback_data=f"approve{suffix}:{plan_id}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"reject{suffix}:{plan_id}"),
             ]
         ]
     )
@@ -157,7 +163,7 @@ WELCOME_TEXT = (
     + SIMULATION_LABEL
 )
 
-# How often the bot looks for dashboard changes (weather, solar, reset).
+# How often the bot looks for dashboard changes (weather events, reset).
 # A cheap HTTP call; the AI model is not used for it.
 CHANGE_POLL_SECONDS = float(os.getenv("CHANGE_POLL_SECONDS", "30") or 0)
 
@@ -202,6 +208,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     reply = short(plain_text(result.get("reply") or "(no reply)"))
     await send_with_retry(lambda: update.message.reply_text(reply))
 
+    draft_id = result.get("pending_draft_id")
+    if draft_id:
+        draft = await asyncio.to_thread(database.get_draft, draft_id)
+        if draft is None:
+            await send_with_retry(
+                lambda: update.message.reply_text(f"⚠️ Draft {draft_id} could not be loaded. Nothing was scheduled.")
+            )
+            return
+        card = format_draft_card(draft)
+        await send_with_retry(
+            lambda: update.message.reply_text(card, reply_markup=decision_keyboard(draft_id, draft=True))
+        )
+        return
+
     plan_id = result.get("pending_plan_id")
     if not plan_id:
         return
@@ -230,7 +250,7 @@ async def handle_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         pass  # Only stops the button spinner; the decision still runs.
 
     action, _, plan_id = (query.data or "").partition(":")
-    if action not in ("approve", "reject") or not plan_id:
+    if action not in ("approve", "reject", "approve_draft", "reject_draft") or not plan_id:
         await send_with_retry(lambda: query.edit_message_text("⚠️ Unknown button. Nothing was started."))
         return
 
@@ -244,35 +264,40 @@ async def handle_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if action == "approve":
         outcome = await asyncio.to_thread(approve_plan, plan_id)
-    else:
+    elif action == "reject":
         outcome = await asyncio.to_thread(reject_plan, plan_id)
+    elif action == "approve_draft":
+        outcome = await asyncio.to_thread(approve_draft, plan_id)
+    else:
+        outcome = await asyncio.to_thread(reject_draft, plan_id)
     await send_with_retry(lambda: query.edit_message_text(outcome))
 
 
 async def run_monitor_once(bot, chat_id: int, alerted: set[str]) -> int:
-    """Check approved plans once and message the manager about real changes.
+    """Check the latest approved plan once against the real forecast.
 
-    Returns how many alerts were sent. A proposed replacement comes with
-    Approve and Reject buttons; nothing changes until the manager decides.
+    Returns how many alerts were sent. A qualifying solar drop sends one
+    comparison notice, never a plan card: nothing is proposed or changed.
     """
     alerts = await asyncio.to_thread(monitor_approved_plans, None, alerted)
     return await send_alerts(bot, chat_id, alerts)
 
 
 async def send_alerts(bot, chat_id: int, alerts: list[dict]) -> int:
-    """Send alerts (with plan cards for proposed plans) and remember them."""
+    """Send alerts and remember them in the manager's conversation.
+
+    A forecast-change notice is worded by the agent from the Python report
+    (or the deterministic fallback). It never carries a plan card or
+    Approve/Reject buttons: the manager asks for the card if they want it.
+    """
     sent = 0
     for alert in alerts:
-        await asyncio.to_thread(remember_alert, chat_id, alert["message"])
-        await send_with_retry(lambda: bot.send_message(chat_id, short(alert["message"])))
-        new_id = alert.get("proposed_plan_id")
-        if new_id:
-            plan = await asyncio.to_thread(database.get_plan, new_id)
-            if plan is not None:
-                card = format_plan_card(new_id, plan)
-                await send_with_retry(
-                    lambda: bot.send_message(chat_id, card, reply_markup=decision_keyboard(new_id))
-                )
+        if alert.get("report") is not None:
+            text = await asyncio.to_thread(write_notice, chat_id, alert["report"])
+        else:
+            text = alert["message"]
+            await asyncio.to_thread(remember_alert, chat_id, text)
+        await send_with_retry(lambda: bot.send_message(chat_id, short(plain_text(text))))
         sent += 1
     return sent
 
@@ -330,6 +355,12 @@ async def start_monitor(app: Application) -> None:
         return
     # Shared, so a change reported at once is not reported again an hour later.
     alerted: set[str] = app.bot_data.setdefault("alerted", set())
+    # Changes that happened before startup are not reported: mark the
+    # current forecast state as already seen.
+    try:
+        await asyncio.to_thread(prime_forecast_notices)
+    except Exception as error:
+        print(f"[monitor] startup check skipped ({type(error).__name__}: {error})")
     loop = asyncio.get_running_loop()
     # The loop is already running here; keep references so the tasks are not
     # garbage-collected. (app.create_task warns before polling starts.)

@@ -99,8 +99,7 @@ STATE = {
     # days). The agent reads them through GET /weather/events and uses them
     # like a forecast update; the PV meter follows them on /solar/sync.
     "weather_events": [],
-    # Operator changes to the simulated world (weather, solar meter, clock,
-    # reset), numbered so the bot can react to what changed since it last
+    # Operator changes to the simulated world (weather, clock, reset), numbered so the bot can react to what changed since it last
     # looked: GET /changes?since=N. Time passing (/tick) is not a change.
     "revision": 0,
     "changes": [],
@@ -393,7 +392,6 @@ def index():
                 "GET /schedule",
                 "GET /dashboard",
                 "POST /clock",
-                "POST /solar",
                 "POST /solar/sync",
                 "GET /weather/events",
                 "POST /weather/events",
@@ -512,28 +510,14 @@ def set_clock():
     return jsonify({"clock": iso(STATE["clock"])})
 
 
-@app.post("/solar")
-def set_solar():
-    """Set the simulated solar meter in kW."""
-    data = request.get_json(silent=True) or {}
-    try:
-        solar_kw = float(data["kw"])
-    except (KeyError, TypeError, ValueError):
-        return jsonify({"error": "kw is required and must be a number"}), 400
-    if solar_kw < 0:
-        return jsonify({"error": "kw cannot be negative"}), 400
-    STATE["solar_kw"] = solar_kw
-    record_change("solar", f"solar meter set by hand to {solar_kw:g} kW")
-    return jsonify(meter())
-
-
 @app.post("/solar/sync")
 def sync_solar():
     """Set the simulated PV meter from the forecast for the simulated hour.
 
-    The dashboard calls this when it loads and after time jumps. The
-    factory is still a simulation; this only makes the simulated PV meter
-    follow the same forecast the agent uses.
+    The dashboard calls this when it loads, after time jumps, and after
+    weather changes. This is the only way the meter changes: it always
+    follows the real forecast plus any weather event. There is no manual
+    override.
     """
     clock = STATE["clock"]
     solar_config = FACTORY["solar"]

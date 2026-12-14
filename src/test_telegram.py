@@ -573,7 +573,7 @@ def run_checks() -> None:
             refused,
         )
 
-    # 18. The monitor messages the manager and sends a replacement card.
+    # 18. The monitor sends a comparison notice only: no card, no buttons.
     class FakeBot:
         def __init__(self):
             self.sent = []
@@ -582,48 +582,32 @@ def run_checks() -> None:
             self.sent.append({"chat_id": chat_id, "text": text, "reply_markup": reply_markup})
 
     with temp_db():
-        proposed = database.create_plan(dict(PLAN))
+        report = {"plan_id": "PLAN-old"}
         original = telegram_bot.monitor_approved_plans
+        original_write = telegram_bot.write_notice
         telegram_bot.monitor_approved_plans = lambda context, alerted: [
-            {"plan_id": "PLAN-old", "message": "🌥 Forecast change for approved plan PLAN-old", "proposed_plan_id": proposed}
+            {"kind": "forecast_notice", "plan_id": "PLAN-old", "report": report, "draft_id": "DRAFT-x",
+             "message": "fallback", "proposed_plan_id": None}
         ]
+        written = []
+        telegram_bot.write_notice = lambda chat_id, rep: written.append((chat_id, rep)) or (
+            "The solar forecast changed for approved plan PLAN-old.\nAsk me to propose it if you want the plan card."
+        )
         try:
             bot = FakeBot()
             count = asyncio.run(telegram_bot.run_monitor_once(bot, 42, set()))
         finally:
             telegram_bot.monitor_approved_plans = original
-        check("one alert is sent", count == 1 and len(bot.sent) == 2, bot.sent)
-        check("the alert goes to the manager's chat", all(item["chat_id"] == 42 for item in bot.sent), bot.sent)
-        check(
-            "the replacement card has Approve and Reject buttons",
-            bot.sent[1]["reply_markup"] is not None and proposed in bot.sent[1]["text"],
-            bot.sent,
-        )
+            telegram_bot.write_notice = original_write
+        check("one notice is sent", count == 1 and len(bot.sent) == 1, bot.sent)
+        check("the notice is worded from the computed report", written == [(42, report)], written)
+        check("the notice has no Approve/Reject buttons", bot.sent[0]["reply_markup"] is None, bot.sent)
+        check("no plan is pending after the notice", database.list_plans(["pending_approval"]) == [])
 
-    # 19. monitor_approved_plans reports a significant change only once.
-    with temp_db():
-        plan_id = new_plan()
-        database.set_plan_status(plan_id, "scheduled", approval_id="APR-m")
-        original_run_tool = agent.run_tool
-        calls = []
-
-        def fake_run_tool(name, arguments=None, context=None):
-            calls.append(name)
-            return {
-                "plan_id": plan_id, "significant": True, "solar_change_percent": -50.0,
-                "change": {"solar_kwh": -15.0, "grid_kwh": 15.0, "cost_jod": 0.9, "co2_kg": 6.88},
-                "advice": "The approved plan stays.",
-            }
-
-        agent.run_tool = fake_run_tool
-        try:
-            alerted = set()
-            first = agent.monitor_approved_plans(object(), alerted)
-            second = agent.monitor_approved_plans(object(), alerted)
-        finally:
-            agent.run_tool = original_run_tool
-        check("a significant change creates one alert", len(first) == 1 and "-15.0 kWh" in first[0]["message"], first)
-        check("the same plan is not reported twice", second == [], second)
+    # 19. Draft buttons: Approve creates the plan, Reject changes nothing.
+    keyboard = telegram_bot.decision_keyboard("DRAFT-abc", draft=True)
+    data = [button.callback_data for button in keyboard.inline_keyboard[0]]
+    check("draft cards carry draft buttons", data == ["approve_draft:DRAFT-abc", "reject_draft:DRAFT-abc"], data)
 
     # 20. Dashboard changes reach the manager within seconds, and the
     #     alerts become part of the conversation.
@@ -645,7 +629,7 @@ def run_checks() -> None:
         reacted = []
         telegram_bot.AgentContext = FakeContext
         telegram_bot.react_to_changes = lambda changes, context, alerted: reacted.append(changes) or [
-            {"plan_id": None, "message": "🌦 Conditions changed: weather event EV-1 added.", "proposed_plan_id": None}
+            {"plan_id": None, "message": "🔄 Factory change: factory reset to 2026-12-16T08:00 (EV-1 cleared).", "proposed_plan_id": None}
         ]
         try:
             bot = FakeBot()
@@ -660,7 +644,7 @@ def run_checks() -> None:
         check("a new dashboard change is reported", second == 1 and "EV-1" in bot.sent[0]["text"], bot.sent)
         check("nothing new, nothing sent", third == 0 and len(bot.sent) == 1 and len(reacted) == 1, bot.sent)
         check("the alert is remembered in the chat",
-              database.get_chat_history(42)[-1]["text"].startswith("🌦 Conditions changed"))
+              database.get_chat_history(42)[-1]["text"].startswith("🔄 Factory change"))
 
 
 if __name__ == "__main__":

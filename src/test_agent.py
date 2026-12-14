@@ -996,14 +996,13 @@ def main() -> None:
         check("more sun lowers the plan's grid use", high["change"]["grid_kwh"] <= 0 and high["change"]["solar_kwh"] >= 0, high["change"])
         check("the extra sun is capped at the array's output", high["meter"]["ratio"] <= agent.METER_MAX_RATIO, high["meter"])
 
+        # The meter always follows the forecast now; the monitor watches the
+        # forecast only and never proposes a plan on its own.
         seen: set[str] = set()
         alerts = agent.monitor_approved_plans(make_context(get_json=meter_stub(4.0)), seen)
-        check("the monitor alerts on the meter", len(alerts) == 1 and "Solar below forecast" in alerts[0]["message"] and "Factory meter 4.0 kW" in alerts[0]["message"], alerts)
-        check("the monitor proposes the replan for approval", alerts[0]["proposed_plan_id"] and database.get_plan_record(alerts[0]["proposed_plan_id"])["status"] == "pending_approval", alerts)
-        again = agent.monitor_approved_plans(make_context(get_json=meter_stub(4.0)), seen)
-        check("the same low reading is reported once", again == [], again)
-        sunny = agent.monitor_approved_plans(make_context(get_json=meter_stub(70.0)), seen)
-        check("a later reading above the forecast is reported too", len(sunny) == 1 and "Solar above forecast" in sunny[0]["message"], sunny)
+        check("an unchanged forecast sends no notice, whatever the meter", alerts == [], alerts)
+        check("the monitor never creates a pending plan",
+              database.list_plans(["pending_approval"]) == [], database.list_plans(["pending_approval"]))
 
     # 20. After a controller reset, approved plans it no longer knows are
     #     closed and their orders can be planned again.
@@ -1087,8 +1086,13 @@ def main() -> None:
 
         seen_w: set[str] = set()
         alerts = agent.monitor_approved_plans(make_context(get_json=weather_stub(4.0)), seen_w)
-        check("the monitor reports the weather event", len(alerts) == 1
-              and "Weather change" in alerts[0]["message"] and "EV-1" in alerts[0]["message"], alerts)
+        check("the monitor sends one comparison notice for the cloudy event", len(alerts) == 1
+              and alerts[0]["kind"] == "forecast_notice"
+              and alerts[0]["message"].startswith(f"The solar forecast changed for approved plan {plan_w}."), alerts)
+        check("the notice names no weather event and no percent",
+              "EV-1" not in alerts[0]["message"] and "%" not in alerts[0]["message"], alerts[0]["message"])
+        check("the monitor does not propose a plan",
+              alerts[0]["proposed_plan_id"] is None and database.list_plans(["pending_approval"]) == [])
         check("the same event is reported once", agent.monitor_approved_plans(make_context(get_json=weather_stub(4.0)), seen_w) == [])
         events[0] = dict(events[0], percent=5.0)
         check("a changed event is reported again",
@@ -1120,9 +1124,6 @@ def main() -> None:
     check("less grid for much more money is not", not agent._replan_is_better({"cost_jod": 21.5, "grid_kwh": 90.0}, keep20))
     check("cheaper but more grid is not", not agent._replan_is_better({"cost_jod": 19.9, "grid_kwh": 105.0}, keep20))
     check("a tiny grid saving does not justify a higher cost", not agent._replan_is_better({"cost_jod": 20.3, "grid_kwh": 99.5}, keep20))
-    check("the replan line explains a higher cost for less grid",
-          "less from the grid" in agent._replan_line({"cost_jod": -0.4, "grid_kwh": 10.0, "co2_kg": 4.6})
-          and "0.4 JOD more" in agent._replan_line({"cost_jod": -0.4, "grid_kwh": 10.0, "co2_kg": 4.6}))
     check("extra sun already used is explained",
           "already uses the extra solar" in agent._no_replan_reason(base_replan, keep, 0, {"cost_jod": -0.9}))
     check("more late orders is explained",
@@ -1214,9 +1215,10 @@ def main() -> None:
             return stub_get_json(url, timeout)
 
         weather_change = [{"revision": 1, "kind": "weather", "detail": "weather event EV-1 added"}]
+        events_c.append({"id": "EV-0", "start": "2026-12-16T00:00", "end": "2026-12-17T00:00", "percent": 10.0})
         no_plan = agent.react_to_changes(weather_change, make_context(get_json=react_stub))
-        check("with no plan the manager hears about the orders without a plan",
-              len(no_plan) == 1 and "1 order(s) have no plan yet" in no_plan[0]["message"], no_plan)
+        check("with no approved plan a weather change is silent", no_plan == [], no_plan)
+        events_c.clear()
         check("time passing alone gets no message",
               agent.react_to_changes([{"revision": 2, "kind": "clock_tick"}], make_context(get_json=react_stub)) == [])
 
@@ -1230,21 +1232,24 @@ def main() -> None:
 
         events_c.append({"id": "EV-1", "start": "2026-12-20T08:00", "end": "2026-12-20T12:00", "percent": 90.0})
         small = agent.react_to_changes(weather_change, make_context(get_json=react_stub))
-        check("a small change says the plan stays", len(small) == 1 and "plan stays as approved" in small[0]["message"]
-              and small[0]["proposed_plan_id"] is None, small)
+        check("a change outside the plan's usable hours is silent", small == [], small)
         events_c[0] = {"id": "EV-2", "start": "2026-12-16T00:00", "end": "2026-12-17T00:00", "percent": 10.0}
         seen_c: set[str] = set()
         big = agent.react_to_changes(weather_change, make_context(get_json=react_stub), seen_c)
-        check("a big change proposes a better plan at once", len(big) == 1 and big[0]["proposed_plan_id"]
-              and "Change: weather event EV-1 added" in big[0]["message"], big)
+        check("a big change sends one comparison notice and no proposal",
+              len(big) == 1 and big[0]["kind"] == "forecast_notice" and big[0]["proposed_plan_id"] is None
+              and database.list_plans(["pending_approval"]) == [], big)
         check("the hourly monitor does not repeat it",
               agent.monitor_approved_plans(make_context(get_json=react_stub), seen_c) == [])
+        first_context = make_context(get_json=react_stub)
+        run_tool("check_plan_forecast", {"plan_id": plan_c}, first_context)
+        first_proposal = run_tool("propose_plan", {"strategy": "replan"}, first_context)
         again_context = make_context(get_json=react_stub)
         run_tool("check_plan_forecast", {"plan_id": plan_c}, again_context)
         second_proposal = run_tool("propose_plan", {"strategy": "replan"}, again_context)
         check("a newer proposal withdraws the older one for the same work",
-              second_proposal.get("superseded") == [big[0]["proposed_plan_id"]]
-              and database.get_plan_record(big[0]["proposed_plan_id"])["status"] == "rejected", second_proposal)
+              second_proposal.get("superseded") == [first_proposal["plan_id"]]
+              and database.get_plan_record(first_proposal["plan_id"])["status"] == "rejected", second_proposal)
 
         # A plan made before a weather change cannot be approved.
         import approval as approval_check

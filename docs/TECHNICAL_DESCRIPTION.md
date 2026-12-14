@@ -30,8 +30,8 @@ Manager ─► Telegram bot ─► LLM agent (Claude, tool calling, 15 tools)
    │            └─ POST /schedule    + approval + exact plan
    │                      ▼
    │      Simulated controller ─► queue ─► /tick ─► command log
-   └── monitor: re-checks approved plans against the latest forecast, weather
-       updates (hours or days), and the factory's solar meter (hourly)
+   └── monitor: watches the latest approved plan; a 10%+ solar drop on its
+       unstarted jobs (weather event or new forecast) sends a 3-row notice
 ```
 
 | Tool | Role |
@@ -50,7 +50,11 @@ alternatives (two machines, priority first, extended shift, deliver late);
 then sends the approval card. Every number comes from a tool; `propose_plan`
 stores only the plan Python computed. The bot remembers the last 20 chat
 messages (follow-ups such as "propose the second option" work; `/new` starts
-over) and reacts within 30 s to factory-side changes (weather, solar, reset).
+over) and reacts within 30 s to factory-side changes (weather events, reset).
+A solar drop of 10% or more on the latest approved plan's unstarted jobs sends a
+notice with three rows computed in Python: the old plan, staying on it, and
+the best new plan. The notice proposes nothing. If the manager asks, the card
+is shown as a draft, and the plan is created only when Approve is pressed.
 
 ## 3. LLM used and why
 
@@ -93,7 +97,7 @@ medium-industry tariff:
 | Alternative: two machines | 306.40 | 18.608 | 140.49 | 8/8 |
 
 Same orders, forecast, and accounting in every row; the saving comes only from
-when and where jobs run. 897 automated checks pass (`src/test_*.py`).
+when and where jobs run. 992 automated checks pass (`src/test_*.py`).
 
 ## 6. Estimated monthly operating cost
 
@@ -121,6 +125,6 @@ weather changes, chat memory, monthly CSV + PDF report.
 
 **Not done:** the factory and orders are synthetic; the PV model is a single
 linear conversion; the "actual" solar in monitoring is the simulated factory
-meter (set from the forecast, a simulated multi-hour weather event, or by hand on the dashboard), not a real PV meter; CP-SAT stops at a time limit (best found, not a proven optimum);
+meter (always the forecast plus any simulated weather event; there is no manual override), not a real PV meter; CP-SAT stops at a time limit (best found, not a proven optimum);
 the controller keeps state in memory; no battery or grid export; no real
 equipment is connected.

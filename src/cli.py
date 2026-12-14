@@ -42,6 +42,7 @@ if str(SRC_DIR) not in sys.path:
 import approval
 import database
 import seed
+import forecast_watch
 from agent import ask_agent, forget_conversation, monitor_approved_plans  # The real agent; there is no fallback.
 
 DEFAULT_MODEL = "claude-haiku-5-5"
@@ -68,7 +69,7 @@ Commands:
   /schedule       show each machine's queue
   /history        show finished jobs
   /commands       show the controller's operating-command log
-  /monitor        re-check approved plans against the latest forecast
+  /monitor        re-check the latest approved plan against the latest forecast
   /new            start a new conversation (the agent remembers the last messages)
   /dashboard      show the dashboard address
   /help           show this help
@@ -240,8 +241,9 @@ def run_chat(
     agent: Callable[..., dict] = ask_agent,
     http: Any = requests,
     monitor: Callable[..., list] = monitor_approved_plans,
+    notice: Callable[..., str] = forecast_watch.write_notice,
 ) -> None:
-    """The chat loop. ``agent``, ``http`` and ``monitor`` are injectable for the tests."""
+    """The chat loop. ``agent``, ``http``, ``monitor`` and ``notice`` are injectable for the tests."""
     alerted: set[str] = set()
     while True:
         try:
@@ -265,16 +267,12 @@ def run_chat(
             if not alerts:
                 write("No significant forecast change for the approved plans.")
             for alert in alerts:
-                write("\n" + alert["message"])
-                new_id = alert.get("proposed_plan_id")
-                plan = database.get_plan(new_id) if new_id else None
-                if plan is None:
-                    continue
-                write("\n" + approval.format_plan_card(new_id, plan))
-                if ask_decision(new_id, read, write):
-                    write(approval.approve_plan(new_id, http=http))
+                # A comparison notice only: no plan card until the manager asks.
+                if alert.get("report") is not None:
+                    text = notice(0, alert["report"])
                 else:
-                    write(approval.reject_plan(new_id))
+                    text = alert["message"]
+                write("\n" + approval.plain_text(text))
             continue
         if text.startswith("/"):
             if not run_command(text, base, write, http):
@@ -289,6 +287,18 @@ def run_chat(
             continue
 
         write("\nSolarFlow> " + approval.plain_text(result.get("reply") or "(no reply)"))
+        draft_id = result.get("pending_draft_id")
+        if draft_id:
+            draft = database.get_draft(draft_id)
+            if draft is None:
+                write(f"⚠️ Draft {draft_id} could not be loaded. Nothing was scheduled.")
+                continue
+            write("\n" + approval.format_draft_card(draft))
+            if ask_decision(draft_id, read, write):
+                write(approval.approve_draft(draft_id, http=http))
+            else:
+                write(approval.reject_draft(draft_id))
+            continue
         plan_id = result.get("pending_plan_id")
         if not plan_id:
             continue

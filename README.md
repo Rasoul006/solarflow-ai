@@ -86,10 +86,11 @@ English or Arabic:
   cannot meet its deadline (class C), so the agent compares alternatives (two
   machines, priority first, extended shift, deliver late) and recommends one
 - `Does the approved plan still hold with the latest forecast?`: re-checks an
-  approved plan against the latest forecast and the factory's solar meter, and
-  offers a replacement if a cheaper one exists. To try it: on the dashboard add
-  a simulated weather event (for example solar at 20% for the next two days),
-  then ask again (or wait for the automatic check in Telegram)
+  approved plan against the latest forecast. To try it: on the dashboard add a
+  simulated weather event (for example solar at 20% for the next two days).
+  If the unstarted jobs lose 10% or more of their solar, the bot sends a notice
+  comparing the old plan, staying on it, and the best new plan. Reply
+  `propose it` to get the card; nothing is queued until you press Approve
 - `Give me the monthly report`: writes `reports/monthly-*.csv` and `.pdf`
 - An off-topic question: the agent politely declines
 
@@ -98,9 +99,9 @@ The agent remembers the last 20 messages; `/new` starts a fresh conversation.
 
 ## Tests
 
-897 automated checks, no API key needed:
+992 automated checks, no API key needed:
 `python src/test_scheduler.py` (and `test_controller`, `test_database`,
-`test_agent`, `test_telegram`, `test_cli`, `test_solar`).
+`test_agent`, `test_telegram`, `test_cli`, `test_solar`, `test_forecast`).
 
 ## Documents
 

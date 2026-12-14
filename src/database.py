@@ -23,6 +23,9 @@ from typing import Any
 DEFAULT_DB_PATH = os.path.join("data", "solarflow.db")
 
 ORDER_STATUSES = frozenset({"active", "planned", "done", "cancelled"})
+# Order priorities: 1 = urgent, 2 = normal, 3 = low. Nothing else is accepted.
+PRIORITIES = (1, 2, 3)
+DRAFT_STATUSES = frozenset({"draft", "approved", "rejected", "superseded", "expired"})
 PLAN_STATUSES = frozenset(
     {"pending_approval", "approved", "rejected", "scheduled", "running", "done", "failed", "replaced"}
 )
@@ -62,6 +65,31 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     created_at TEXT NOT NULL
 );
 
+-- Forecast-change replacements shown as a card but not yet approved. A
+-- draft is not a plan: it gets a PLAN-ID only when the manager approves.
+CREATE TABLE IF NOT EXISTS plan_drafts (
+    id TEXT PRIMARY KEY,
+    base_plan_id TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    report_json TEXT NOT NULL,
+    forecast_revision TEXT NOT NULL,
+    status TEXT NOT NULL,
+    plan_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Forecast-change notices already sent (or skipped at startup), so one
+-- change is reported once, also after a restart.
+CREATE TABLE IF NOT EXISTS forecast_notices (
+    key TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL,
+    events_key TEXT NOT NULL,
+    new_solar_kwh REAL NOT NULL,
+    sent INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS orders_status_idx ON orders (status);
 CREATE INDEX IF NOT EXISTS chat_user_idx ON chat_messages (user_id, id);
 CREATE INDEX IF NOT EXISTS events_kind_idx ON events (kind);
@@ -91,6 +119,23 @@ def _connect() -> sqlite3.Connection:
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
+
+
+def check_priority(priority: Any) -> int:
+    """Return a valid order priority (1, 2, or 3) or raise ``ValueError``."""
+    if isinstance(priority, bool):
+        raise ValueError("order priority must be 1, 2, or 3")
+    try:
+        value = int(priority)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("order priority must be 1, 2, or 3") from exc
+    if value != priority and not isinstance(priority, str):
+        raise ValueError("order priority must be 1, 2, or 3")
+    if value not in PRIORITIES:
+        raise ValueError(
+            f"order priority must be 1 (urgent), 2 (normal), or 3 (low), not {priority}"
+        )
+    return value
 
 
 def _check_order_status(status: str) -> None:
@@ -130,11 +175,9 @@ def save_order(order_id: str, units: int, deadline: str, priority: int) -> None:
     :func:`update_order_status` to change an existing order's status.
     """
     units = int(units)
-    priority = int(priority)
+    priority = check_priority(priority)
     if units <= 0:
         raise ValueError("order units must be a positive integer")
-    if priority <= 0:
-        raise ValueError("order priority must be a positive integer")
     try:
         datetime.fromisoformat(str(deadline))
     except ValueError as exc:
@@ -236,10 +279,7 @@ def update_order(
             raise ValueError(f"invalid order deadline {deadline!r}") from exc
         changes["deadline"] = str(deadline)
     if priority is not None:
-        priority = int(priority)
-        if priority <= 0:
-            raise ValueError("order priority must be a positive integer")
-        changes["priority"] = priority
+        changes["priority"] = check_priority(priority)
     if not changes:
         raise ValueError("nothing to change: give units, deadline, or priority")
 
@@ -468,3 +508,176 @@ def clear_chat_history(user_id: int) -> None:
         conn.executescript(SCHEMA)
         conn.execute("DELETE FROM chat_messages WHERE user_id = ?", (int(user_id),))
         conn.commit()
+
+
+def latest_approved_plan() -> dict[str, Any] | None:
+    """The most recently approved plan that is still queued, or ``None``.
+
+    A plan's ``updated_at`` is set when it becomes ``scheduled`` (approved
+    and queued) and does not change while it stays queued, so the newest
+    ``updated_at`` is the latest approval. Older approved plans are ignored.
+    """
+    plans = list_plans(["scheduled", "running"])
+    if not plans:
+        return None
+    return max(plans, key=lambda item: (item["updated_at"], item["created_at"]))
+
+
+# --- Forecast-change drafts and notices ------------------------------------
+
+
+def _new_draft_id() -> str:
+    return f"DRAFT-{uuid.uuid4().hex[:8]}"
+
+
+def create_draft(base_plan_id: str, plan: dict[str, Any], report: dict[str, Any],
+                 forecast_revision: str) -> str:
+    """Store a replacement draft for an approved plan and return its ID.
+
+    Older open drafts for the same approved plan are marked superseded, so
+    only the newest one can be approved.
+    """
+    draft_id = _new_draft_id()
+    now = _now()
+    with closing(_connect()) as conn:
+        conn.executescript(SCHEMA)
+        conn.execute(
+            "UPDATE plan_drafts SET status = 'superseded', updated_at = ? "
+            "WHERE base_plan_id = ? AND status = 'draft'",
+            (now, base_plan_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO plan_drafts
+                (id, base_plan_id, plan_json, report_json, forecast_revision,
+                 status, plan_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'draft', NULL, ?, ?)
+            """,
+            (draft_id, base_plan_id, json.dumps(plan, ensure_ascii=False),
+             json.dumps(report, ensure_ascii=False), str(forecast_revision), now, now),
+        )
+        _log_event(conn, "draft_created", {"draft_id": draft_id, "base_plan_id": base_plan_id})
+        conn.commit()
+    return draft_id
+
+
+def _draft_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "draft_id": row["id"],
+        "base_plan_id": row["base_plan_id"],
+        "plan": json.loads(row["plan_json"]),
+        "report": json.loads(row["report_json"]),
+        "forecast_revision": row["forecast_revision"],
+        "status": row["status"],
+        "plan_id": row["plan_id"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def get_draft(draft_id: str) -> dict[str, Any] | None:
+    with closing(_connect()) as conn:
+        conn.executescript(SCHEMA)
+        row = conn.execute("SELECT * FROM plan_drafts WHERE id = ?", (draft_id,)).fetchone()
+    return _draft_row(row) if row is not None else None
+
+
+def latest_draft(base_plan_id: str | None = None) -> dict[str, Any] | None:
+    """The newest open draft (for one approved plan, if given)."""
+    query = "SELECT * FROM plan_drafts WHERE status = 'draft'"
+    params: tuple = ()
+    if base_plan_id is not None:
+        query += " AND base_plan_id = ?"
+        params = (base_plan_id,)
+    query += " ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    with closing(_connect()) as conn:
+        conn.executescript(SCHEMA)
+        row = conn.execute(query, params).fetchone()
+    return _draft_row(row) if row is not None else None
+
+
+def set_draft_status(draft_id: str, status: str) -> None:
+    if status not in DRAFT_STATUSES:
+        raise ValueError(f"unknown draft status {status!r}")
+    with closing(_connect()) as conn:
+        conn.executescript(SCHEMA)
+        conn.execute(
+            "UPDATE plan_drafts SET status = ?, updated_at = ? WHERE id = ?",
+            (status, _now(), draft_id),
+        )
+        _log_event(conn, "draft_status", {"draft_id": draft_id, "to": status})
+        conn.commit()
+
+
+def promote_draft(draft_id: str, plan_id: str) -> None:
+    """Atomically turn an open draft into a pending_approval plan.
+
+    The plan record is created and the draft marked approved in one
+    transaction; if the draft is no longer open, nothing is written.
+    """
+    now = _now()
+    with closing(_connect()) as conn:
+        conn.executescript(SCHEMA)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT plan_json, status FROM plan_drafts WHERE id = ?", (draft_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"unknown draft: {draft_id}")
+            if row["status"] != "draft":
+                raise ValueError(f"draft {draft_id} is already {row['status']}")
+            plan = json.loads(row["plan_json"])
+            plan["plan_id"] = plan_id
+            conn.execute(
+                """
+                INSERT INTO plans
+                    (id, plan_json, status, approval_id, error, created_at, updated_at)
+                VALUES (?, ?, 'pending_approval', NULL, NULL, ?, ?)
+                """,
+                (plan_id, json.dumps(plan, ensure_ascii=False), now, now),
+            )
+            conn.execute(
+                "UPDATE plan_drafts SET status = 'approved', plan_id = ?, updated_at = ? WHERE id = ?",
+                (plan_id, now, draft_id),
+            )
+            _log_event(conn, "plan_created", {"plan_id": plan_id, "from_draft": draft_id})
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def notice_seen(key: str) -> bool:
+    with closing(_connect()) as conn:
+        conn.executescript(SCHEMA)
+        row = conn.execute("SELECT 1 FROM forecast_notices WHERE key = ?", (key,)).fetchone()
+    return row is not None
+
+
+def last_notice(plan_id: str) -> dict[str, Any] | None:
+    """The newest recorded notice for one approved plan."""
+    with closing(_connect()) as conn:
+        conn.executescript(SCHEMA)
+        row = conn.execute(
+            "SELECT * FROM forecast_notices WHERE plan_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (plan_id,),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def record_notice(key: str, plan_id: str, events_key: str, new_solar_kwh: float,
+                  sent: bool = True) -> bool:
+    """Remember a forecast-change notice. Returns False if it was known."""
+    with closing(_connect()) as conn:
+        conn.executescript(SCHEMA)
+        try:
+            conn.execute(
+                "INSERT INTO forecast_notices (key, plan_id, events_key, new_solar_kwh, sent, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (key, plan_id, events_key, float(new_solar_kwh), 1 if sent else 0, _now()),
+            )
+        except sqlite3.IntegrityError:
+            return False
+        conn.commit()
+    return True

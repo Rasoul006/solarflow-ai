@@ -89,7 +89,7 @@
   button:hover { filter: brightness(1.1); }
   button:disabled { opacity: .5; cursor: not-allowed; }
   button.ghost { background: #1e293b; border: 1px solid var(--line); }
-  .control-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 22px; margin-top: 14px; }
+  .control-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; margin-top: 14px; }
   .goto-row { display: flex; gap: 8px; align-items: center; }
   .goto-row input { flex: 1; min-width: 0; background: #0b1220; color: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font: inherit; font-size: .82rem; color-scheme: dark; }
   .control-top { display: flex; justify-content: space-between; gap: 12px; font-size: .85rem; margin-bottom: 6px; }
@@ -138,7 +138,7 @@
     <div class="meter">
       <div class="label">Solar</div>
       <div class="value"><span id="solar">0</span><span class="unit">kW</span></div>
-      <div class="sub" id="solarSub">simulated PV output</div>
+      <div class="sub" id="solarSub">forecast · read-only</div>
     </div>
     <div class="meter grid">
       <div class="label">Grid</div>
@@ -170,11 +170,6 @@
       </div>
     </div>
     <div class="control-grid">
-      <div class="control">
-        <div class="control-top"><span>Solar output</span><span class="control-value" id="solarValue">0 kW</span></div>
-        <input id="solarSlider" type="range" min="0" max="80" step="1" value="0" aria-label="Solar output in kilowatts">
-        <div class="control-note">Manual override for the simulated solar meter.</div>
-      </div>
       <div class="control">
         <div class="control-top"><span>Time of day</span><span class="control-value" id="timeValue">—</span></div>
         <input id="timeSlider" type="range" min="0" max="23" step="1" value="8" aria-label="Simulated hour of day">
@@ -228,9 +223,7 @@
 <script>
   const $ = (id) => document.getElementById(id);
 
-  let solarDragging = false;
   let timeDragging = false;
-  let manualSolar = false;
   let latestClock = null;
 
   function fmtClock(value) {
@@ -261,7 +254,6 @@
   }
 
   function setControlsEnabled(enabled) {
-    $("solarSlider").disabled = !enabled;
     $("timeSlider").disabled = !enabled;
     $("nextHour").disabled = !enabled;
     $("resetBtn").disabled = !enabled;
@@ -413,10 +405,6 @@
   };
 
   async function syncSolar() {
-    if (manualSolar) {
-      setText("solarSub", "manual override");
-      return null;
-    }
     try {
       const response = await fetch("/solar/sync", { method: "POST", cache: "no-store" });
       if (!response.ok) throw new Error(`/solar/sync returned ${response.status}`);
@@ -457,11 +445,6 @@
       const solar = Number(meter.solar_kw) || 0;
       const grid = Number(meter.grid_kw) || 0;
 
-      if (!solarDragging) {
-        const solarRounded = Math.round(solar);
-        $("solarSlider").value = solarRounded;
-        setText("solarValue", `${solarRounded} kW`);
-      }
       if (!timeDragging) {
         const currentHour = Math.min(23, Math.max(0, hourOf(clock.clock)));
         $("timeSlider").value = currentHour;
@@ -544,29 +527,6 @@
     }
   }
 
-  const solarSlider = $("solarSlider");
-  solarSlider.addEventListener("pointerdown", () => { solarDragging = true; });
-  solarSlider.addEventListener("keydown", () => { solarDragging = true; });
-  solarSlider.addEventListener("input", () => {
-    solarDragging = true;
-    setText("solarValue", `${solarSlider.value} kW`);
-  });
-  solarSlider.addEventListener("change", async () => {
-    const kw = Number(solarSlider.value);
-    try {
-      await postJSON("/solar", { kw });
-      manualSolar = true;
-      setText("solarSub", "manual override");
-      setMessage(`Solar meter set to ${kw} kW.`);
-    } catch (error) {
-      setMessage("Could not update the solar meter. Is the controller running?");
-    } finally {
-      solarDragging = false;
-      refresh();
-    }
-  });
-  solarSlider.addEventListener("blur", () => { solarDragging = false; });
-
   const timeSlider = $("timeSlider");
   timeSlider.addEventListener("pointerdown", () => { timeDragging = true; });
   timeSlider.addEventListener("keydown", () => { timeDragging = true; });
@@ -643,7 +603,6 @@
     }
     try {
       const result = await sendJSON("POST", "/weather/events", { start, end, percent });
-      manualSolar = false;  // The meter follows the forecast and the event again.
       await syncSolar();
       setMessage(`${result.event.id}: solar at ${percent}% of the forecast from ${fmtClock(result.event.start)} to ${fmtClock(result.event.end)}.`);
     } catch (error) {
@@ -668,7 +627,6 @@
   $("resetBtn").addEventListener("click", async () => {
     try {
       const result = await postJSON("/reset", {});
-      manualSolar = false;
       await syncSolar();
       setMessage(`Simulation reset to ${fmtClock(result.clock)}.`);
     } catch (error) {

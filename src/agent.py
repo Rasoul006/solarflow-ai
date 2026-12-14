@@ -18,7 +18,8 @@ Run one real request from the project root (needs a real key in ``.env``)::
 
 The return value is always::
 
-    {"reply": "...", "pending_plan_id": "PLAN-..." or None}
+    {"reply": "...", "pending_plan_id": "PLAN-..." or None,
+     "pending_draft_id": "DRAFT-..." or None}
 """
 
 from __future__ import annotations
@@ -66,9 +67,9 @@ What you can do (use this for "what can you do?" and "how does it work?"):
   cost are a problem.
 - Propose a plan for the manager's approval; only an approved plan is queued
   in the factory.
-- Re-check approved plans against the latest forecast, the factory's solar
-  meter, and weather updates, and offer a replacement plan when a
-  cheaper one exists. The bot also does this on its own at a fixed interval.
+- Watch the latest approved plan against the latest forecast and weather
+  updates. When the solar for its unstarted jobs drops by 10% or more, the bot
+  sends a comparison notice on its own; it never proposes a plan by itself.
 - Write monthly and per-plan reports (CSV and PDF).
 
 Rules you must follow:
@@ -86,9 +87,34 @@ Rules you must follow:
   Numbers from earlier messages may be out of date: call the tools again
   before quoting a figure.
 - A message that starts with "[Factory update since the last message: ...]"
-  means conditions changed on the factory side (weather, solar, or a reset).
-  Treat it as real. If an approved plan exists, call check_plan_forecast;
-  if orders are waiting for a plan, offer to plan them again.
+  means conditions changed on the factory side (weather, clock, or a reset).
+  Treat it as real and answer the manager's actual message. Do not propose a
+  plan because of it; a qualifying solar drop already gets its own notice.
+- A message that starts with "[Factory update: solar forecast changed ...]" is
+  an automatic comparison notice, not a request to propose. Never call
+  propose_plan or propose_forecast_replan on it. Present the three rows from the
+  supplied report (old plan, if we stay on the current plan, new plan) and wait.
+  The notice:
+  - starts with exactly one line: "The solar forecast changed for approved plan
+    <PLAN-ID>." (in the manager's language);
+  - never mentions the weather event, its time window, its percent, or hourly
+    solar values;
+  - shows for each row: cost in JOD, CO2 in kg, solar kWh, grid kWh, on-time
+    count and late count, copied from the report;
+  - lists delayed orders only under the new plan, one per line, as
+    "ORD-12 · P1 · deadline 2026-12-16T17:00 · finishes 2026-12-16T20:00 · 3h late",
+    or says "No orders are delayed.";
+  - lists orders that cannot be scheduled separately, with the reason;
+  - if staying_is_better is true, says plainly that staying on the current plan
+    is better (and still shows the new row);
+  - shows no plan ID for the new plan and no approval buttons;
+  - ends with: "Ask me to propose it if you want the plan card."
+- When the manager asks to propose a forecast-change replan ("propose it",
+  "show me the card", "اقترحها"), call propose_forecast_replan. It reuses the
+  stored draft if it is at most 30 minutes old and the forecast revision is
+  unchanged; otherwise it recomputes. If its result has "what_changed", say
+  briefly what changed and show the updated three rows. The card is a draft:
+  no plan is pending until the manager presses Approve.
 - SolarFlow puts solar first: less grid energy matters more than a small
   saving. A replacement that draws clearly less from the grid can cost a
   little more; say both numbers plainly when it does.
@@ -147,22 +173,22 @@ Rules you must follow:
   decides, and the customer's deadline itself is never changed.
 - Use get_tariff for prices and the emission factor (both customer classes).
 - Use check_plan_forecast when the manager asks whether an approved plan still
-  holds, or about a weather change, or solar now lower or higher than expected. It compares the latest
-  forecast and the factory's live solar meter; if it has a "meter_note", tell
-  the manager what the meter shows. If it returns a "replan", tell the manager
-  what changed and call propose_plan(strategy="replan"); the new plan replaces
-  the jobs of the old plan that have not started, only after a new approval.
-  If it has a "no_replan_reason", give that reason in plain words. Otherwise
-  relay its "advice" (for example, that the plan still holds).
+  holds. It compares the latest forecast (with weather updates); if it has a
+  "meter_note", tell the manager what the meter shows. If it returns a
+  "replan" and the manager wants it, call propose_plan(strategy="replan"); the
+  new plan replaces the jobs of the old plan that have not started, only after
+  a new approval. If it has a "no_replan_reason", give that reason in plain
+  words. Otherwise relay its "advice" (for example, that the plan still holds).
 - A "weather_note" on a plan, forecast, or check means a weather update for
   some hours or days: solar is expected at that percentage of the Open-Meteo
   forecast. Treat it as real, current weather information, exactly like a new
   forecast: explain what it changes, and do not call it fake, a test, or
   "not real".
-- You cannot change the clock, the solar meter, or weather events. If the
+- You cannot change the clock or weather events. The solar meter always
+  follows the forecast and weather events; nobody sets it by hand. If the
   manager wants to test a cloudy or sunny period, say it is set on the demo
-  dashboard (Simulated weather event: from, to, and a solar percentage), then
-  ask again. Once set, it is a weather update like any other.
+  dashboard (Simulated weather event: from, to, and a solar percentage). Once
+  set, it is a forecast update like any other.
 - run_scheduler plans only active orders; jobs already queued from approved
   plans keep their machine hours.
 - Use monthly_report for a monthly summary and create_report for one plan;
@@ -177,6 +203,8 @@ Rules you must follow:
   Never fall back to a sample plan or made-up numbers.
 - If an order is missing quantity, deadline, or priority, ask the manager
   instead of guessing. Deadlines look like YYYY-MM-DDTHH:MM.
+- Priorities are 1 (urgent), 2 (normal), or 3 (low) only. If the manager asks
+  for another value, ask them to choose 1, 2, or 3.
 - Keep replies short and clear, suitable for a chat window.
 - Write plain text only: no Markdown tables, no ** or # formatting. Use short
   lines and "-" bullets; the chat shows Markdown symbols as raw characters.
@@ -212,7 +240,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "priority": {
                     "type": "integer",
-                    "description": "Positive priority; 1 is the highest.",
+                    "enum": [1, 2, 3],
+                    "description": "1 = urgent, 2 = normal, 3 = low. No other value is allowed.",
                 },
             },
             "required": ["order_id", "units", "deadline", "priority"],
@@ -239,7 +268,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "priority": {
                     "type": "integer",
-                    "description": "New positive priority; 1 is the highest.",
+                    "enum": [1, 2, 3],
+                    "description": "New priority: 1 = urgent, 2 = normal, 3 = low. No other value is allowed.",
                 },
             },
             "required": ["order_id"],
@@ -421,6 +451,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "propose_forecast_replan",
+        "description": (
+            "Only when the manager asks to propose the replacement from a solar "
+            "forecast-change notice. Shows it as a draft card with Approve and "
+            "Reject; no plan is pending and nothing is queued until Approve. "
+            "Reuses the stored draft if it is at most 30 minutes old and the "
+            "forecast is unchanged; otherwise recomputes and returns what_changed. "
+            "Never call it for the automatic notice itself."
+        ),
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
         "name": "create_report",
         "description": "Write a CSV and a PDF report for a stored plan into reports/.",
         "input_schema": {
@@ -482,6 +524,15 @@ def _positive_int(value: Any, field: str) -> int:
     """Accept a real positive integer only (no bools, floats, or strings)."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{field} must be a positive integer")
+    return value
+
+
+def _priority(value: Any) -> int:
+    """Accept only priority 1, 2, or 3 (a real integer)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value not in database.PRIORITIES:
+        raise ValueError(
+            f"priority must be 1 (urgent), 2 (normal), or 3 (low); {value!r} is not allowed"
+        )
     return value
 
 
@@ -555,7 +606,7 @@ def tool_add_order(arguments: dict, context: AgentContext) -> dict:
     order_id = _order_id(arguments.get("order_id") or arguments.get("id"))
     units = _positive_int(arguments.get("units"), "units")
     deadline = _deadline(arguments.get("deadline"))
-    priority = _positive_int(arguments.get("priority"), "priority")
+    priority = _priority(arguments.get("priority"))
     database.save_order(order_id, units, deadline, priority)
     return {"saved": True, "order": database.get_order(order_id)}
 
@@ -571,7 +622,7 @@ def tool_update_order(arguments: dict, context: AgentContext) -> dict:
     if arguments.get("deadline") is not None:
         changes["deadline"] = _deadline(arguments["deadline"])
     if arguments.get("priority") is not None:
-        changes["priority"] = _positive_int(arguments["priority"], "priority")
+        changes["priority"] = _priority(arguments["priority"])
     if not changes:
         raise ValueError("nothing to change: give units, deadline, or priority")
     if current["status"] == "planned":
@@ -910,6 +961,13 @@ def _build(inputs: dict, context: AgentContext, strategy: str = "solarflow",
         max_machines_per_order=machines,
     )
     plan["solar_sources"] = inputs["solar_sources"]
+    # The forecast the plan was made with (weather events included), for
+    # the days it runs: the monitor compares later forecasts with it.
+    days = sorted({job["start_at"][:10] for job in plan["jobs"]})
+    plan["forecast_at_plan"] = {
+        day: [dict(item) for item in inputs["solar_by_date"][day]]
+        for day in days if day in inputs["solar_by_date"]
+    }
     if inputs.get("weather_events"):
         plan["weather_events"] = copy.deepcopy(inputs["weather_events"])
         plan["weather_note"] = (
@@ -1713,87 +1771,24 @@ def monitor_approved_plans(
     context: AgentContext | None = None,
     alerted: set[str] | None = None,
 ) -> list[dict]:
-    """Proposal step 8 without a chat message: watch every approved plan.
+    """Proposal step 8 without a chat message: watch the latest approved plan.
 
-    For each queued plan, re-check it against the latest real forecast. If
-    the change is significant, return an alert; if a cheaper replacement
-    exists for the jobs that have not started, store it as pending_approval
-    so the manager can approve it. Nothing is changed in the factory.
-
-    ``alerted`` holds plan IDs already reported, so one change is reported
-    once. Returns a list of ``{"plan_id", "message", "proposed_plan_id"}``.
+    The real Open-Meteo forecast is fetched again. If the solar of the plan's
+    unstarted jobs dropped by 10% or more, one comparison notice is returned
+    (see forecast_watch). Nothing is proposed and nothing changes in the
+    factory. An increase, a small change, no approved plan, or no unstarted
+    work returns nothing. Returns a list of alerts.
     """
+    import forecast_watch
+
     context = context or AgentContext()
-    alerted = alerted if alerted is not None else set()
-    alerts = []
     reconcile_with_controller(context)
-    for record in database.list_plans(["scheduled", "running"]):
-        plan_id = record["plan_id"]
-        if plan_id in alerted:
-            continue
-        result = run_tool("check_plan_forecast", {"plan_id": plan_id}, context)
-        if "error" in result or not result.get("significant"):
-            continue
-        key = _alert_key(plan_id, result)
-        if key in alerted:
-            continue
-        alerted.add(key)
-        alerts.append(_plan_alert(plan_id, result, context))
-    return alerts
-
-
-def _alert_key(plan_id: str, result: dict) -> str:
-    """One alert per plan, reason, and weather events."""
-    meter = result.get("meter") or {}
-    # A later change of another kind (sun above instead of below the
-    # forecast, or a new weather event) is reported again.
-    reason = f"meter-{meter['direction']}" if meter.get("significant") else "forecast"
-    events = ",".join(f"{e['id']}={e['percent']:g}" for e in result.get("weather_events", []))
-    return f"{plan_id}:{reason}:{events}"
-
-
-def _plan_alert(plan_id: str, result: dict, context: AgentContext) -> dict:
-    """The alert for a significant change of one approved plan.
-
-    A replacement plan, if check_plan_forecast found a better one, is stored
-    as pending_approval; nothing changes in the factory.
-    """
-    meter = result.get("meter") or {}
-    change = result["change"]
-    if meter.get("significant") and meter["direction"] == "above":
-        title = f"☀️ Solar above forecast for approved plan {plan_id} (simulation):"
-    elif meter.get("significant"):
-        title = f"🌥 Solar below forecast for approved plan {plan_id} (simulation):"
-    elif result.get("weather_events"):
-        title = f"🌦 Weather change for approved plan {plan_id} (simulation):"
-    else:
-        title = f"🌥 Forecast change for approved plan {plan_id} (simulation):"
-    lines = [title]
-    if result.get("weather_events"):
-        lines.append("Weather: " + _events_label(result["weather_events"]) + ".")
-    if meter.get("significant"):
-        lines.append(
-            f"Factory meter {meter['meter_solar_kw']} kW vs forecast "
-            f"{meter['forecast_solar_kw']} kW at {meter['hour'][11:]}."
-        )
-    lines.append(
-        f"Solar {change['solar_kwh']:+} kWh ({result['solar_change_percent']:+}%), "
-        f"grid {change['grid_kwh']:+} kWh, cost {change['cost_jod']:+} JOD, "
-        f"CO₂ {change['co2_kg']:+} kg."
-    )
-    proposed = None
-    if "replan" in result:
-        proposal = run_tool("propose_plan", {"strategy": "replan"}, context)
-        if "plan_id" in proposal:
-            proposed = proposal["plan_id"]
-            lines.append(_replan_line(result["replan"]["saved_vs_current"]))
-    else:
-        lines.append(result.get("advice", "The approved plan stays."))
-    return {"plan_id": plan_id, "message": "\n".join(lines), "proposed_plan_id": proposed}
+    alert = forecast_watch.check_for_notice(context, "monitor", force_refresh=True, alerted=alerted)
+    return [alert] if alert else []
 
 
 # Dashboard changes the bot reacts to at once. Time passing is not one.
-REACT_KINDS = ("weather", "solar", "reset")
+REACT_KINDS = ("weather", "reset")
 
 
 def react_to_changes(
@@ -1801,25 +1796,25 @@ def react_to_changes(
     context: AgentContext | None = None,
     alerted: set[str] | None = None,
 ) -> list[dict]:
-    """Tell the manager what dashboard changes mean for the plans, right away.
+    """Tell the manager what dashboard changes mean, right away.
 
-    Pure Python, no AI model call. ``changes`` come from the controller's
-    GET /changes. Every approved plan is re-checked with the new conditions:
-    a better replacement is proposed for approval; otherwise the message
-    says the conditions changed but the plan stays, and why. After a reset
-    the closed plans and the orders left without a plan are reported.
-    Returns alerts like monitor_approved_plans.
+    ``changes`` come from the controller's GET /changes. After a reset the
+    closed plans and the orders left without a plan are reported. A weather
+    change is handled exactly like a forecast change: one comparison notice
+    if the latest approved plan's unstarted jobs lose 10% or more of their
+    solar in hours they can use, otherwise silence. Returns alerts like
+    monitor_approved_plans.
     """
     relevant = [c for c in changes if c.get("kind") in REACT_KINDS]
     if not relevant:
         return []
     context = context or AgentContext()
-    alerted = alerted if alerted is not None else set()
-    details = "; ".join(str(c.get("detail")) for c in relevant[-5:])
     alerts: list[dict] = []
 
     closed = reconcile_with_controller(context)
     if closed:
+        resets = [c for c in relevant if c.get("kind") == "reset"] or relevant
+        details = "; ".join(str(c.get("detail")) for c in resets[-5:])
         active = database.get_active_orders()
         alerts.append({
             "plan_id": None,
@@ -1832,60 +1827,75 @@ def react_to_changes(
             ),
         })
 
-    approved = database.list_plans(["scheduled", "running"])
-    for record in approved:
-        plan_id = record["plan_id"]
-        result = run_tool("check_plan_forecast", {"plan_id": plan_id}, context)
-        if "error" in result:
-            continue
-        if result.get("significant"):
-            alerted.add(_alert_key(plan_id, result))
-            alert = _plan_alert(plan_id, result, context)
-            alert["message"] = f"Change: {details}.\n" + alert["message"]
-            alerts.append(alert)
-        else:
-            change = result["change"]
-            alerts.append({
-                "plan_id": plan_id,
-                "proposed_plan_id": None,
-                "message": (
-                    f"🌦 Conditions changed: {details}.\n"
-                    f"The effect on approved plan {plan_id} is small (solar "
-                    f"{change['solar_kwh']:+} kWh, grid {change['grid_kwh']:+} kWh, cost "
-                    f"{change['cost_jod']:+} JOD), so the plan stays as approved."
-                ),
-            })
+    if any(c.get("kind") == "weather" for c in relevant):
+        import forecast_watch
 
-    if not approved and not closed:
-        pending = database.list_plans(["pending_approval"])
-        active = database.get_active_orders()
-        lines = [f"🌦 Conditions changed: {details}."]
-        if pending:
-            lines.append(
-                f"Plan {pending[-1]['plan_id']} waiting for approval was made before this "
-                "change; ask me for a new plan with the new conditions."
-            )
-        elif active:
-            lines.append(f"{len(active)} order(s) have no plan yet; ask me to plan them with the new conditions.")
-        else:
-            lines.append("No plan is affected.")
-        alerts.append({"plan_id": None, "proposed_plan_id": None, "message": "\n".join(lines)})
+        alert = forecast_watch.check_for_notice(context, "event", alerted=alerted)
+        if alert:
+            alerts.append(alert)
     return alerts
 
 
-def _replan_line(saved: dict) -> str:
-    """One line on what a proposed replacement plan saves."""
-    if saved["cost_jod"] >= 0:
-        gain = f"saves {saved['cost_jod']} JOD, {saved['grid_kwh']} kWh of grid, and {saved['co2_kg']} kg CO₂"
-    else:
-        gain = (
-            f"draws {saved['grid_kwh']} kWh less from the grid ({saved['co2_kg']} kg CO₂ less) "
-            f"for {abs(saved['cost_jod'])} JOD more"
-        )
-    return (
-        f"A new plan for the jobs that have not started {gain}. It needs your approval; "
-        "until then the approved plan stays."
+# Tools the agent may use while writing an automatic notice: read only.
+NOTICE_TOOLS = ("list_orders", "get_clock", "get_factory_status", "get_tariff", "get_factory_config")
+NOTICE_ROUNDS = 4
+
+
+def compose_forecast_notice(report: dict, language: str = "English", *,
+                            client: Any | None = None, model: str | None = None) -> str:
+    """The agent's wording of a forecast-change notice.
+
+    The agent gets the Python report and read-only tools only: it cannot
+    propose, approve, or change anything here. Raises on any failure; the
+    caller then uses the deterministic fallback.
+    """
+    live = client is None
+    if live:
+        client = _create_live_client()
+    model_name = model or os.getenv("ANTHROPIC_MODEL", "").strip() or ("" if live else "test-model")
+    if not model_name:
+        raise RuntimeError("ANTHROPIC_MODEL is missing")
+    visible = {key: value for key, value in report.items()
+               if key not in ("forecast_revision", "forecast_dates", "ranking")}
+    message = (
+        f"[Factory update: solar forecast changed for approved plan {report['plan_id']}. "
+        "This is an automatic comparison notice, not a request to propose.]\n"
+        f"Report computed by Python (copy every number exactly; do not calculate):\n"
+        f"{json.dumps(visible, ensure_ascii=False)}\n"
+        f"Write the notice in {language}, following the notice rules. Do not mention "
+        "the weather event, its window, or any percent."
     )
+    tools = [tool for tool in TOOL_SCHEMAS if tool["name"] in NOTICE_TOOLS]
+    messages: list[dict] = [{"role": "user", "content": message}]
+    context = AgentContext()
+    for _ in range(NOTICE_ROUNDS):
+        response = client.messages.create(
+            model=model_name, max_tokens=MAX_TOKENS, system=SYSTEM_PROMPT,
+            tools=tools, messages=messages, timeout=REQUEST_TIMEOUT,
+        )
+        blocks = _content_to_dicts(getattr(response, "content", []))
+        messages.append({"role": "assistant", "content": blocks})
+        calls = [block for block in blocks if block.get("type") == "tool_use"]
+        if not calls:
+            text = "\n".join(str(b.get("text", "")) for b in blocks if b.get("type") == "text").strip()
+            if not text:
+                raise RuntimeError("the agent wrote no notice")
+            return text
+        results = []
+        for call in calls:
+            name = str(call.get("name", ""))
+            result = (run_tool(name, call.get("input") or {}, context) if name in NOTICE_TOOLS
+                      else {"error": f"{name} is not available for an automatic notice"})
+            results.append({"type": "tool_result", "tool_use_id": call.get("id"),
+                            "content": json.dumps(result, ensure_ascii=False)})
+        messages.append({"role": "user", "content": results})
+    raise RuntimeError("the agent did not finish the notice")
+
+
+def tool_propose_forecast_replan(arguments: dict, context: AgentContext) -> dict:
+    import forecast_watch
+
+    return forecast_watch.propose_draft(context)
 
 
 TOOL_HANDLERS: dict[str, Callable[[dict, AgentContext], dict]] = {
@@ -1903,6 +1913,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict, AgentContext], dict]] = {
     "check_plan_forecast": tool_check_plan_forecast,
     "monthly_report": tool_monthly_report,
     "propose_plan": tool_propose_plan,
+    "propose_forecast_replan": tool_propose_forecast_replan,
     "create_report": tool_create_report,
 }
 
@@ -2034,7 +2045,7 @@ def _change_note(context: AgentContext, has_history: bool) -> str:
         return ""
     first = context.seen_revision is None
     context.seen_revision = revision
-    relevant = [c for c in changes if c.get("kind") in ("weather", "solar", "reset", "clock")]
+    relevant = [c for c in changes if c.get("kind") in ("weather", "reset", "clock")]
     if first or not relevant:
         return ""
     context.last_plans.clear()
@@ -2068,7 +2079,7 @@ def ask_agent(
     client is created from ``ANTHROPIC_API_KEY`` and ``ANTHROPIC_MODEL``.
     """
     if not isinstance(message, str) or not message.strip():
-        return {"reply": "Please send me a message.", "pending_plan_id": None}
+        return {"reply": "Please send me a message.", "pending_plan_id": None, "pending_draft_id": None}
 
     live = client is None
     if live:
@@ -2091,6 +2102,7 @@ def ask_agent(
     messages = _history_messages(history)
     messages.append({"role": "user", "content": note + message.strip()})
     pending_plan_id: str | None = None
+    pending_draft_id: str | None = None
 
     for _ in range(MAX_TOOL_ROUNDS):
         try:
@@ -2109,6 +2121,7 @@ def ask_agent(
                     f"({type(error).__name__}). Nothing was scheduled or approved."
                 ),
                 "pending_plan_id": pending_plan_id,
+                "pending_draft_id": pending_draft_id,
             }
 
         blocks = _content_to_dicts(getattr(response, "content", []))
@@ -2125,13 +2138,17 @@ def ask_agent(
                 text = (
                     f"Plan {pending_plan_id} is ready for your approval."
                     if pending_plan_id
+                    else f"Draft {pending_draft_id} is ready for your decision."
+                    if pending_draft_id
                     else "I could not produce a reply. Nothing was scheduled."
                 )
             if remember:
                 database.add_chat_message(user_id, "user", message.strip())
                 remembered = text + (f"\n[Proposed plan {pending_plan_id}, waiting for approval.]" if pending_plan_id else "")
+                remembered += (f"\n[Draft {pending_draft_id} shown as a card; nothing is pending until Approve.]"
+                               if pending_draft_id else "")
                 database.add_chat_message(user_id, "assistant", remembered)
-            return {"reply": text, "pending_plan_id": pending_plan_id}
+            return {"reply": text, "pending_plan_id": pending_plan_id, "pending_draft_id": pending_draft_id}
 
         tool_results: list[dict] = []
         for call in tool_calls:
@@ -2144,6 +2161,10 @@ def ask_agent(
                 result.get("plan_id"), str
             ):
                 pending_plan_id = result["plan_id"]
+            if call.get("name") == "propose_forecast_replan" and isinstance(
+                result.get("draft_id"), str
+            ):
+                pending_draft_id = result["draft_id"]
             item = {
                 "type": "tool_result",
                 "tool_use_id": call.get("id"),
@@ -2160,6 +2181,7 @@ def ask_agent(
             "Nothing was scheduled."
         ),
         "pending_plan_id": pending_plan_id,
+        "pending_draft_id": pending_draft_id,
     }
 
 
