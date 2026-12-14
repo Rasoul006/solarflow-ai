@@ -118,7 +118,8 @@ deployment also needs a paid Open-Meteo plan.
 ## 7. Done and not done
 
 **Done:** proposal steps 1–9 end to end: chat ordering (add, change, or cancel,
-also after approval through a replacement plan), real forecast, OR-Tools
+including batches cancelled in one replacement plan, also after approval),
+real forecast, OR-Tools
 plan, A/B/C classes, alternatives, approval in Telegram, simulated execution
 with command log, hourly monitoring and re-plan, instant reaction to
 weather changes, chat memory, monthly CSV + PDF report.

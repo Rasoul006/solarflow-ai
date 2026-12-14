@@ -70,6 +70,9 @@ An order that is not yet queued changes at once, and a plan made before the
 change can no longer be approved. An order that is already queued is changed
 or cancelled through a replacement plan: its unstarted jobs are withdrawn and
 the order changes only after the manager approves; started jobs still finish.
+To drop several queued orders, the agent calls `cancel_orders` once with all
+their IDs, so it builds one replacement plan for the whole batch instead of a
+replan per order. Orders from different approved plans cannot share a batch.
 
 ### Solar forecast decreases
 

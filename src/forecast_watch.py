@@ -53,6 +53,26 @@ LAST_LINE = {
     "English": "Ask me to propose it if you want the plan card.",
     "Arabic": "اطلب مني اقتراحها إذا أردت بطاقة الخطة.",
 }
+ROW_LABELS = {
+    "English": ("Old plan", "If we stay on the current plan", "New plan"),
+    "Arabic": ("الخطة القديمة", "إذا بقينا على الخطة الحالية", "الخطة الجديدة"),
+}
+DELAYED_HEADING = {
+    "English": "Delayed orders in the new plan:",
+    "Arabic": "الطلبات المتأخرة في الخطة الجديدة:",
+}
+NO_DELAYED = {
+    "English": "No orders are delayed.",
+    "Arabic": "لا يوجد طلبات متأخرة.",
+}
+UNSCHEDULABLE_HEADING = {
+    "English": "Orders that cannot be scheduled:",
+    "Arabic": "طلبات لا يمكن جدولتها:",
+}
+STAYING_BETTER = {
+    "English": "Staying on the current plan is better.",
+    "Arabic": "البقاء على الخطة الحالية أفضل.",
+}
 
 
 class ForecastUnavailable(Exception):
@@ -278,10 +298,10 @@ def detect(context, trigger: str = "event", force_refresh: bool = False) -> dict
     stored = plan.get("forecast_at_plan") or {}
     original_fc = dict(approved_fc)
     original_fc.update(stored)
-    # The weather-event path isolates the event: the same raw forecast with
-    # the plan's events against the current events. The monitor compares
-    # with the forecast stored when the plan was made, when it has one.
-    old_fc = original_fc if trigger == "monitor" else approved_fc
+    # Both paths compare against the forecast stored when the plan was
+    # approved. Dates missing from the stored forecast fall back to the
+    # current raw forecast plus the plan's weather events.
+    old_fc = original_fc
 
     jobs = plan.get("jobs", [])
     unstarted_keys = {_job_key(job) for job in unstarted}
@@ -542,31 +562,26 @@ def fallback_notice(report: dict, language: str = "English") -> str:
     """The deterministic notice: the same rows, no proposal, no buttons."""
     arabic = language == "Arabic"
     rows = report["rows"]
-    lines = [FIRST_LINE["Arabic" if arabic else "English"].format(plan_id=report["plan_id"]), ""]
-    labels = (
-        ("الخطة القديمة", "إذا بقينا على الخطة الحالية", "الخطة الجديدة") if arabic
-        else ("Old plan", "If we stay on the current plan", "New plan")
-    )
+    language = "Arabic" if arabic else "English"
+    lines = [FIRST_LINE[language].format(plan_id=report["plan_id"]), ""]
+    labels = ROW_LABELS[language]
     lines.append(_row_line(labels[0], rows["old_plan"], arabic))
     lines.append(_row_line(labels[1], rows["stay"], arabic))
     lines.append(_row_line(labels[2], rows["new_plan"], arabic))
     lines.append("")
     if report["delayed"]:
-        lines.append("الطلبات المتأخرة في الخطة الجديدة:" if arabic else "Delayed orders in the new plan:")
+        lines.append(DELAYED_HEADING[language])
         lines.extend(f"- {delayed_line(item)}" for item in report["delayed"])
     else:
-        lines.append("لا يوجد طلبات متأخرة." if arabic else "No orders are delayed.")
+        lines.append(NO_DELAYED[language])
     if report["unschedulable"]:
-        lines.append("طلبات لا يمكن جدولتها:" if arabic else "Orders that cannot be scheduled:")
+        lines.append(UNSCHEDULABLE_HEADING[language])
         lines.extend(
             f"- {item['order_id']} · P{item['priority']} · deadline {item['deadline']}: {item['reason']}"
             for item in report["unschedulable"]
         )
     if report["staying_is_better"]:
-        lines.append(
-            "البقاء على الخطة الحالية أفضل." if arabic
-            else "Staying on the current plan is better."
-        )
+        lines.append(STAYING_BETTER[language])
     lines.append("")
     lines.append(LAST_LINE["Arabic" if arabic else "English"])
     return "\n".join(lines)
@@ -587,6 +602,11 @@ def manager_language(user_id: int) -> str:
     return "English"
 
 
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2})?")
+NUMBER_RE = re.compile(r"(?<![\w.:-])\d+(?:\.\d+)?")
+LIST_MARKER_RE = re.compile(r"(?m)^\s*\d+[.)]\s+")
+
+
 def _allowed_numbers(value: Any, found: set[str]) -> set[str]:
     if isinstance(value, bool):
         return found
@@ -594,6 +614,10 @@ def _allowed_numbers(value: Any, found: set[str]) -> set[str]:
         number = float(value)
         for text in (str(value), f"{number:g}", f"{number:.1f}", f"{number:.2f}", f"{number:.3f}"):
             found.add(text)
+    elif isinstance(value, str):
+        # Dates, order IDs, and reasons are copied from the report too.
+        for token in re.findall(r"\d+(?:\.\d+)?", value):
+            found.add(token)
     elif isinstance(value, dict):
         for item in value.values():
             _allowed_numbers(item, found)
@@ -603,17 +627,84 @@ def _allowed_numbers(value: Any, found: set[str]) -> set[str]:
     return found
 
 
-def valid_agent_notice(text: str, report: dict) -> bool:
-    """Reject agent wording that invents numbers or leaks event details."""
+def _numbers_in(text: str, report: dict) -> list[float]:
+    """Numbers the agent wrote, ignoring plan IDs, order IDs, and dates."""
+    cleaned = LIST_MARKER_RE.sub("", text)
+    cleaned = DATE_RE.sub(" ", cleaned)
+    identifiers = {report["plan_id"]}
+    identifiers.update(item["order_id"] for item in report.get("delayed", []))
+    identifiers.update(item["order_id"] for item in report.get("unschedulable", []))
+    for identifier in identifiers:
+        cleaned = cleaned.replace(identifier, " ")
+    return [float(token) for token in NUMBER_RE.findall(cleaned)]
+
+
+def _row_matches(line: str, row: dict, report: dict) -> bool:
+    """True if the line has every row figure exactly once."""
+    remaining = _numbers_in(line, report)
+    for field in ROW_FIELDS:
+        target = float(row[field])
+        for index, number in enumerate(remaining):
+            if abs(number - target) <= 1e-9:
+                del remaining[index]
+                break
+        else:
+            return False
+    return True
+
+
+def _find_row_line(text: str, label: str) -> str | None:
+    """The single line that starts with a row label, if there is one."""
+    lines = []
+    for line in text.splitlines():
+        start = line.strip().lstrip("-•*# ").strip()
+        if start.startswith(label):
+            lines.append(line)
+    return lines[0] if len(lines) == 1 else None
+
+
+def _has_line(text: str, expected: str) -> bool:
+    return " ".join(expected.split()) in " ".join(text.split())
+
+
+def valid_agent_notice(text: str, report: dict, language: str = "English") -> bool:
+    """Reject agent wording that omits required rows or invents numbers."""
+    language = "Arabic" if language == "Arabic" else "English"
     if not text or report["plan_id"] not in text:
         return False
     if "EV-" in text or "%" in text or "٪" in text:
         return False
     if re.search(r"PLAN-[0-9a-f]{8}", text.replace(report["plan_id"], "")):
         return False  # A new plan has no plan ID yet.
-    allowed = _allowed_numbers(report, set())
-    for number in re.findall(r"\d+\.\d+", text):
-        if number not in allowed:
+
+    labels = ROW_LABELS[language]
+    for label, key in zip(labels, ("old_plan", "stay", "new_plan")):
+        line = _find_row_line(text, label)
+        if line is None or not _row_matches(line, report["rows"][key], report):
+            return False
+
+    if report["delayed"]:
+        if DELAYED_HEADING[language] not in text:
+            return False
+        for item in report["delayed"]:
+            if not _has_line(text, delayed_line(item)):
+                return False
+    elif not _has_line(text, NO_DELAYED[language]):
+        return False
+
+    if report["unschedulable"]:
+        if UNSCHEDULABLE_HEADING[language] not in text:
+            return False
+        for item in report["unschedulable"]:
+            if item["order_id"] not in text or item["reason"] not in text:
+                return False
+
+    if report["staying_is_better"] and not _has_line(text, STAYING_BETTER[language]):
+        return False
+
+    allowed = {float(token) for token in _allowed_numbers(report, set())}
+    for number in _numbers_in(text, report):
+        if not any(abs(number - value) <= 1e-9 for value in allowed):
             return False
     return True
 
@@ -644,7 +735,7 @@ def write_notice(user_id: int, report: dict, client=None, model: str | None = No
     text = None
     try:
         written = agent.compose_forecast_notice(report, language, client=client, model=model)
-        if valid_agent_notice(written, report):
+        if valid_agent_notice(written, report, language):
             text = _finish_lines(written, report, language)
         else:
             log("agent notice rejected (numbers or details not from the report); using the fallback")

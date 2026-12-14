@@ -38,6 +38,16 @@ def low_curve(date_str, peak_kw=80.0, loss_factor=0.8, force_refresh=False):
     return curve
 
 
+def high_curve(date_str, peak_kw=80.0, loss_factor=0.8, force_refresh=False):
+    """The raw forecast doubles after the plan was approved."""
+    curve = solar.SolarCurve(
+        [{"time": f"{date_str}T{h:02d}:00", "solar_kw": 2 * SUN_KW if 9 <= h < 16 else 0.0}
+         for h in range(24)]
+    )
+    curve.source = "test"
+    return curve
+
+
 def fallback_curve(date_str, peak_kw=80.0, loss_factor=0.8, force_refresh=False):
     curve = solar.SolarCurve([{"time": f"{date_str}T{h:02d}:00", "solar_kw": 0.0} for h in range(24)])
     curve.source = "fallback"
@@ -189,6 +199,12 @@ def main() -> None:
         factory.event(2, 200)
         check("a solar increase is silent", forecast_watch.check_for_notice(factory.context(), "event") is None)
         factory.events.clear()
+        # The raw forecast later doubles; a 70% event still leaves more solar
+        # than the plan was approved with, so it is not a decrease.
+        factory.event(6, 70)
+        check("an event is compared with the forecast at approval",
+              forecast_watch.detect(factory.context(solar_curve=high_curve), "event") is None)
+        factory.events.clear()
         factory.event(3, 10, "2026-12-25T08:00", "2026-12-26T08:00")
         check("an event after every deadline is silent",
               forecast_watch.check_for_notice(factory.context(), "event") is None)
@@ -271,6 +287,8 @@ def main() -> None:
         check("the fallback lists unschedulable orders separately with the reason",
               "Orders that cannot be scheduled:\n- ORD-13 · P2 · deadline 2026-12-16T17:00: not enough machine-hours"
               in text_en, text_en)
+        check("the fallback passes the notice validator",
+              forecast_watch.valid_agent_notice(text_en, report), text_en)
         check("a worse new plan: staying is said to be better and the new row stays",
               "Staying on the current plan is better." in text_en and "New plan:" in text_en, text_en)
         report.update(delayed=[], unschedulable=[], staying_is_better=False)
@@ -466,18 +484,42 @@ def main() -> None:
             name: {"cost_jod": 1.25, "co2_kg": 2.5, "solar_kwh": 30.0, "grid_kwh": 4.75, "on_time": 2, "late": 0}
             for name in ("old_plan", "stay", "new_plan")},
             "delayed": [], "unschedulable": [], "staying_is_better": False}
+        row = report["rows"]["old_plan"]
+        figures = (
+            f"cost {row['cost_jod']} JOD | CO2 {row['co2_kg']} kg | solar {row['solar_kwh']} kWh | "
+            f"grid {row['grid_kwh']} kWh | on time {row['on_time']}, late {row['late']}"
+        )
+        complete = (
+            "The solar forecast changed for approved plan PLAN-abcdef12.\n"
+            f"Old plan: {figures}\n"
+            f"If we stay on the current plan: {figures}\n"
+            f"New plan: {figures}\n"
+            "No orders are delayed.\n"
+            "Ask me to propose it if you want the plan card."
+        )
         sneaky = FakeClient([
             FakeResponse([tool_use("propose_plan", {"strategy": "replan"})]),
-            FakeResponse([text("The solar forecast changed for approved plan PLAN-abcdef12.\n"
-                               "Old plan: cost 1.25 JOD\nAsk me to propose it if you want the plan card.")]),
+            FakeResponse([text(complete)]),
         ])
         written = forecast_watch.write_notice(7, report, client=sneaky)
         tool_reply = sneaky.messages.calls[1]["messages"][-1]["content"][0]["content"]
         check("a proposal attempt during the notice is refused", "not available" in tool_reply, tool_reply)
-        check("the agent's wording is used and no plan is pending",
-              written.startswith("The solar forecast changed for approved plan PLAN-abcdef12.") and pending() == [],
-              written)
+        check("the complete agent wording is used and no plan is pending",
+              written == complete and pending() == [], written)
         check("the notice is in the conversation", database.get_chat_history(7)[-1]["text"] == written)
+        incomplete = FakeClient([FakeResponse([text(
+            "The solar forecast changed for approved plan PLAN-abcdef12.\n"
+            f"Old plan: {figures}\nNo orders are delayed.\n"
+            "Ask me to propose it if you want the plan card."
+        )])])
+        partial = forecast_watch.write_notice(7, report, client=incomplete)
+        check("an incomplete notice falls back to all three rows",
+              "If we stay on the current plan:" in partial and "New plan:" in partial, partial)
+        bad_count = complete.replace("on time 2, late 0", "on time 99, late 0")
+        count_inventor = FakeClient([FakeResponse([text(bad_count)])])
+        safe_count = forecast_watch.write_notice(7, report, client=count_inventor)
+        check("invented integer counts fall back to the Python notice",
+              "99" not in safe_count and "on time 2" in safe_count, safe_count)
         inventor = FakeClient([FakeResponse([text("The solar forecast changed for approved plan PLAN-abcdef12.\n"
                                                   "It will cost 9.99 JOD more.")])])
         safe = forecast_watch.write_notice(7, report, client=inventor)
@@ -503,6 +545,8 @@ def main() -> None:
         check("the Arabic fallback has the same rows",
               arabic.startswith("تغيّرت توقعات الطاقة الشمسية للخطة المعتمدة PLAN-abcdef12.")
               and "1.25" in arabic and "لا يوجد طلبات متأخرة." in arabic, arabic)
+        check("the Arabic fallback passes the notice validator",
+              forecast_watch.valid_agent_notice(arabic, report, "Arabic"), arabic)
         asked = FakeClient([FakeResponse([text("تغيّرت توقعات الطاقة الشمسية للخطة المعتمدة PLAN-abcdef12.")])])
         forecast_watch.write_notice(8, report, client=asked)
         check("the agent is asked to write in Arabic",

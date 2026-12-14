@@ -81,6 +81,8 @@ English or Arabic:
 - `ORD-3 should be 1200 units` · `Cancel ORD-6`: works before and after a plan
   is approved; after approval it becomes a replacement plan that changes the
   order only when you approve it (jobs that already started still finish)
+- `Cancel ORD-6 and ORD-7 together`: one call, one replacement plan for both;
+  the agent does not build a separate replan for each order
 - `Run the baseline plan for comparison` · `Find a cheaper plan`
 - `Add order ORD-RUSH: 4000 units by tomorrow 10:00, priority 1`: the order
   cannot meet its deadline (class C), so the agent compares alternatives (two

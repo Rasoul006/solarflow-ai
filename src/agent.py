@@ -132,23 +132,26 @@ Rules you must follow:
   get_factory_status and copy its values.
 - When the manager wants to change an order (quantity, deadline, or
   priority), call update_order with only the fields that change. When the
-  manager wants to drop an order, call cancel_order. If it is unclear which
-  order is meant, call list_orders and ask. Afterwards, say exactly what
-  changed, copied from the tool result, and that any plan proposed earlier
-  must be made again.
+  manager wants to drop one order, call cancel_order. When the manager wants
+  to drop several orders, call cancel_orders once with all of their IDs; do
+  not call cancel_order once per order, because each call would build a
+  separate replan. If it is unclear which order is meant, call list_orders
+  and ask. Afterwards, say exactly what changed, copied from the tool result,
+  and that any plan proposed earlier must be made again.
 - An order that is already planned is queued in the factory. Changing or
-  cancelling it returns a "replan" and changes nothing yet. Tell the manager
-  what the replan does (copy its numbers), then call
-  propose_plan(strategy="replan"). The order changes, and its unstarted jobs
-  are withdrawn, only after the manager approves. Jobs that already started
-  always finish. Do not call run_scheduler after such a change.
+  cancelling it returns a "replan" and changes nothing yet. For several
+  planned orders, cancel_orders returns one replan covering all of them. Tell
+  the manager what the replan does (copy its numbers), then call
+  propose_plan(strategy="replan") once. The orders change, and their unstarted
+  jobs are withdrawn, only after the manager approves. Jobs that already
+  started always finish. Do not call run_scheduler after such a change.
 - To make a plan, call run_scheduler (strategy "solarflow" unless the manager
   asks for the baseline). Then call propose_plan with the same strategy. The
   tool stores the plan that run_scheduler computed and adds the plan ID; you
   never pass plan numbers yourself.
 - After propose_plan, reply with the plan ID and the key totals copied from the
   tool result: solar kWh, grid kWh, cost in JOD, CO2 in kg, and on-time/late.
-- After add_order, or update_order / cancel_order on an active order, re-plan right away:
+- After add_order, or update_order / cancel_order / cancel_orders on an active order, re-plan right away:
   call run_scheduler and then propose_plan, so the manager sees the new full
   schedule for every active order, not only the changed one. Skip this only if
   the manager says not to plan yet.
@@ -279,10 +282,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "cancel_order",
         "description": (
-            "Cancel an order. An active order is cancelled at once. A planned order "
-            "(already queued after an approval) is not cancelled yet: the tool "
-            "returns a 'replan' that withdraws its jobs that have not started and "
-            "re-plans the rest; the order is cancelled only after the manager approves it."
+            "Cancel one order. Use cancel_orders instead when the manager wants to "
+            "cancel several orders together. An active order is cancelled at once. "
+            "A planned order (already queued after an approval) is not cancelled yet: "
+            "the tool returns a 'replan' that withdraws its jobs that have not started "
+            "and re-plans the rest; the order is cancelled only after the manager approves it."
         ),
         "input_schema": {
             "type": "object",
@@ -290,6 +294,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "order_id": {"type": "string", "description": "The order to cancel."}
             },
             "required": ["order_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cancel_orders",
+        "description": (
+            "Cancel several orders together in one call. Active orders are cancelled "
+            "at once. Planned orders return ONE 'replan' that withdraws all their "
+            "unstarted jobs and re-plans the rest together; they are cancelled only "
+            "after the manager approves that single replan. Never call cancel_order "
+            "once per order for a batch."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "order_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "Every order to cancel, in one call.",
+                }
+            },
+            "required": ["order_ids"],
             "additionalProperties": False,
         },
     },
@@ -652,6 +679,63 @@ def tool_cancel_order(arguments: dict, context: AgentContext) -> dict:
         )
     database.update_order_status(order_id, "cancelled")
     return {"cancelled": True, "order": database.get_order(order_id)}
+
+
+def tool_cancel_orders(arguments: dict, context: AgentContext) -> dict:
+    """Cancel several orders in one call, with at most one replacement plan."""
+    raw = arguments.get("order_ids")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("order_ids must be a non-empty list of order IDs")
+    order_ids: list[str] = []
+    for value in raw:
+        order_id = _order_id(value)
+        if order_id not in order_ids:
+            order_ids.append(order_id)
+
+    orders = []
+    for order_id in order_ids:
+        order = database.get_order(order_id)
+        if order is None:
+            raise ValueError(f"unknown order: {order_id}")
+        if order["status"] not in ("active", "planned"):
+            raise ValueError(
+                f"order {order_id} is {order['status']}; only active or planned orders "
+                "can be cancelled"
+            )
+        orders.append(order)
+
+    active = [order for order in orders if order["status"] == "active"]
+    planned = [order for order in orders if order["status"] == "planned"]
+    active_ids = [order["id"] for order in active]
+    result: dict = {
+        "action": "cancel",
+        "order_ids": order_ids,
+        "cancelled_now": active_ids,
+    }
+
+    if not planned:
+        for order in active:
+            database.update_order_status(order["id"], "cancelled")
+        result["changed_now"] = True
+        result["advice"] = (
+            f"Cancelled {', '.join(active_ids)} now. Re-plan the remaining active orders "
+            "with run_scheduler and propose_plan."
+        )
+        return result
+
+    # Build the single replan before touching anything, so a planning failure
+    # leaves every order as it was.
+    batch = _replan_cancel_batch(planned, context)
+    for order in active:
+        database.update_order_status(order["id"], "cancelled")
+    if active:
+        batch["changed_now"] = True
+        batch["cancelled_now"] = active_ids
+        batch["advice"] = (
+            f"Cancelled {', '.join(active_ids)} now. " + batch["advice"]
+        )
+    result.update(batch)
+    return result
 
 
 def tool_get_factory_config(arguments: dict, context: AgentContext) -> dict:
@@ -1277,57 +1361,89 @@ def reconcile_with_controller(context: AgentContext | None = None) -> list[str]:
     return closed
 
 
-def _replan_order_change(order: dict, action: str, changes: dict,
-                         context: AgentContext) -> dict:
-    """A replacement plan that cancels or changes one planned order.
+def _replan_plan_for(entries: list[tuple[dict, str, dict]],
+                     context: AgentContext) -> tuple[dict, dict]:
+    """One replacement plan that cancels or changes planned orders together.
 
-    Nothing changes now. The plan withdraws the unstarted jobs of the approved
-    plan that holds the order and re-plans that plan's other unstarted work;
-    approval.approve_plan applies the order change only after the manager
-    approves it.
+    ``entries`` is a list of (order, action, changes). Every order must still
+    have unstarted jobs in the same approved plan. Nothing changes now: the
+    plan withdraws all their unstarted jobs and re-plans the rest together.
+    Returns the plan and the details the tool result needs.
     """
-    order_id = order["id"]
-    holders = []
+    order_ids = [order["id"] for order, _, _ in entries]
+    holders: dict[str, list[tuple[dict, list[dict], list[dict], list[dict]]]] = {}
     for record in database.list_plans(["scheduled", "running"]):
-        _, _, unstarted = _replan_inputs(record, context)
-        if any(job["order_id"] == order_id for job in unstarted):
-            holders.append((record, unstarted))
-    if not holders:
+        orders, busy, unstarted = _replan_inputs(record, context)
+        held = {job["order_id"] for job in unstarted}
+        for order_id in order_ids:
+            if order_id in held:
+                holders.setdefault(order_id, []).append((record, orders, busy, unstarted))
+
+    missing = [order_id for order_id in order_ids if not holders.get(order_id)]
+    if missing:
         raise ValueError(
-            f"every job of {order_id} has already started or finished, so it can no "
-            "longer be changed or cancelled"
+            f"every job of {', '.join(missing)} has already started or finished, so it "
+            "can no longer be changed or cancelled"
         )
-    if len(holders) > 1:
-        raise ValueError(f"{order_id} is in more than one approved plan; ask for help")
-    record, _ = holders[0]
-    orders, busy, unstarted = _replan_inputs(record, context)
-    remaining = sum(int(j["units"]) for j in unstarted if j["order_id"] == order_id)
-    started_units = int(order["units"]) - remaining
+    repeated = [order_id for order_id in order_ids if len(holders[order_id]) > 1]
+    if repeated:
+        raise ValueError(f"{', '.join(repeated)} is in more than one approved plan; ask for help")
+    plan_ids = {holders[order_id][0][0]["plan_id"] for order_id in order_ids}
+    if len(plan_ids) > 1:
+        raise ValueError(
+            "the orders are in different approved plans (" + ", ".join(sorted(plan_ids))
+            + "); cancel each plan's orders separately"
+        )
 
-    after = dict(order)
-    if action == "cancel":
-        orders = [row for row in orders if row["id"] != order_id]
-        after["status"] = "cancelled"
-    else:
-        after.update(changes)
-        left = int(after["units"]) - started_units
-        if left <= 0:
-            raise ValueError(
-                f"{started_units} units of {order_id} have already started, so the "
-                f"order cannot be reduced to {after['units']} units"
+    record, orders, busy, unstarted = holders[order_ids[0]][0]
+    remaining = {
+        order_id: sum(int(job["units"]) for job in unstarted if job["order_id"] == order_id)
+        for order_id in order_ids
+    }
+    started = {
+        order["id"]: int(order["units"]) - remaining[order["id"]]
+        for order, _, _ in entries
+    }
+    cancels = {order["id"] for order, action, _ in entries if action == "cancel"}
+    orders = [row for row in orders if row["id"] not in cancels]
+
+    changes_out = []
+    cancel_ids = []
+    update_parts = []
+    for order, action, changes in entries:
+        order_id = order["id"]
+        after = dict(order)
+        if action == "cancel":
+            after["status"] = "cancelled"
+            cancel_ids.append(order_id)
+        else:
+            after.update(changes)
+            left = int(after["units"]) - started[order_id]
+            if left <= 0:
+                raise ValueError(
+                    f"{started[order_id]} units of {order_id} have already started, so the "
+                    f"order cannot be reduced to {after['units']} units"
+                )
+            for row in orders:
+                if row["id"] == order_id:
+                    row["units"] = left
+                    row["deadline"] = after["deadline"]
+                    row["priority"] = int(after["priority"])
+            update_parts.append(
+                f"Changes {order_id}: " + ", ".join(
+                    f"{field} {order[field]} -> {after[field]}" for field in changes
+                )
             )
-        for row in orders:
-            if row["id"] == order_id:
-                row["units"] = left
-                row["deadline"] = after["deadline"]
-                row["priority"] = int(after["priority"])
+        changes_out.append({
+            "order_id": order_id,
+            "action": action,
+            "before": {k: order[k] for k in ("units", "deadline", "priority", "status")},
+            "after": {k: after[k] for k in ("units", "deadline", "priority", "status")},
+        })
 
-    description = (
-        f"Cancels {order_id}" if action == "cancel"
-        else f"Changes {order_id}: " + ", ".join(
-            f"{field} {order[field]} -> {after[field]}" for field in changes
-        )
-    ) + f"; replaces the jobs of {record['plan_id']} that have not started."
+    parts = [f"Cancels {', '.join(cancel_ids)}"] if cancel_ids else []
+    description = "; ".join(parts + update_parts)
+    description += f"; replaces the jobs of {record['plan_id']} that have not started."
 
     if orders:
         inputs = _planning_inputs(context, orders=orders, busy=busy)
@@ -1346,22 +1462,36 @@ def _replan_order_change(order: dict, action: str, changes: dict,
     replan["replaces_plan_id"] = record["plan_id"]
     replan["option"] = "replan"
     replan["option_description"] = description
-    replan["order_change"] = {
-        "order_id": order_id,
-        "action": action,
-        "before": {k: order[k] for k in ("units", "deadline", "priority", "status")},
-        "after": {k: after[k] for k in ("units", "deadline", "priority", "status")},
+    replan["order_changes"] = changes_out
+    if len(changes_out) == 1:
+        # Keep the single-change shape that older stored plans and cards use.
+        replan["order_change"] = changes_out[0]
+    info = {
+        "record": record,
+        "unstarted": unstarted,
+        "remaining": remaining,
+        "started": started,
+        "changes": changes_out,
     }
     context.last_plans["replan"] = copy.deepcopy(replan)
+    return replan, info
+
+
+def _replan_order_change(order: dict, action: str, changes: dict,
+                         context: AgentContext) -> dict:
+    """A replacement plan that cancels or changes one planned order."""
+    replan, info = _replan_plan_for([(order, action, changes)], context)
+    order_id = order["id"]
+    change = info["changes"][0]
     return {
         "changed_now": False,
         "order_id": order_id,
         "action": action,
-        "before": replan["order_change"]["before"],
-        "after": replan["order_change"]["after"],
-        "replaces_plan_id": record["plan_id"],
-        "withdraws_unstarted_jobs": len(unstarted),
-        "already_started_units": started_units,
+        "before": change["before"],
+        "after": change["after"],
+        "replaces_plan_id": info["record"]["plan_id"],
+        "withdraws_unstarted_jobs": len(info["unstarted"]),
+        "already_started_units": info["started"][order_id],
         "replan": {
             "orders": [row["id"] for row in replan["orders"]],
             "jobs": len(replan["jobs"]),
@@ -1371,6 +1501,31 @@ def _replan_order_change(order: dict, action: str, changes: dict,
             f"{order_id} is already queued, so nothing has changed yet. Propose this "
             "replan with propose_plan(strategy='replan'); the order changes only "
             "after the manager approves it. Jobs that already started will finish."
+        ),
+    }
+
+
+def _replan_cancel_batch(orders: list[dict], context: AgentContext) -> dict:
+    """One replacement plan that cancels several planned orders together."""
+    replan, info = _replan_plan_for([(order, "cancel", {}) for order in orders], context)
+    order_ids = [order["id"] for order in orders]
+    return {
+        "changed_now": False,
+        "action": "cancel",
+        "order_ids": order_ids,
+        "cancelled_after_approval": order_ids,
+        "replaces_plan_id": info["record"]["plan_id"],
+        "withdraws_unstarted_jobs": len(info["unstarted"]),
+        "already_started_units": {oid: info["started"][oid] for oid in order_ids},
+        "replan": {
+            "orders": [row["id"] for row in replan["orders"]],
+            "jobs": len(replan["jobs"]),
+            "totals": replan["totals"],
+        },
+        "advice": (
+            f"{', '.join(order_ids)} are already queued, so nothing has changed yet. "
+            "Propose this single replan with propose_plan(strategy='replan'); the orders "
+            "change only after the manager approves it. Jobs that already started will finish."
         ),
     }
 
@@ -1664,11 +1819,12 @@ def tool_propose_plan(arguments: dict, context: AgentContext) -> dict:
         if strategy in ALTERNATIVE_OPTIONS:
             source = "compare_alternatives"
         elif strategy == "replan":
-            source = "check_plan_forecast, update_order, or cancel_order (it must return a replan)"
+            source = "check_plan_forecast, update_order, cancel_order, or cancel_orders (it must return a replan)"
         else:
             source = f"run_scheduler with strategy {strategy!r}"
         raise ValueError(f"call {source} before propose_plan")
-    if not plan.get("jobs") and not plan.get("order_change"):
+    if (not plan.get("jobs") and not plan.get("order_change")
+            and not plan.get("order_changes")):
         raise ValueError("the plan has no jobs, so there is nothing to approve")
     stored = copy.deepcopy(plan)
     plan_id = f"PLAN-{uuid.uuid4().hex[:8]}"
@@ -1689,6 +1845,8 @@ def tool_propose_plan(arguments: dict, context: AgentContext) -> dict:
     }
     if stored.get("replaces_plan_id"):
         result["replaces_plan_id"] = stored["replaces_plan_id"]
+    if stored.get("order_changes"):
+        result["order_changes"] = stored["order_changes"]
     if stored.get("order_change"):
         result["order_change"] = stored["order_change"]
     if superseded:
@@ -1903,6 +2061,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict, AgentContext], dict]] = {
     "add_order": tool_add_order,
     "update_order": tool_update_order,
     "cancel_order": tool_cancel_order,
+    "cancel_orders": tool_cancel_orders,
     "get_factory_config": tool_get_factory_config,
     "get_clock": tool_get_clock,
     "get_factory_status": tool_get_factory_status,

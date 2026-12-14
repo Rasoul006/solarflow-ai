@@ -178,6 +178,7 @@ def main() -> None:
             "add_order",
             "update_order",
             "cancel_order",
+            "cancel_orders",
             "get_factory_config",
             "get_clock",
             "get_solar_forecast",
@@ -947,6 +948,100 @@ def main() -> None:
             os.environ.pop("MANAGER_KEY", None)
         else:
             os.environ["MANAGER_KEY"] = previous_key
+
+    # 18b. Cancelling several orders is one call and at most one replan.
+    with temp_db():
+        database.save_order("ORD-X", 200, "2026-12-17T17:00", 1)
+        database.save_order("ORD-Y", 150, "2026-12-17T17:00", 2)
+        active_context = make_context()
+        batch = run_tool("cancel_orders", {"order_ids": ["ORD-X", "ORD-Y"]}, active_context)
+        check("a batch of active orders is cancelled in one call",
+              batch.get("changed_now") is True
+              and batch.get("cancelled_now") == ["ORD-X", "ORD-Y"]
+              and database.get_order("ORD-X")["status"] == "cancelled"
+              and database.get_order("ORD-Y")["status"] == "cancelled", batch)
+        check("cancel_orders is offered to the model", "cancel_orders" in agent.TOOL_NAMES)
+        check("the prompt asks for one batch call",
+              "call cancel_orders once with all of their IDs" in agent.SYSTEM_PROMPT)
+        check("cancel_orders needs at least one ID",
+              "order_ids must be a non-empty list" in
+              run_tool("cancel_orders", {"order_ids": []}, active_context).get("error", ""))
+
+    with temp_db():
+        database.save_order("ORD-P1", 120, "2026-12-17T17:00", 1)
+        database.save_order("ORD-P2", 90, "2026-12-17T17:00", 2)
+        database.save_order("ORD-P3", 80, "2026-12-17T17:00", 3)
+        setup_context = make_context()
+        run_tool("run_scheduler", {}, setup_context)
+        plan_id = run_tool("propose_plan", {}, setup_context)["plan_id"]
+        plan = database.get_plan(plan_id)
+        database.set_plan_status(plan_id, "scheduled", approval_id="APR-batch")
+        for oid in ("ORD-P1", "ORD-P2", "ORD-P3"):
+            database.update_order_status(oid, "planned")
+        queue = [dict(job, plan_id=plan_id, started=False) for job in plan["jobs"]]
+        planned_context = make_context(get_json=stub_with_queue(queue))
+
+        batch = run_tool("cancel_orders", {"order_ids": ["ORD-P1", "ORD-P2"]}, planned_context)
+        check("cancelling planned orders waits for approval",
+              batch.get("changed_now") is False
+              and batch.get("cancelled_after_approval") == ["ORD-P1", "ORD-P2"]
+              and database.get_order("ORD-P1")["status"] == "planned", batch)
+        check("the batch makes one replan that keeps the third order",
+              batch.get("replan", {}).get("orders") == ["ORD-P3"], batch)
+        proposed = run_tool("propose_plan", {"strategy": "replan"}, planned_context)
+        stored = database.get_plan(proposed["plan_id"])
+        check("the stored batch plan records both cancellations",
+              [change["order_id"] for change in stored.get("order_changes", [])]
+              == ["ORD-P1", "ORD-P2"] and "order_change" not in stored, stored)
+        check("the batch replan is not stale", approval.changed_orders(stored) == [],
+              approval.changed_orders(stored))
+        card = approval.format_plan_card(proposed["plan_id"], stored)
+        check("the card lists both cancelled orders",
+              "Cancels orders ORD-P1, ORD-P2 after approval." in card, card)
+        previous_key = os.environ.get("MANAGER_KEY")
+        os.environ["MANAGER_KEY"] = "test-key"
+        try:
+            message = approval.approve_plan(proposed["plan_id"], http=FakeHttp())
+        finally:
+            if previous_key is None:
+                os.environ.pop("MANAGER_KEY", None)
+            else:
+                os.environ["MANAGER_KEY"] = previous_key
+        check("approval cancels every order in the batch",
+              database.get_order("ORD-P1")["status"] == "cancelled"
+              and database.get_order("ORD-P2")["status"] == "cancelled"
+              and "ORD-P1 cancelled" in message and "ORD-P2 cancelled" in message, message)
+        check("the remaining order stays planned",
+              database.get_order("ORD-P3")["status"] == "planned",
+              database.get_order("ORD-P3"))
+
+    with temp_db():
+        for oid in ("ORD-D1", "ORD-D2"):
+            database.save_order(oid, 100, "2026-12-17T17:00", 1)
+            database.update_order_status(oid, "planned")
+        database.create_plan({
+            "plan_id": "PLAN-first",
+            "orders": [{"id": "ORD-D1", "units": 100,
+                        "deadline": "2026-12-17T17:00", "priority": 1}],
+        }, status="scheduled")
+        database.create_plan({
+            "plan_id": "PLAN-second",
+            "orders": [{"id": "ORD-D2", "units": 100,
+                        "deadline": "2026-12-17T17:00", "priority": 1}],
+        }, status="scheduled")
+        split_queue = [
+            {"machine_id": "M1", "order_id": oid, "units": 100,
+             "start_at": "2026-12-16T09:00", "end_at": "2026-12-16T10:00",
+             "plan_id": plan, "started": False}
+            for oid, plan in (("ORD-D1", "PLAN-first"), ("ORD-D2", "PLAN-second"))
+        ]
+        split_context = make_context(get_json=stub_with_queue(split_queue))
+        refused = run_tool("cancel_orders", {"order_ids": ["ORD-D1", "ORD-D2"]}, split_context)
+        check("a batch cannot span approved plans",
+              "different approved plans" in refused.get("error", ""), refused)
+        check("a refused batch changes nothing",
+              database.get_order("ORD-D1")["status"] == "planned"
+              and database.get_order("ORD-D2")["status"] == "planned")
 
     # 19. The factory's solar meter far below the forecast counts as a
     #     change (proposal step 8, actual vs forecast) and can offer a replan.
