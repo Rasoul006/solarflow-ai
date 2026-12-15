@@ -68,7 +68,7 @@ medium-industry tariff:
 | Alternative: two machines | 306.40 | 18.608 | 140.49 | 8/8 |
 
 Same inputs; the saving comes only from when and where jobs run.
-1008 automated checks pass (`src/test_*.py`).
+About 1,000 automated checks pass (`src/test_*.py`).
 
 ## 6. Estimated monthly operating cost
 

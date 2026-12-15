@@ -550,7 +550,7 @@ def _optimize_with_ortools(
     for index, slot in enumerate(pool):
         for order_id in order_ids:
             if slot["end"] <= deadlines[order_id]:
-                x[order_id, index] = model.NewBoolVar(f"x_{order_id}_{index}")
+                x[order_id, index] = model.new_bool_var(f"x_{order_id}_{index}")
 
     # One order per machine-hour.
     by_slot: dict[int, list] = defaultdict(list)
@@ -558,7 +558,7 @@ def _optimize_with_ortools(
         by_slot[index].append(var)
     for variables in by_slot.values():
         if len(variables) > 1:
-            model.AddAtMostOne(variables)
+            model.add_at_most_one(variables)
 
     # Every order gets enough units.
     for order_id in order_ids:
@@ -570,7 +570,7 @@ def _optimize_with_ortools(
         if not terms:
             summary["status"] = "no_capacity"
             return summary
-        model.Add(sum(terms) >= units[order_id])
+        model.add(sum(terms) >= units[order_id])
 
     # Optional limit on machines per order.
     if max_machines is not None:
@@ -581,9 +581,9 @@ def _optimize_with_ortools(
                     continue
                 machine_id = pool[index]["machine"]["id"]
                 if machine_id not in machine_vars:
-                    machine_vars[machine_id] = model.NewBoolVar(f"y_{order_id}_{machine_id}")
-                model.AddImplication(var, machine_vars[machine_id])
-            model.Add(sum(machine_vars.values()) <= max_machines)
+                    machine_vars[machine_id] = model.new_bool_var(f"y_{order_id}_{machine_id}")
+                model.add_implication(var, machine_vars[machine_id])
+            model.add(sum(machine_vars.values()) <= max_machines)
 
     hour_info = {slot["start"]: (float(slot["solar_kw"]), int(slot["price_fils"])) for slot in pool}
 
@@ -596,8 +596,8 @@ def _optimize_with_ortools(
         solar_kw, price = hour_info[hour]
         solar10 = int(math.floor(solar_kw * _TENTH_KW))
         max_load = fixed_load[hour] + sum(power for power, _ in entries)
-        grid = model.NewIntVar(0, max_load, f"g_{hour:%m%d%H}")
-        model.Add(grid >= fixed_load[hour] + sum(power * var for power, var in entries) - solar10)
+        grid = model.new_int_var(0, max_load, f"g_{hour:%m%d%H}")
+        model.add(grid >= fixed_load[hour] + sum(power * var for power, var in entries) - solar10)
         cost_terms.append((price + GRID_PENALTY_FILS) * grid)
 
     # Machine starts: a machine that runs in an hour after standing still
@@ -615,33 +615,33 @@ def _optimize_with_ortools(
         indexes.sort(key=lambda i: pool[i]["start"])
         previous = None
         for index in indexes:
-            start = model.NewBoolVar(f"start_{index}")
+            start = model.new_bool_var(f"start_{index}")
             running = sum(on_terms[index])
             if previous is not None and pool[previous]["end"] == pool[index]["start"]:
-                model.Add(start >= running - sum(on_terms[previous]))
+                model.add(start >= running - sum(on_terms[previous]))
             else:
-                model.Add(start >= running)
+                model.add(start >= running)
             start_terms.append(start)
             previous = index
 
     # Machine-hours used: a tiny tie-break against needless extra hours.
     energy_terms = [power10(pool[index]) * var for (order_id, index), var in x.items()]
 
-    model.Minimize(
+    model.minimize(
         _COST_WEIGHT * sum(cost_terms) + _START_WEIGHT * sum(start_terms) + sum(energy_terms)
     )
 
     # The greedy plan as a hint: the solver starts from it and only improves.
     for (order_id, index), var in x.items():
-        model.AddHint(var, 1 if pool[index]["used_by"] == order_id else 0)
+        model.add_hint(var, 1 if pool[index]["used_by"] == order_id else 0)
 
     solver = cp_model.CpSolver()
     solver.parameters.num_workers = ORTOOLS_WORKERS
     solver.parameters.interleave_search = True
     solver.parameters.random_seed = 0
     solver.parameters.max_deterministic_time = ORTOOLS_DETERMINISTIC_TIME
-    status = solver.Solve(model)
-    status_name = solver.StatusName(status)
+    status = solver.solve(model)
+    status_name = solver.status_name(status)
     summary["status"] = status_name.lower()
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return summary
@@ -655,7 +655,7 @@ def _optimize_with_ortools(
             slot["units"] = 0
     chosen: dict[str, list[dict]] = defaultdict(list)
     for (order_id, index), var in x.items():
-        if solver.Value(var):
+        if solver.value(var):
             chosen[order_id].append(pool[index])
     chosen = _relabel_contiguous(chosen, deadlines)
     for order_id in order_ids:

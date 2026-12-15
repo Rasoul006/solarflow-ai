@@ -101,7 +101,7 @@ The agent remembers the last 20 messages; `/new` starts a fresh conversation.
 
 ## Tests
 
-1008 automated checks, no API key needed:
+About 1,000 automated checks (the count varies slightly with the solver), no API key needed:
 `python src/test_scheduler.py` (and `test_controller`, `test_database`,
 `test_agent`, `test_telegram`, `test_cli`, `test_solar`, `test_forecast`).
 
