@@ -62,8 +62,9 @@ solar** and labels the curve as a fallback. It never invents a solar curve.
 | Partial peak | 14:00–17:00 and 23:00–05:00 | 69 fils/kWh | 120 fils/kWh |
 | Peak | 17:00–23:00 | 79 fils/kWh | 130 fils/kWh |
 
-Six prices (3 periods × 2 classes). The prices in force at run time must be
-re-checked before the final submission.
+Six prices (3 periods × 2 classes). These are the published prices at launch
+(July 2024); if EMRC publishes new prices, only `data/tariff.json` needs
+updating.
 
 1 JOD = 1000 fils. Only the energy charge is modelled; fixed and demand
 charges are left out because the schedule does not change them in this
