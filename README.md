@@ -16,11 +16,19 @@ RoboCraft 2.0.0 · Green Economy & Energy track · Team 3lBaraka
 ## Requirements
 
 - Python 3.10 or newer (tested on Python 3.12), and internet access
-- The libraries in `requirements.txt` (exact tested versions; installed in the steps below)
+- The libraries in `requirements.txt` (exact tested versions; installed in step 2)
 - An Anthropic API key
-- Only for the Telegram bot: a bot token from [@BotFather](https://t.me/BotFather)
+- A Telegram account and a bot token (step 1)
 
-## Run (one command, no Telegram)
+## Run with Telegram
+
+**1. Create your bot (one time).** In Telegram, open
+[@BotFather](https://t.me/BotFather), send `/newbot`, choose a name and a
+username ending in `bot`, and copy the token it sends you.
+Optional: send any message to [@userinfobot](https://t.me/userinfobot) to get
+your numeric user ID.
+
+**2. Install.**
 
 ```bash
 git clone https://github.com/Rasoul006/solarflow-ai.git
@@ -31,37 +39,49 @@ python -m venv venv
 pip install -r requirements.txt
 ```
 
-Create a file named `.env` in the project folder with one line:
+**3. Settings.** Copy `.env.example` to `.env` (Windows: `copy .env.example .env`,
+macOS/Linux: `cp .env.example .env`) and fill in:
 
 ```text
-ANTHROPIC_API_KEY=your-key-here
+ANTHROPIC_API_KEY=your-anthropic-key
+TELEGRAM_BOT_TOKEN=the-token-from-botfather
+MANAGER_KEY=any-long-random-text
+MANAGER_USER_ID=your-user-id
 ```
 
-Then run:
+`MANAGER_USER_ID` is optional: with it, only you can approve and forecast
+alerts reach you. Leave the other lines as they are. To generate a
+`MANAGER_KEY`:
+`python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+**4. Start.** Open three terminals in the project folder, activate the venv in
+each, and run one command in each:
 
 ```bash
-python src/cli.py
+# Terminal 1: the simulated factory controller (keep it running)
+flask --app src/controller run
+
+# Terminal 2: load the 8 sample orders (deadlines move to the coming days)
+python src/seed.py --start now
+
+# Terminal 3: the Telegram bot (keep it running)
+python src/telegram_bot.py
 ```
 
-This starts the simulated factory, loads 8 sample orders, fetches the real
-solar forecast, and opens a chat. Watch the factory at
-<http://127.0.0.1:5000/dashboard>. Options: `--batch 2` / `--batch 3` (other
-orders), `--keep` (keep the last run's data), `--port 5001` (if port 5000 is
-busy; on macOS it is often taken by AirPlay).
+Then open the factory dashboard at <http://127.0.0.1:5000/dashboard>. It loads
+the real solar forecast and shows the machines, the meter, and the clock.
 
-To use Telegram instead, see [docs/RUNNING.md](docs/RUNNING.md).
+## Sample case (Telegram)
 
-## Sample case
-
-| Step | You type | What you should see |
+| Step | You do | What you should see |
 |---|---|---|
-| 1 | `Plan all active orders` | A plan card: each order's machine and hours, solar kWh, grid kWh, cost (JOD), CO₂ (kg), class A/B/C, risks |
-| 2 | (the chat asks `Approve plan PLAN-…? (yes/no)`) | **Human approval point.** Nothing has run yet |
-| 3 | `yes` | The controller queues the jobs and confirms |
-| 4 | `/tick 16` | The clock moves 16 hours. Machines work only 06:00–20:00, so this reaches the next work day from any start time; jobs start and finish (also on the dashboard) |
-| 5 | `/commands` | The controller's log: QUEUE, START, FINISH |
+| 1 | Open your bot and send `/start` | A welcome message with examples and the order priorities |
+| 2 | Send `Plan all active orders` | The agent's answer and a plan card: each order's machine and hours, solar kWh, grid kWh, cost (JOD), CO₂ (kg), class A/B/C, risks, and the saving against the baseline |
+| 3 | Look at the **Approve / Reject** buttons under the card | **Human approval point.** Nothing has run yet |
+| 4 | Press **Approve** | The controller queues the jobs and the bot confirms |
+| 5 | On the dashboard, use **Go to date and time** to move the clock to the next day | Machines start and finish their jobs; the meter shows load, solar, and grid |
 
-Answer `no` at step 2 and nothing is queued.
+Press **Reject** at step 4 and nothing is queued.
 
 Expected numbers for these 8 orders from 13 Dec 2026 08:00 (real forecast of
 12 Dec; numbers change with the weather):
@@ -70,6 +90,25 @@ Expected numbers for these 8 orders from 13 Dec 2026 08:00 (real forecast of
 |---|---:|---:|---:|---:|
 | Baseline: earliest start | 692.54 | 45.322 | 317.52 | 8/8 |
 | **SolarFlow (OR-Tools)** | **336.03** | **20.372** | **154.06** | 8/8 |
+
+## Extra: run without Telegram (terminal chat)
+
+If you do not have a Telegram bot, the same agent runs in a terminal chat with
+one command. After steps 2–3 above (only `ANTHROPIC_API_KEY` is needed):
+
+```bash
+python src/cli.py
+```
+
+This starts the controller, loads the 8 sample orders, and opens a chat. Type
+`Plan all active orders`, answer `yes` to the approval question, then
+`/tick 16` to move to the next work day and `/commands` to see the
+controller's log (QUEUE, START, FINISH). Options: `--batch 2` / `--batch 3`
+(other orders), `--keep` (keep the last run's data), `--port 5001` (if port
+5000 is busy; on macOS it is often taken by AirPlay).
+
+More settings, fixed-date runs, and troubleshooting:
+[docs/RUNNING.md](docs/RUNNING.md).
 
 ## Sample inputs
 
@@ -97,7 +136,7 @@ English or Arabic:
 - An off-topic question: the agent politely declines
 
 The agent remembers the last 20 messages; `/new` starts a fresh conversation.
-`/help` lists all chat commands; `/quit` stops.
+In the terminal chat, `/help` lists all commands and `/quit` stops.
 
 ## Tests
 

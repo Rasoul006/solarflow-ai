@@ -29,7 +29,7 @@ Approve ─► POST /schedule ─► simulated queue ─► command log
 | OR-Tools CP-SAT | Minimises grid cost (small grid-kWh penalty, solar first) under deadlines, one order per machine-hour, machine limit |
 | SQLite | Orders, plans, approvals, events |
 | Flask controller | Simulated factory PLC: validates approvals, queues jobs, logs commands |
-| python-telegram-bot | Manager chat with Approve/Reject/Alternatives buttons |
+| python-telegram-bot | Manager chat with Approve/Reject buttons |
 | fpdf2 | Plan and monthly PDF reports |
 
 The agent gathers orders, forecast, and tariff, runs the scheduler, classes each
