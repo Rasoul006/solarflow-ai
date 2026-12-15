@@ -7,3 +7,4 @@ data/solar_curve.json
 reports/
 data/demo.db
 data/*.db
+.DS_Store

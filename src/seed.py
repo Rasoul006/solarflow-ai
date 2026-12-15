@@ -3,7 +3,8 @@
 ``data/orders.json`` holds about one month of synthetic orders (20), in
 three weekly batches. Each run of the prototype plans one batch, so 5-10
 orders are active at a time, as in the proposal. Batch 1 (8 orders, dated
-5-9 December 2026) is the default demo.
+22-26 December 2026) is the default demo; without ``--start`` the deadlines
+in ``data/orders.json`` are used as they are.
 
 ``--start`` shifts every deadline by the same whole number of days, keeping
 their relative spacing, so the first deadline falls at least

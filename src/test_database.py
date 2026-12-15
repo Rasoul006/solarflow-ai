@@ -369,13 +369,27 @@ def main() -> None:
             )
 
             # --- Seed date shifting -------------------------------------
+            # The checks below are relative to the start so they keep holding
+            # when the sample deadlines in data/orders.json move.
             samples = seed.load_orders()
-            shifted, days = seed.shift_orders(samples, "2026-12-16T08:00")
-            check("seed shifts the demo start by 11 days", days == 11, days)
+            start = datetime.fromisoformat("2026-12-16T08:00")
+            raw_earliest = min(datetime.fromisoformat(order["deadline"]) for order in samples)
+            shifted, days = seed.shift_orders(samples, start)
+            earliest = min(datetime.fromisoformat(order["deadline"]) for order in shifted)
             check(
-                "every seeded deadline is on or after 16 December",
-                all(order["deadline"] >= "2026-12-16T00:00" for order in shifted),
-                shifted,
+                "seed shifts deadlines by whole days",
+                (earliest - raw_earliest) % timedelta(days=1) == timedelta(0),
+                days,
+            )
+            check(
+                "the first deadline clears the 10-hour lead",
+                earliest >= start + timedelta(hours=seed.MIN_LEAD_HOURS),
+                earliest,
+            )
+            check(
+                "the first deadline is less than a day beyond that lead",
+                earliest < start + timedelta(hours=seed.MIN_LEAD_HOURS + 24),
+                earliest,
             )
             check(
                 "shifting preserves relative spacing",
@@ -388,14 +402,17 @@ def main() -> None:
                 ),
             )
             check(
-                "the earliest deadline lands on the start date",
-                min(order["deadline"] for order in shifted).startswith("2026-12-16"),
+                "shifting keeps the deadline time of day",
+                [order["deadline"][11:] for order in shifted]
+                == [order["deadline"][11:] for order in samples],
             )
             late_start, late_days = seed.shift_orders(samples, "2026-12-16T15:00")
+            late_earliest = min(datetime.fromisoformat(o["deadline"]) for o in late_start)
             check(
-                "an afternoon start moves the first deadline to the next day",
-                late_days == 12 and min(o["deadline"] for o in late_start).startswith("2026-12-17"),
-                (late_days, min(o["deadline"] for o in late_start)),
+                "an afternoon start clears the lead after midnight",
+                late_days == days + 1
+                and late_earliest >= datetime.fromisoformat("2026-12-17T01:00"),
+                (late_days, late_earliest),
             )
             now_shifted, _ = seed.shift_orders(samples, "now")
             earliest_now = datetime.fromisoformat(min(o["deadline"] for o in now_shifted))
