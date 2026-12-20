@@ -1,0 +1,321 @@
+"""End-to-end tests for order names, start times, locks, and machine stops.
+
+Run from the project root:
+
+    ./venv/bin/python src/test_features.py
+
+The real controller runs in-process (Flask test client), the database is a
+temporary file, and the solar forecast is a fixed curve. No API key, no
+internet, no Telegram.
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+os.environ["MANAGER_KEY"] = "test-features-key"
+
+import agent
+import approval
+import controller
+import database
+import solar
+from agent import AgentContext, run_tool
+
+BASE = "http://factory.test"
+CLIENT = controller.app.test_client()
+START = "2026-12-16T08:00"
+
+
+def check(label: str, condition: bool, detail: object = "") -> None:
+    if condition:
+        print(f"PASS  {label}")
+    else:
+        raise AssertionError(f"FAIL  {label}  {detail}")
+
+
+def _path(url: str) -> str:
+    assert url.startswith(BASE), url
+    return url[len(BASE):] or "/"
+
+
+def get_json(url: str, timeout: float = 10.0) -> dict:
+    response = CLIENT.get(_path(url))
+    assert response.status_code < 400, (url, response.get_json())
+    return response.get_json()
+
+
+def post_json(url: str, body: dict | None = None, timeout: float = 10.0) -> dict:
+    response = CLIENT.post(_path(url), json=body or {})
+    data = response.get_json() or {}
+    if response.status_code >= 400:
+        raise ValueError(data.get("error", f"HTTP {response.status_code}"))
+    return data
+
+
+class Reply:
+    def __init__(self, response):
+        self.status_code = response.status_code
+        self._body = response.get_json()
+
+    def json(self):
+        return self._body
+
+
+class Http:
+    """What approval.py uses, routed to the in-process controller."""
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        return Reply(CLIENT.post(_path(url), json=json, headers=headers or {}))
+
+    def get(self, url, timeout=None):
+        return Reply(CLIENT.get(_path(url)))
+
+
+def sunny(date_str: str, peak_kw: float = 80.0, loss_factor: float = 0.8, force_refresh: bool = False):
+    hours = [
+        {"time": f"{date_str}T{hour:02d}:00", "solar_kw": 40.0 if 9 <= hour < 16 else 0.0}
+        for hour in range(24)
+    ]
+    curve = solar.SolarCurve(hours)
+    curve.source = "test"
+    return curve
+
+
+@contextmanager
+def fresh_factory():
+    previous = os.environ.get("SOLARFLOW_DB"), os.environ.get("FACTORY_URL")
+    with tempfile.TemporaryDirectory() as directory:
+        os.environ["SOLARFLOW_DB"] = str(Path(directory) / "test.db")
+        os.environ["FACTORY_URL"] = BASE
+        database.init_db()
+        CLIENT.post("/reset", json={"clock": START})
+        try:
+            yield AgentContext(
+                factory_url=BASE, get_json=get_json, post_json=post_json, solar_curve=sunny,
+                reports_dir=Path(directory) / "reports",
+            )
+        finally:
+            for key, value in zip(("SOLARFLOW_DB", "FACTORY_URL"), previous):
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+
+def plan_and_approve(context: AgentContext, strategy: str = "solarflow") -> str:
+    if strategy == "replan":
+        proposed = run_tool("propose_plan", {"strategy": "replan"}, context)
+    else:
+        planned = run_tool("run_scheduler", {"strategy": strategy}, context)
+        assert "error" not in planned, planned
+        proposed = run_tool("propose_plan", {"strategy": strategy}, context)
+    assert "plan_id" in proposed, proposed
+    message = approval.approve_plan(proposed["plan_id"], http=Http())
+    assert "approved" in message, message
+    return proposed["plan_id"]
+
+
+def queued_jobs() -> list[dict]:
+    jobs = []
+    for machine in get_json(f"{BASE}/schedule")["machines"]:
+        jobs.extend(machine["queue"])
+    return jobs
+
+
+def test_names() -> None:
+    with fresh_factory() as context:
+        added = run_tool("add_order", {"name": "أبو محمد", "units": 200,
+                                       "deadline": "2026-12-17T18:00", "priority": 2}, context)
+        check("an order is added by name", added.get("saved") is True, added)
+        check("the internal ID is made automatically", added["order"]["id"] == "ORD-1", added)
+        again = run_tool("add_order", {"name": "ابو محمد", "units": 50,
+                                       "deadline": "2026-12-17T18:00", "priority": 2}, context)
+        check("a second open order with the same name is refused",
+              "already called" in again.get("error", ""), again)
+        run_tool("add_order", {"name": "Al Noor Bakery", "units": 100,
+                               "deadline": "2026-12-18T12:00", "priority": 1}, context)
+        found = agent.resolve_order("ابو محمد")
+        check("names match without Arabic hamza differences", found["name"] == "أبو محمد", found)
+        check("a name with the word 'order' in front still matches",
+              agent.resolve_order("طلب أبو محمد")["id"] == "ORD-1")
+        check("a unique part of a name matches", agent.resolve_order("noor")["name"] == "Al Noor Bakery")
+        renamed = run_tool("update_order", {"order": "أبو محمد", "new_name": "أبو محمد - كراسي"}, context)
+        check("an order can be renamed", renamed["order"]["name"] == "أبو محمد - كراسي", renamed)
+        listed = run_tool("list_orders", {}, context)
+        check("list_orders shows names", {o["name"] for o in listed["orders"]}
+              == {"أبو محمد - كراسي", "Al Noor Bakery"}, listed)
+        past = run_tool("add_order", {"name": "Late one", "units": 10,
+                                      "deadline": "2026-12-15T10:00", "priority": 2}, context)
+        check("a deadline in the past is refused", "already passed" in past.get("error", ""), past)
+
+        plan_id = plan_and_approve(context)
+        names = {job["order_name"] for job in queued_jobs()}
+        check("the factory queue carries the order names",
+              names == {"أبو محمد - كراسي", "Al Noor Bakery"}, names)
+        machines = get_json(f"{BASE}/machines")["machines"]
+        check("machines show the name of their job",
+              any(m.get("job_name") in names for m in machines), machines)
+        card = approval.format_plan_card(plan_id, database.get_plan(plan_id))
+        check("the plan card shows names, not IDs", "ORD-" not in card and "Al Noor Bakery" in card, card)
+
+
+def test_start_times() -> None:
+    with fresh_factory() as context:
+        run_tool("add_order", {"name": "Material Thursday", "units": 100, "deadline": "2026-12-18T18:00",
+                               "priority": 1, "earliest_start": "2026-12-17T10:00"}, context)
+        past = run_tool("add_order", {"name": "Exactly 7", "units": 100, "deadline": "2026-12-18T18:00",
+                                      "priority": 2, "fixed_start": "2026-12-16T07:00"}, context)
+        check("a fixed start in the past is refused", "already passed" in past.get("error", ""), past)
+        run_tool("add_order", {"name": "Exactly 7", "units": 100, "deadline": "2026-12-18T18:00",
+                               "priority": 2, "fixed_start": "2026-12-17T06:00"}, context)
+        bad = run_tool("update_order", {"order": "Exactly 7", "fixed_start": "2026-12-16T07:30"}, context)
+        check("a start not on the hour is refused", "on the hour" in bad.get("error", ""), bad)
+        run_tool("update_order", {"order": "Exactly 7", "fixed_start": "2026-12-17T07:00"}, context)
+        plan = run_tool("run_scheduler", {}, context)
+        rows = {row["name"]: row for row in plan["orders"]}
+        jobs = {}
+        for job in plan["jobs"]:
+            jobs.setdefault(job["order_name"], []).append(job["start_at"])
+        check("an earliest start is respected", min(jobs["Material Thursday"]) >= "2026-12-17T10:00", jobs)
+        check("a fixed start starts exactly then", min(jobs["Exactly 7"]) == "2026-12-17T07:00", jobs)
+        check("the plan rows show the start constraints",
+              rows["Material Thursday"].get("earliest_start") == "2026-12-17T10:00"
+              and rows["Exactly 7"].get("fixed_start") == "2026-12-17T07:00", rows)
+        cleared = run_tool("update_order", {"order": "Exactly 7", "fixed_start": "none"}, context)
+        check("a fixed start can be removed", "fixed_start" not in cleared["order"], cleared)
+
+        plan_and_approve(context)
+        change = run_tool("update_order", {"order": "Material Thursday",
+                                           "earliest_start": "2026-12-18T09:00"}, context)
+        check("a start change on a planned order returns a replan",
+              change.get("changed_now") is False and change.get("replan"), change)
+        replan = context.last_plans["replan"]
+        starts = [j["start_at"] for j in replan["jobs"] if j["order_name"] == "Material Thursday"]
+        check("the replan respects the new earliest start", starts and min(starts) >= "2026-12-18T09:00", starts)
+        plan_and_approve(context, "replan")
+        stored = database.get_order(agent.resolve_order("Material Thursday")["id"])
+        check("approval applies the new earliest start", stored["earliest_start"] == "2026-12-18T09:00", stored)
+
+
+def test_more_units_after_start() -> None:
+    with fresh_factory() as context:
+        run_tool("add_order", {"name": "Growing", "units": 100, "deadline": "2026-12-17T18:00",
+                               "priority": 1}, context)
+        plan_and_approve(context)
+        first = min(queued_jobs(), key=lambda j: j["start_at"])
+        hours = int(first["start_at"][11:13]) - 8 + 1
+        CLIENT.post("/tick", json={"hours": hours})
+        check("the job has started", any(j["started"] for j in queued_jobs()), queued_jobs())
+        more = run_tool("update_order", {"order": "Growing", "units": 300}, context)
+        check("units can grow after the order started", more.get("replan") is not None, more)
+        check("the replan knows what is already made", more["already_started_units"] > 0, more)
+        plan_and_approve(context, "replan")
+        stored = database.get_order(agent.resolve_order("Growing")["id"])
+        check("approval applies the larger quantity", stored["units"] == 300, stored)
+        total = sum(j["units"] for j in queued_jobs() if j["order_name"] == "Growing")
+        check("the extra units are queued as new work", total >= 200, queued_jobs())
+        less = run_tool("update_order", {"order": "Growing", "units": 1}, context)
+        check("units cannot drop below what is made",
+              "cannot be reduced" in less.get("error", "") or "already started" in less.get("error", ""), less)
+
+
+def test_lock() -> None:
+    with fresh_factory() as context:
+        run_tool("add_order", {"name": "Keep me", "units": 140, "deadline": "2026-12-17T18:00",
+                               "priority": 1}, context)
+        run_tool("add_order", {"name": "Flexible", "units": 140, "deadline": "2026-12-17T18:00",
+                               "priority": 2}, context)
+        plan_and_approve(context)
+        before = {(j["order_name"], j["machine_id"], j["start_at"]) for j in queued_jobs()
+                  if j["order_name"] == "Keep me"}
+        locked = run_tool("lock_order", {"order": "Keep me", "locked": True}, context)
+        check("an order can be locked", locked["order"].get("locked") is True, locked)
+        machine = next(iter(before))[1]
+        stopped = run_tool("stop_machine", {"machine_id": machine.lower(), "reason": "test"}, context)
+        check("a stop on the locked order's machine reports it",
+              stopped.get("locked_jobs_on_stopped_machine"), stopped)
+        if stopped.get("replan"):
+            jobs = context.last_plans["replan"]["jobs"]
+            check("the replan does not move the locked order",
+                  all(j["order_name"] != "Keep me" for j in jobs), jobs)
+        unlocked = run_tool("lock_order", {"order": "Keep me", "locked": False}, context)
+        check("an order can be unlocked", "locked" not in unlocked["order"], unlocked)
+
+
+def test_machine_stop_and_repair() -> None:
+    with fresh_factory() as context:
+        run_tool("add_order", {"name": "Big job", "units": 400, "deadline": "2026-12-18T18:00",
+                               "priority": 1}, context)
+        run_tool("add_order", {"name": "Small job", "units": 100, "deadline": "2026-12-18T18:00",
+                               "priority": 2}, context)
+        plan_and_approve(context)
+        used = sorted({j["machine_id"] for j in queued_jobs()})
+        target = used[0]
+        bad = run_tool("stop_machine", {"machine_id": "M9"}, context)
+        check("an unknown machine is refused", "unknown machine" in bad.get("error", ""), bad)
+        stopped = run_tool("stop_machine", {"machine_id": target, "reason": "motor fault"}, context)
+        check("a stop on a busy machine returns a replan", stopped.get("replan"), stopped)
+        check("the result names the orders on the stopped machine",
+              stopped.get("jobs_on_stopped_machine"), stopped)
+        replan = context.last_plans["replan"]
+        check("the replan avoids the stopped machine",
+              all(j["machine_id"] != target for j in replan["jobs"]), replan["jobs"])
+        status = run_tool("get_factory_status", {}, context)
+        check("factory status shows the stop",
+              any(m.get("stopped") for m in status["machines"] if m["id"] == target), status)
+        machines = {m["id"]: m for m in get_json(f"{BASE}/machines")["machines"]}
+        check("the controller marks the machine down", machines[target]["down"] is True, machines[target])
+
+        new_plan = plan_and_approve(context, "replan")
+        check("the replacement was queued",
+              all(j["machine_id"] != target for j in queued_jobs()), queued_jobs())
+        manual = CLIENT.post("/schedule", json={})
+        check("the controller still guards scheduling", manual.status_code in (403, 400), manual.get_json())
+
+        repaired = run_tool("repair_machine", {"machine_id": target}, context)
+        check("a machine can be repaired", repaired.get("working_again") is True, repaired)
+        machines = {m["id"]: m for m in get_json(f"{BASE}/machines")["machines"]}
+        check("the controller marks it working again", machines[target]["down"] is False, machines[target])
+        again = run_tool("repair_machine", {"machine_id": target}, context)
+        check("repairing a working machine is refused", "not stopped" in again.get("error", ""), again)
+        check("the approved replacement stays the latest plan",
+              database.get_plan_record(new_plan)["status"] == "scheduled")
+
+
+def test_paused_job_waits() -> None:
+    with fresh_factory() as context:
+        run_tool("add_order", {"name": "Runner", "units": 200, "deadline": "2026-12-18T18:00",
+                               "priority": 1}, context)
+        plan_and_approve(context)
+        job = min(queued_jobs(), key=lambda j: j["start_at"])
+        hours = int(job["start_at"][11:13]) - 8 + 1
+        CLIENT.post("/tick", json={"hours": hours})
+        made = job["units"] - next(j for j in queued_jobs() if j["machine_id"] == job["machine_id"])["remaining"]
+        stopped = run_tool("stop_machine", {"machine_id": job["machine_id"]}, context)
+        check("a started job on a stopped machine is reported as paused", stopped.get("paused_jobs"), stopped)
+        CLIENT.post("/tick", json={"hours": 2})
+        left = next(j for j in queued_jobs() if j["machine_id"] == job["machine_id"])
+        check("a stopped machine produces nothing", job["units"] - left["remaining"] == made, left)
+        run_tool("repair_machine", {"machine_id": job["machine_id"]}, context)
+        CLIENT.post("/tick", json={"hours": 1})
+        left = [j for j in queued_jobs() if j["machine_id"] == job["machine_id"]]
+        check("after the repair the job continues",
+              not left or job["units"] - left[0]["remaining"] > made, left)
+
+
+def main() -> None:
+    test_names()
+    test_start_times()
+    test_more_units_after_start()
+    test_lock()
+    test_machine_stop_and_repair()
+    test_paused_job_waits()
+    print("\nAll feature tests passed.")
+
+
+if __name__ == "__main__":
+    main()

@@ -79,6 +79,23 @@ def hm(value: str) -> str:
     return value[5:].replace("T", " ") if isinstance(value, str) else str(value)
 
 
+def order_label(order_id: str, plan: dict | None = None) -> str:
+    """The manager's name for an order (never the internal ID if a name exists)."""
+    for row in (plan or {}).get("orders", []):
+        if row.get("id") == order_id and row.get("name"):
+            return str(row["name"])
+    for job in (plan or {}).get("jobs", []):
+        if job.get("order_id") == order_id and job.get("order_name"):
+            return str(job["order_name"])
+    for change in plan_changes(plan or {}):
+        if change.get("order_id") == order_id and change.get("name"):
+            return str(change["name"])
+    try:
+        return database.order_names([order_id]).get(order_id, order_id)
+    except Exception:
+        return order_id
+
+
 def plan_changes(plan: dict) -> list[dict]:
     """Every order change a replacement plan applies after approval.
 
@@ -110,7 +127,9 @@ def format_plan_card(plan_id: str, plan: dict, title: str | None = None) -> str:
     cancels = [change["order_id"] for change in changes if change["action"] == "cancel"]
     if cancels:
         noun = "order" if len(cancels) == 1 else "orders"
-        lines.append(f"🗑 Cancels {noun} {', '.join(cancels)} after approval.")
+        lines.append(
+            f"🗑 Cancels {noun} {', '.join(order_label(c, plan) for c in cancels)} after approval."
+        )
     for change in changes:
         if change["action"] == "cancel":
             continue
@@ -119,7 +138,7 @@ def format_plan_card(plan_id: str, plan: dict, title: str | None = None) -> str:
             for k in ("units", "deadline", "priority")
             if change["before"][k] != change["after"][k]
         )
-        lines.append(f"✏️ Changes order {change['order_id']} after approval: {moved}")
+        lines.append(f"✏️ Changes order {order_label(change['order_id'], plan)} after approval: {moved}")
     if plan.get("shift"):
         lines.append(f"🕔 Shift: {plan['shift']}")
     lines += [
@@ -147,7 +166,7 @@ def format_plan_card(plan_id: str, plan: dict, title: str | None = None) -> str:
             tag = f" [{order['energy_class']}]" if order.get("energy_class") else ""
             late = f" ⚠️ LATE by {order['late_hours']} h" if order.get("late_hours") else ""
             lines.append(
-                f"• {order['id']}{tag}: {order['units']} units, done {hm(order['finish_at'])} "
+                f"• {order_label(order['id'], plan)}{tag}: {order['units']} units, done {hm(order['finish_at'])} "
                 f"(deadline {hm(order['deadline'])}){late}"
             )
         if len(orders) > MAX_CARD_LINES:
@@ -166,7 +185,7 @@ def format_plan_card(plan_id: str, plan: dict, title: str | None = None) -> str:
         lines.append("")
         lines.append("⚠️ Cannot meet deadline (not in this plan):")
         for item in infeasible[:MAX_CARD_LINES]:
-            lines.append(f"• {item['order_id']}: {item['reason']}")
+            lines.append(f"• {item.get('name') or order_label(item['order_id'], plan)}: {item['reason']}")
 
     risks = plan_risks(plan)
     if risks:
@@ -344,7 +363,7 @@ def approve_plan(plan_id: str, http: Any = requests) -> str:
         if stale:
             return _fail(
                 plan_id,
-                f"order(s) {', '.join(stale)} changed after this plan was made; "
+                f"order(s) {', '.join(order_label(o, plan) for o in stale)} changed after this plan was made; "
                 "ask for a new plan",
             )
 
@@ -400,9 +419,13 @@ def approve_plan(plan_id: str, http: Any = requests) -> str:
                 database.update_order_status(change["order_id"], "cancelled")
             else:
                 fields = {
-                    k: change["after"][k] for k in ("units", "deadline", "priority")
-                    if change["after"][k] != change["before"][k]
+                    k: change["after"].get(k)
+                    for k in ("units", "deadline", "priority", "earliest_start", "fixed_start")
+                    if change["after"].get(k) != change["before"].get(k)
                 }
+                for k in ("earliest_start", "fixed_start"):
+                    if k in fields and not fields[k]:
+                        fields[k] = database.CLEAR
                 if fields:
                     database.update_order(change["order_id"], allow_planned=True, **fields)
         for order in plan.get("orders", []):
@@ -423,13 +446,13 @@ def approve_plan(plan_id: str, http: Any = requests) -> str:
     cancelled_ids = [change["order_id"] for change in changes if change["action"] == "cancel"]
     updated_ids = [change["order_id"] for change in changes if change["action"] != "cancel"]
     for order_id in cancelled_ids:
-        lines.append(f"📝 Order {order_id} cancelled.")
+        lines.append(f"📝 Order {order_label(order_id, plan)} cancelled.")
     for order_id in updated_ids:
-        lines.append(f"📝 Order {order_id} updated.")
+        lines.append(f"📝 Order {order_label(order_id, plan)} updated.")
     lines.append(f"{len(jobs)} job(s) queued:")
     for job in jobs[:MAX_CARD_LINES]:
         lines.append(
-            f"• {job['machine_id']} {job['order_id']} {job['units']}u "
+            f"• {job['machine_id']} {order_label(job['order_id'], plan)} {job['units']}u "
             f"{hm(job['start_at'])}–{job['end_at'][11:]}"
         )
     if len(jobs) > MAX_CARD_LINES:

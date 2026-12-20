@@ -453,7 +453,7 @@ def main() -> None:
         check("the priority guide says only 1, 2, or 3", "only 1, 2, or 3" in approval.PRIORITY_GUIDE)
         # A legacy row above 3 is not rewritten.
         with closing(sqlite3.connect(database.get_db_path())) as conn:
-            conn.execute("INSERT INTO orders VALUES ('ORD-OLD', 10, '2026-12-18T17:00', 5, 'active', '2026-01-01T00:00:00')")
+            conn.execute("INSERT INTO orders (id, units, deadline, priority, status, created_at) VALUES ('ORD-OLD', 10, '2026-12-18T17:00', 5, 'active', '2026-01-01T00:00:00')")
             conn.commit()
         check("a legacy priority is kept as it is", database.get_order("ORD-OLD")["priority"] == 5)
 

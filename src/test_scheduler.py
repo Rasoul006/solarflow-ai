@@ -702,6 +702,64 @@ def test_tariff_classes() -> None:
     check("the large-industry class costs more", dear["totals"]["cost_jod"] > cheap["totals"]["cost_jod"], (dear["totals"], cheap["totals"]))
 
 
+def test_earliest_start_is_respected() -> None:
+    solar = solar_map("2026-12-07", "2026-12-08")
+    orders = [
+        {"id": "A", "name": "Abu Mohammad", "units": 100, "deadline": "2026-12-08T18:00",
+         "priority": 1, "earliest_start": "2026-12-08T09:00"},
+        {"id": "B", "units": 300, "deadline": "2026-12-08T18:00", "priority": 2},
+    ]
+    for strategy in ("solarflow", "baseline"):
+        plan = build_plan(orders, FACTORY, solar, TARIFF, NOW, strategy)
+        starts = [job["start_at"] for job in plan["jobs"] if job["order_id"] == "A"]
+        check(f"{strategy}: order A is planned", bool(starts), plan)
+        check(f"{strategy}: A never starts before its earliest start",
+              all(start >= "2026-12-08T09:00" for start in starts), starts)
+        row = next(r for r in plan["orders"] if r["id"] == "A")
+        check(f"{strategy}: the row keeps the order name", row["name"] == "Abu Mohammad", row)
+        check(f"{strategy}: the row shows the earliest start",
+              row.get("earliest_start") == "2026-12-08T09:00", row)
+
+
+def test_earliest_start_too_late_is_infeasible() -> None:
+    solar = solar_map("2026-12-07")
+    orders = [{"id": "A", "units": 500, "deadline": "2026-12-07T19:00", "priority": 1,
+               "earliest_start": "2026-12-07T17:00"}]
+    plan = build_plan(orders, FACTORY_ONE_MACHINE, solar, TARIFF, NOW, "solarflow")
+    check("an order that cannot fit after its earliest start is infeasible",
+          plan["infeasible"] and "no earlier than" in plan["infeasible"][0]["reason"], plan)
+
+
+def test_fixed_start_starts_exactly_then() -> None:
+    solar = solar_map("2026-12-07", "2026-12-08")
+    orders = [
+        {"id": "A", "units": 150, "deadline": "2026-12-08T18:00", "priority": 2,
+         "fixed_start": "2026-12-07T16:00"},
+        {"id": "B", "units": 200, "deadline": "2026-12-08T18:00", "priority": 2},
+    ]
+    plan = build_plan(orders, FACTORY, solar, TARIFF, NOW, "solarflow")
+    starts = sorted(job["start_at"] for job in plan["jobs"] if job["order_id"] == "A")
+    check("the fixed-start order starts exactly at its fixed time",
+          starts and starts[0] == "2026-12-07T16:00", plan["jobs"])
+    row = next(r for r in plan["orders"] if r["id"] == "A")
+    check("the row shows the fixed start", row.get("fixed_start") == "2026-12-07T16:00", row)
+
+
+def test_machine_downtime_is_avoided() -> None:
+    solar = solar_map("2026-12-07", "2026-12-08")
+    downtime = [{"machine_id": "M2", "start_at": "2026-12-07T08:00", "end_at": None}]
+    plan = build_plan(ORDERS, FACTORY, solar, TARIFF, NOW, "solarflow", downtime=downtime)
+    check("nothing runs on a stopped machine",
+          all(job["machine_id"] != "M2" for job in plan["jobs"]), plan["jobs"])
+    check("the stop is noted in the assumptions",
+          any("M2 stopped" in line for line in plan["assumptions"]), plan["assumptions"])
+    window = [{"machine_id": "M1", "start_at": "2026-12-07T08:00", "end_at": "2026-12-07T20:00"}]
+    plan = build_plan(ORDERS, FACTORY_ONE_MACHINE, solar, TARIFF, NOW, "solarflow", downtime=window)
+    check("a machine back after its stop is used again",
+          plan["jobs"] and all(job["start_at"] >= "2026-12-08T06:00" for job in plan["jobs"]),
+          plan["jobs"])
+
+
 def main() -> None:
     test_contract_and_solar_preference()
     test_baseline_starts_earliest()
@@ -722,6 +780,10 @@ def main() -> None:
     test_machine_limit_per_order()
     test_ortools_improves_the_greedy_plan()
     test_tariff_classes()
+    test_earliest_start_is_respected()
+    test_earliest_start_too_late_is_infeasible()
+    test_fixed_start_starts_exactly_then()
+    test_machine_downtime_is_avoided()
     print("\nAll scheduler tests passed.")
 
 
