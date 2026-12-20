@@ -16,7 +16,7 @@ runs until approval.
 ## 2. Architecture and tools
 
 ```text
-Manager ─► Telegram bot ─► LLM agent (Claude, 17 tools)
+Manager ─► Telegram bot ─► LLM agent (Claude, 24 tools)
    │  controller · Open-Meteo · EMRC/MoEnv · SQLite · scheduler · reports
    │  monitor: 10%+ solar drop on unstarted jobs → 3-row notice
    ▼
@@ -40,6 +40,18 @@ late), and sends the approval card. Every number comes from a tool;
 approved plan's unstarted jobs the bot sends a 3-row notice (old plan, stay,
 new plan) without proposing anything; a card is created only on request and
 queued only on Approve.
+
+Orders carry the manager's own names (internal IDs never reach the manager),
+an optional earliest or fixed start, and a lock. Machine stops are recorded
+in the controller; the agent re-plans around them and offers a better plan
+after the repair. A rejection asks for the reason and the agent proposes a
+plan that respects it. Status, "why", and "what if" questions are answered
+from tool results; "what if" saves nothing. The bot sends PDF reports as
+files and sends automatic messages (order done, at risk, morning summary,
+dashboard machine stops), all written by Python, not the model. Cards follow
+the manager's language with 12-hour times. The bot never labels the factory a
+simulation in chat; this document and the videos do, and the bot answers
+honestly when asked directly.
 
 ## 3. LLM used and why
 

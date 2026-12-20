@@ -331,7 +331,7 @@ def main() -> None:
             {"order_id": "", "units": 10, "deadline": "2026-12-16T10:00", "priority": 1},
             context,
         )
-        check("empty order IDs are rejected", "order_id" in bad.get("error", ""), bad)
+        check("empty order names are rejected", "name" in bad.get("error", ""), bad)
 
         saved = run_tool(
             "add_order",
@@ -349,7 +349,7 @@ def main() -> None:
             {"order_id": "ORD-9", "units": 10, "deadline": "2026-12-16T10:00", "priority": 2},
             context,
         )
-        check("duplicate orders are rejected", "already exists" in duplicate.get("error", ""), duplicate)
+        check("duplicate orders are rejected", "already" in duplicate.get("error", ""), duplicate)
 
     # 6b. update_order and cancel_order change only active orders.
     with temp_db():
@@ -382,7 +382,7 @@ def main() -> None:
             ("no fields", {"order_id": "ORD-1"}, "nothing to change"),
             ("float units", {"order_id": "ORD-1", "units": 1.5}, "positive integer"),
             ("bad deadline", {"order_id": "ORD-1", "deadline": "tomorrow"}, "deadline"),
-            ("unknown order", {"order_id": "ORD-404", "units": 5}, "unknown order"),
+            ("unknown order", {"order_id": "ORD-404", "units": 5}, "no open order"),
         ):
             result = run_tool("update_order", arguments, context)
             check(f"update_order rejects {label}", expected in result.get("error", ""), result)
@@ -962,9 +962,9 @@ def main() -> None:
               and database.get_order("ORD-Y")["status"] == "cancelled", batch)
         check("cancel_orders is offered to the model", "cancel_orders" in agent.TOOL_NAMES)
         check("the prompt asks for one batch call",
-              "call cancel_orders once with all of their IDs" in agent.SYSTEM_PROMPT)
+              "call cancel_orders once with all of their names" in agent.SYSTEM_PROMPT)
         check("cancel_orders needs at least one ID",
-              "order_ids must be a non-empty list" in
+              "must be a non-empty list" in
               run_tool("cancel_orders", {"order_ids": []}, active_context).get("error", ""))
 
     with temp_db():

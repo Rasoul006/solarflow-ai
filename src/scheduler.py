@@ -221,12 +221,26 @@ def _normalise_orders(orders: list[dict], order_policy: str = "deadline") -> lis
         units = int(order["units"])
         if units <= 0:
             raise ValueError(f"order {order_id} must have positive units")
+        deadline = _parse_datetime(order["deadline"])
+        earliest = order.get("earliest_start")
+        fixed = order.get("fixed_start")
+        release = _parse_datetime(earliest) if earliest else None
+        fixed_at = _parse_datetime(fixed) if fixed else None
+        if fixed_at is not None:
+            if fixed_at.minute or fixed_at.second:
+                raise ValueError(f"order {order_id} fixed start must be on the hour")
+            release = fixed_at
+        if release is not None and release >= deadline:
+            raise ValueError(f"order {order_id} must be able to start before its deadline")
         normalised.append(
             {
                 "id": order_id,
+                "name": str(order.get("name") or order_id),
                 "units": units,
-                "deadline": _parse_datetime(order["deadline"]),
+                "deadline": deadline,
                 "priority": int(order.get("priority", 2)),
+                "release": release,
+                "fixed": fixed_at,
             }
         )
 
@@ -239,12 +253,46 @@ def _normalise_orders(orders: list[dict], order_policy: str = "deadline") -> lis
     return sorted(normalised, key=lambda item: (item["deadline"], item["priority"], item["id"]))
 
 
-def _capacity_before(slots: list[dict], deadline: datetime) -> int:
+def _opens(slot: dict, release: datetime | None) -> bool:
+    """True when the slot is not before the order's earliest start."""
+    return release is None or slot["start"] >= release
+
+
+def _capacity_before(slots: list[dict], deadline: datetime,
+                     release: datetime | None = None) -> int:
     return sum(
         int(slot["machine"]["units_per_hour"])
         for slot in slots
-        if slot["used_by"] is None and slot["end"] <= deadline
+        if slot["used_by"] is None and slot["end"] <= deadline and _opens(slot, release)
     )
+
+
+def _drop_downtime(slots: list[dict], downtime: list[dict] | None, horizon_end: datetime) -> int:
+    """Remove machine-hours when a machine is down (broken or in maintenance).
+
+    Each entry has machine_id, start_at, and end_at (None: until further
+    notice). Returns how many machine-hours were removed.
+    """
+    if not downtime:
+        return 0
+    windows: dict[str, list[tuple[datetime, datetime]]] = defaultdict(list)
+    for item in downtime:
+        start = _parse_datetime(item["start_at"])
+        end = _parse_datetime(item["end_at"]) if item.get("end_at") else horizon_end
+        windows[str(item["machine_id"])].append((start, end))
+    kept = []
+    removed = 0
+    for slot in slots:
+        down = any(
+            start < slot["end"] and slot["start"] < end
+            for start, end in windows.get(str(slot["machine"]["id"]), [])
+        )
+        if down:
+            removed += 1
+        else:
+            kept.append(slot)
+    slots[:] = kept
+    return removed
 
 
 def _is_plan_slot(slot: dict) -> bool:
@@ -323,11 +371,12 @@ def _candidate_blocks(
     remaining: int,
     slots: list[dict],
     deadline: datetime,
+    release: datetime | None = None,
 ) -> list[list[dict]]:
     """Return contiguous free blocks that could produce some of this order."""
     by_machine = defaultdict(list)
     for slot in slots:
-        if slot["end"] <= deadline:
+        if slot["end"] <= deadline and _opens(slot, release):
             by_machine[slot["machine"]["id"]].append(slot)
     for machine_slots in by_machine.values():
         machine_slots.sort(key=lambda item: item["start"])
@@ -355,11 +404,12 @@ def _candidate_blocks(
     return candidates
 
 
-def _free_capacity_by_machine(slots: list[dict], deadline: datetime) -> dict[str, int]:
+def _free_capacity_by_machine(slots: list[dict], deadline: datetime,
+                              release: datetime | None = None) -> dict[str, int]:
     """Units each machine could still make in its free hours before deadline."""
     capacity: dict[str, int] = defaultdict(int)
     for slot in slots:
-        if slot["used_by"] is None and slot["end"] <= deadline:
+        if slot["used_by"] is None and slot["end"] <= deadline and _opens(slot, release):
             capacity[slot["machine"]["id"]] += int(slot["machine"]["units_per_hour"])
     return capacity
 
@@ -370,6 +420,7 @@ def _allowed_machines(
     remaining: int,
     used: list[str],
     max_machines: int | None,
+    release: datetime | None = None,
 ) -> set[str] | None:
     """Machines this order may still use, or None for no limit.
 
@@ -382,7 +433,7 @@ def _allowed_machines(
         return None
     if len(used) >= max_machines:
         return set(used)
-    capacity = _free_capacity_by_machine(slots, deadline)
+    capacity = _free_capacity_by_machine(slots, deadline, release)
     used_capacity = sum(capacity.get(machine, 0) for machine in used)
     allowed = set(used)
     unused = [machine for machine in capacity if machine not in used]
@@ -409,8 +460,10 @@ def _reserve_slots_for_order(
     A failed reservation is rolled back, so it never leaves half an order
     in the slots.
     """
+    release = order.get("release")
     eligible = [
-        slot for slot in slots if slot["used_by"] is None and slot["end"] <= deadline
+        slot for slot in slots
+        if slot["used_by"] is None and slot["end"] <= deadline and _opens(slot, release)
     ]
     if sum(int(slot["machine"]["units_per_hour"]) for slot in eligible) < order["units"]:
         return False
@@ -425,10 +478,28 @@ def _reserve_slots_for_order(
         return False
 
     remaining = order["units"]
+    if order.get("fixed") is not None:
+        # The order must start exactly at its fixed time: take the best free
+        # machine at that hour and run as long as it can from there.
+        first = _fixed_start_block(order, slots, strategy, deadline)
+        if first is None:
+            return False
+        uph = int(first[0]["machine"]["units_per_hour"])
+        used_machines.append(first[0]["machine"]["id"])
+        for slot in first:
+            if remaining <= 0:
+                break
+            produced = min(uph, remaining)
+            slot["used_by"] = order["id"]
+            slot["units"] = produced
+            reserved.append(slot)
+            remaining -= produced
     while remaining > 0:
         load = _load_by_hour(slots)
-        candidates = _candidate_blocks(remaining, slots, deadline)
-        allowed = _allowed_machines(slots, deadline, remaining, used_machines, max_machines)
+        candidates = _candidate_blocks(remaining, slots, deadline, release)
+        allowed = _allowed_machines(
+            slots, deadline, remaining, used_machines, max_machines, release
+        )
         if allowed is not None:
             candidates = [
                 block for block in candidates if block[0]["machine"]["id"] in allowed
@@ -475,6 +546,47 @@ def _reserve_slots_for_order(
     return True
 
 
+def _fixed_start_block(
+    order: dict, slots: list[dict], strategy: str, deadline: datetime
+) -> list[dict] | None:
+    """The best free run of machine-hours that starts exactly at the fixed time."""
+    fixed = order["fixed"]
+    runs = []
+    for first in slots:
+        if first["start"] != fixed or first["used_by"] is not None or first["end"] > deadline:
+            continue
+        machine_id = first["machine"]["id"]
+        uph = int(first["machine"]["units_per_hour"])
+        needed = max(1, math.ceil(order["units"] / uph))
+        same = sorted(
+            (s for s in slots if s["machine"]["id"] == machine_id and s["start"] >= fixed),
+            key=lambda item: item["start"],
+        )
+        run = []
+        for slot in same:
+            if slot["used_by"] is not None or slot["end"] > deadline:
+                break
+            if run and slot["start"] != run[-1]["end"]:
+                break
+            run.append(slot)
+            if len(run) >= needed:
+                break
+        runs.append(run)
+    if not runs:
+        return None
+
+    def score(run: list[dict]) -> tuple:
+        uph = int(run[0]["machine"]["units_per_hour"])
+        covered = min(len(run) * uph, order["units"])
+        if strategy == "baseline":
+            return (-covered, run[0]["machine_index"])
+        load = _load_by_hour(slots)
+        cost, grid, energy, _ = _estimated_block_cost(run, order["units"], load)
+        return (-covered, round(cost, 9), round(grid, 9), round(energy, 9), run[0]["machine_index"])
+
+    return min(runs, key=score)
+
+
 # How long OR-Tools may search, in CP-SAT "deterministic seconds". A
 # deterministic limit (not wall-clock time) gives the same plan on every run
 # and every computer for the same inputs.
@@ -497,6 +609,7 @@ def _optimize_with_ortools(
     orders: list[dict],
     deadlines: dict[str, datetime],
     max_machines: int | None,
+    releases: dict[str, datetime | None] | None = None,
 ) -> dict:
     """Improve the greedy plan with an OR-Tools CP-SAT model.
 
@@ -525,6 +638,7 @@ def _optimize_with_ortools(
 
     order_ids = [order["id"] for order in orders]
     plan_ids = set(order_ids)
+    releases = releases or {}
     units = {order["id"]: order["units"] for order in orders}
     latest = max(deadlines.values())
     pool = [
@@ -542,14 +656,17 @@ def _optimize_with_ortools(
     # Load from jobs already queued in the controller, per hour.
     fixed_load: dict[datetime, int] = defaultdict(int)
     for slot in slots:
-        if str(slot["used_by"]).startswith("busy:"):
+        # Jobs already queued, and orders this plan keeps where they are
+        # (fixed start), are load the solver cannot move.
+        held = _is_plan_slot(slot) and slot["used_by"] not in plan_ids
+        if str(slot["used_by"]).startswith("busy:") or held:
             fixed_load[slot["start"]] += power10(slot)
 
     model = cp_model.CpModel()
     x: dict[tuple[str, int], Any] = {}
     for index, slot in enumerate(pool):
         for order_id in order_ids:
-            if slot["end"] <= deadlines[order_id]:
+            if slot["end"] <= deadlines[order_id] and _opens(slot, releases.get(order_id)):
                 x[order_id, index] = model.new_bool_var(f"x_{order_id}_{index}")
 
     # One order per machine-hour.
@@ -657,7 +774,7 @@ def _optimize_with_ortools(
     for (order_id, index), var in x.items():
         if solver.value(var):
             chosen[order_id].append(pool[index])
-    chosen = _relabel_contiguous(chosen, deadlines)
+    chosen = _relabel_contiguous(chosen, deadlines, releases)
     for order_id in order_ids:
         remaining = units[order_id]
         for slot in sorted(chosen[order_id], key=lambda s: (s["start"], s["machine_index"])):
@@ -687,6 +804,8 @@ def _earliest_finish(
     last_end = None
     for slot in sorted(slots, key=lambda item: (item["start"], item["machine_index"])):
         if slot["used_by"] is not None or slot["start"] < work_start:
+            continue
+        if not _opens(slot, order.get("release")):
             continue
         produced = min(int(slot["machine"]["units_per_hour"]), remaining)
         slot["used_by"] = f"estimate:{order['id']}"
@@ -792,6 +911,7 @@ def build_plan(
     allow_late: bool = False,
     max_machines_per_order: int | None = None,
     optimizer: str = "ortools",
+    downtime: list[dict] | None = None,
 ) -> dict:
     """Build a deterministic production plan.
 
@@ -819,6 +939,13 @@ def build_plan(
         optimizer: "ortools" (default) improves the solarflow plan with an
             OR-Tools CP-SAT model after the greedy pass; "greedy" skips it.
             The baseline never uses the optimizer.
+        downtime: Optional machine stops (broken or in maintenance), as
+            dictionaries with machine_id, start_at, and end_at (None means
+            until further notice). Nothing is planned on a stopped machine.
+
+    Orders may carry ``earliest_start`` (do not start before) and
+    ``fixed_start`` (start exactly then); both are respected by every
+    strategy.
 
     Every scheduled order gets an ``energy_class``: "A" on time on solar
     alone, "B" on time but needs grid power, "C" late. Infeasible orders
@@ -884,6 +1011,12 @@ def build_plan(
     # Extra days let us estimate an earliest finish for infeasible orders.
     horizon_end = max(max_deadline, start) + timedelta(days=30)
     slots = _build_slots(factory, solar_by_date, tariff, start, horizon_end, missing_dates)
+    stopped = _drop_downtime(slots, downtime, horizon_end)
+    if stopped:
+        machines_down = sorted({str(item["machine_id"]) for item in downtime or []})
+        assumptions.append(
+            f"{', '.join(machines_down)} stopped: {stopped} machine-hour(s) are not used"
+        )
     blocked = _mark_busy(slots, busy)
     if blocked:
         assumptions.append(
@@ -896,10 +1029,18 @@ def build_plan(
     scheduled_orders = []
     infeasible_orders = []
     for order in normalised_orders:
-        if _capacity_before(slots, order["deadline"]) < order["units"]:
+        if _capacity_before(slots, order["deadline"], order["release"]) < order["units"]:
             reason = (
                 f"not enough machine-hours before deadline "
                 f"{_format_datetime(order['deadline'])}"
+            )
+            if order["release"] is not None:
+                reason += f" when starting no earlier than {_format_datetime(order['release'])}"
+        elif order["fixed"] is not None and _fixed_start_block(
+            order, slots, strategy, order["deadline"]
+        ) is None:
+            reason = (
+                f"no machine is free at the fixed start {_format_datetime(order['fixed'])}"
             )
         elif not _reserve_slots_for_order(order, slots, strategy, order["deadline"], limit):
             reason = "planning failed to reserve enough machine-hours"
@@ -941,6 +1082,7 @@ def build_plan(
         infeasible.append(
             {
                 "order_id": order["id"],
+                "name": order["name"],
                 "reason": reason,
                 "earliest_finish": _format_datetime(earliest) if earliest else None,
             }
@@ -968,6 +1110,7 @@ def build_plan(
             energy_class = "B"
         row = {
             "id": order["id"],
+            "name": order["name"],
             "units": order["units"],
             "deadline": _format_datetime(order["deadline"]),
             "finish_at": _format_datetime(finish),
@@ -980,6 +1123,11 @@ def build_plan(
         }
         if status == "late":
             row["late_hours"] = int((finish - order["deadline"]).total_seconds() // 3600)
+        if order["fixed"] is not None:
+            row["fixed_start"] = _format_datetime(order["fixed"])
+        elif order["release"] is not None:
+            row["earliest_start"] = _format_datetime(order["release"])
+        row["start_at"] = min(job["start_at"] for job in order_jobs)
         order_rows.append(row)
 
     for date_str in sorted(missing_dates):
@@ -1015,17 +1163,23 @@ def build_plan(
 
 
 def _relabel_contiguous(
-    chosen: dict[str, list[dict]], deadlines: dict[str, datetime]
+    chosen: dict[str, list[dict]],
+    deadlines: dict[str, datetime],
+    releases: dict[str, datetime | None] | None = None,
 ) -> dict[str, list[dict]]:
     """Hand each machine's chosen hours to orders earliest deadline first.
 
     The energy, cost, and CO2 of a plan depend only on which machine-hours
     run, not on which order runs in them (one machine always draws the same
     power). So on each machine the hours are kept and only the order labels
-    are reordered: every order keeps its number of hours on that machine, and
-    earliest-deadline-first on one machine meets every deadline that any
-    order of the same hours met. The result has fewer, longer jobs.
+    are reordered: every order keeps its number of hours on that machine.
+    Hour by hour, the order with the earliest deadline among those allowed to
+    start by then (earliest start) takes the hour. For one-hour pieces this
+    meets every deadline that any assignment of the same hours met, and it
+    never runs an order before its earliest start. The result has fewer,
+    longer jobs.
     """
+    releases = releases or {}
     per_machine: dict[str, list[dict]] = defaultdict(list)
     counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for order_id, order_slots in chosen.items():
@@ -1036,12 +1190,20 @@ def _relabel_contiguous(
     result: dict[str, list[dict]] = defaultdict(list)
     for machine_id, machine_slots in per_machine.items():
         machine_slots.sort(key=lambda slot: slot["start"])
-        queue = sorted(counts[machine_id], key=lambda oid: (deadlines[oid], oid))
-        position = 0
-        for order_id in queue:
-            take = counts[machine_id][order_id]
-            result[order_id].extend(machine_slots[position:position + take])
-            position += take
+        left = dict(counts[machine_id])
+        previous = None
+        for slot in machine_slots:
+            ready = [
+                oid for oid, count in left.items()
+                if count > 0 and _opens(slot, releases.get(oid))
+            ]
+            # Keep running the previous order while it is among the most
+            # urgent ones, so jobs stay long.
+            ready.sort(key=lambda oid: (deadlines[oid], oid != previous, oid))
+            order_id = ready[0]
+            result[order_id].append(slot)
+            left[order_id] -= 1
+            previous = order_id
     return result
 
 
@@ -1070,6 +1232,8 @@ def _refine_with_ortools(
         order["id"]: max(order["deadline"], finish.get(order["id"], order["deadline"]))
         for order in scheduled_orders
     }
+    releases = {order["id"]: order.get("release") for order in scheduled_orders}
+    movable = [order for order in scheduled_orders if order.get("fixed") is None]
     snapshot = [(slot["used_by"], slot["units"]) for slot in slots]
     greedy_cost = _plan_grid_cost(slots, factory, solar_by_date, tariff)
     if greedy_cost <= 0:
@@ -1077,7 +1241,13 @@ def _refine_with_ortools(
             "the greedy plan already needs no grid power, so OR-Tools CP-SAT was not needed"
         )
         return "greedy"
-    summary = _optimize_with_ortools(slots, scheduled_orders, deadlines, limit)
+    if not movable:
+        assumptions.append("every order has a fixed start, so OR-Tools CP-SAT was not needed")
+        return "greedy"
+    summary = _optimize_with_ortools(
+        slots, movable, {oid: deadlines[oid] for oid in (o["id"] for o in movable)},
+        limit, releases,
+    )
     if summary["engine"] != "ortools-cp-sat":
         assumptions.append(
             f"OR-Tools CP-SAT did not run ({summary['status']}); the greedy plan is used"

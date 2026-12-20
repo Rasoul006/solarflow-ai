@@ -68,6 +68,7 @@ MACHINES = {
         "units_per_hour": machine["units_per_hour"],
         "status": "idle",
         "job": None,
+        "job_name": None,
         "remaining": 0,
         "start_at": None,
         "queue": [],
@@ -103,18 +104,50 @@ STATE = {
     # looked: GET /changes?since=N. Time passing (/tick) is not a change.
     "revision": 0,
     "changes": [],
+    # Machine stops (broken or in maintenance): from-to ranges in which a
+    # machine produces nothing. ``end`` None means until it is repaired.
+    "downtime": [],
 }
 
 MAX_CHANGES = 100
 
 
-def record_change(kind: str, detail: str) -> None:
-    """Note an operator change to the simulated world."""
+def record_change(kind: str, detail: str, **extra) -> None:
+    """Note an operator change to the simulated world.
+
+    ``extra`` carries structured fields (for machines: machine_id, action,
+    start, end, reason, source) so the bot can word its own notice.
+    """
     STATE["revision"] += 1
     STATE["changes"].append(
-        {"revision": STATE["revision"], "at": iso(STATE["clock"]), "kind": kind, "detail": detail}
+        {"revision": STATE["revision"], "at": iso(STATE["clock"]), "kind": kind, "detail": detail, **extra}
     )
     del STATE["changes"][:-MAX_CHANGES]
+
+MAX_DOWNTIME = 50
+
+
+def downtime_at(machine_id: str, moment: datetime) -> dict | None:
+    """The stop that covers ``moment`` on this machine, if any."""
+    hour = iso(moment)
+    for item in STATE["downtime"]:
+        if item["machine_id"] == machine_id and item["start"] <= hour and (
+            item["end"] is None or hour < item["end"]
+        ):
+            return item
+    return None
+
+
+def downtime_overlaps(machine_id: str, start: datetime, end: datetime) -> dict | None:
+    """The first stop on this machine that overlaps [start, end), if any."""
+    first, last = iso(start), iso(end)
+    for item in STATE["downtime"]:
+        if item["machine_id"] == machine_id and item["start"] < last and (
+            item["end"] is None or first < item["end"]
+        ):
+            return item
+    return None
+
 
 MAX_EVENT_PERCENT = 300.0
 MAX_EVENTS = 20
@@ -212,6 +245,7 @@ def job_public(job: dict) -> dict:
     """The part of a queued job that the outside world may see."""
     return {
         "order_id": job["order_id"],
+        "order_name": job.get("order_name") or job["order_id"],
         "machine_id": job["machine_id"],
         "units": job["units"],
         "remaining": job["remaining"],
@@ -224,14 +258,20 @@ def job_public(job: dict) -> dict:
 
 def machine_public(machine: dict) -> dict:
     """The part of a machine's state that the outside world may see."""
+    stop = downtime_at(machine["id"], STATE["clock"])
+    queue = machine["queue"]
     return {
         "id": machine["id"],
         "power_kw": machine["power_kw"],
         "units_per_hour": machine["units_per_hour"],
         "status": machine["status"],
         "job": machine["job"],
+        "job_name": queue[0].get("order_name", queue[0]["order_id"]) if queue else machine.get("job_name"),
         "remaining": machine["remaining"],
         "start_at": machine["start_at"],
+        "down": stop is not None,
+        "down_until": stop["end"] if stop else None,
+        "down_reason": stop["reason"] if stop else None,
     }
 
 
@@ -241,7 +281,7 @@ def meter() -> dict:
         machine["power_kw"]
         for machine in MACHINES.values()
         if machine["status"] == "running"
-    )
+    )  # A stopped machine has status "down" and draws nothing.
     solar_kw = float(STATE["solar_kw"])
     return {
         "load_kw": round(load_kw, 2),
@@ -253,16 +293,28 @@ def meter() -> dict:
 def refresh_machine_view(machine: dict) -> None:
     """Keep the dashboard fields in sync with the machine's queue."""
     queue = machine["queue"]
+    down = downtime_at(machine["id"], STATE["clock"]) is not None
     if queue:
         job = queue[0]
         machine["job"] = job["order_id"]
+        machine["job_name"] = job.get("order_name", job["order_id"])
         machine["remaining"] = job["remaining"]
         machine["start_at"] = iso(job["start_at"])
-        if job["start_at"] <= STATE["clock"]:
+        if down:
+            machine["status"] = "down"
+        elif job["start_at"] <= STATE["clock"]:
             machine["status"] = "running"
         else:
             machine["status"] = "scheduled"
         return
+    if down:
+        machine["status"] = "down"
+        machine["job"] = None
+        machine["remaining"] = 0
+        machine["start_at"] = None
+        return
+    if machine["status"] == "down":
+        machine["status"] = "idle"
 
     # No queued job. Keep "done" so the dashboard can show the last finish;
     # otherwise the machine is simply idle.
@@ -319,8 +371,13 @@ def prepare_job(job, now: datetime) -> dict:
         raise RequestError(
             f"job for {order_id} end_at does not match its units"
         )
+    stop = downtime_overlaps(machine_id, start, end)
+    if stop is not None:
+        raise RequestError(f"job for {order_id} runs while {machine_id} is stopped ({stop['id']})")
 
+    name = job.get("order_name")
     return {
+        "order_name": name.strip() if isinstance(name, str) and name.strip() else order_id,
         "order_id": order_id,
         "machine_id": machine_id,
         "units": units,
@@ -331,8 +388,14 @@ def prepare_job(job, now: datetime) -> dict:
 
 
 def is_started(job: dict) -> bool:
-    """True once a job has reached its start time or produced anything."""
-    return job["start_at"] <= STATE["clock"] or job["remaining"] < job["units"]
+    """True once a job has produced anything, or reached its start time on a
+    machine that is working. A job waiting on a stopped machine that has not
+    produced anything yet can still be moved to another machine."""
+    if job["remaining"] < job["units"]:
+        return True
+    if job["start_at"] > STATE["clock"]:
+        return False
+    return downtime_at(job["machine_id"], STATE["clock"]) is None
 
 
 def check_overlaps(prepared: list[dict], replaced_plan: str | None = None) -> None:
@@ -400,6 +463,10 @@ def index():
                 "POST /approve/<approval_id>",
                 "POST /schedule",
                 "POST /machines/<id>/start",
+                "GET /downtime",
+                "POST /machines/<id>/stop",
+                "POST /machines/<id>/repair",
+                "DELETE /downtime/<id>",
                 "POST /tick",
                 "POST /reset",
             ],
@@ -626,6 +693,102 @@ def delete_weather_event(event_id):
     return jsonify({"events": STATE["weather_events"]})
 
 
+@app.get("/downtime")
+def get_downtime():
+    """Machine stops (broken or in maintenance), oldest first."""
+    return jsonify({"downtime": STATE["downtime"], "clock": iso(STATE["clock"])})
+
+
+@app.post("/machines/<machine_id>/stop")
+def stop_machine(machine_id):
+    """Record that a machine is stopped (broken or in maintenance).
+
+    Body (all optional): ``{"start": "2026-12-15T08:00", "end":
+    "2026-12-16T08:00", "reason": "motor fault"}``. ``start`` defaults to
+    now; no ``end`` means until it is repaired. A stopped machine produces
+    nothing; its waiting jobs pause until it works again or are moved by an
+    approved replacement plan.
+    """
+    if machine_id not in MACHINES:
+        raise RequestError(f"unknown machine {machine_id}", 404)
+    data = request.get_json(silent=True) or {}
+    start = (
+        parse_clock(data["start"]).replace(minute=0, second=0, microsecond=0)
+        if data.get("start") else STATE["clock"]
+    )
+    end = None
+    if data.get("end"):
+        end = parse_clock(data["end"]).replace(minute=0, second=0, microsecond=0)
+        if end <= start:
+            raise RequestError("end must be after start")
+    if end is not None and end <= STATE["clock"]:
+        raise RequestError("that stop is already over")
+    reason = data.get("reason")
+    reason = reason.strip()[:120] if isinstance(reason, str) and reason.strip() else None
+    source = "chat" if data.get("source") == "chat" else "dashboard"
+    if len(STATE["downtime"]) >= MAX_DOWNTIME:
+        raise RequestError(f"at most {MAX_DOWNTIME} stops; remove some first")
+    if downtime_overlaps(machine_id, start, end or start + timedelta(days=3650)):
+        raise RequestError(f"{machine_id} already has a stop in that time")
+    number = max((int(d["id"].split("-")[1]) for d in STATE["downtime"]), default=0) + 1
+    item = {
+        "id": f"DT-{number}",
+        "machine_id": machine_id,
+        "start": iso(start),
+        "end": iso(end) if end else None,
+        "reason": reason,
+    }
+    STATE["downtime"].append(item)
+    record_change(
+        "machine",
+        f"{machine_id} stopped from {item['start']} "
+        + (f"to {item['end']}" if item["end"] else "until repaired")
+        + (f" ({reason})" if reason else ""),
+        machine_id=machine_id, action="stop", start=item["start"], end=item["end"],
+        reason=reason, source=source,
+    )
+    for machine in MACHINES.values():
+        refresh_machine_view(machine)
+    return jsonify({"stop": item, "downtime": STATE["downtime"]}), 201
+
+
+@app.post("/machines/<machine_id>/repair")
+def repair_machine(machine_id):
+    """The machine works again now: its current stop ends at this hour."""
+    if machine_id not in MACHINES:
+        raise RequestError(f"unknown machine {machine_id}", 404)
+    stop = downtime_at(machine_id, STATE["clock"])
+    if stop is None:
+        raise RequestError(f"{machine_id} is not stopped now", 409)
+    data = request.get_json(silent=True) or {}
+    source = "chat" if data.get("source") == "chat" else "dashboard"
+    if stop["start"] == iso(STATE["clock"]):
+        STATE["downtime"].remove(stop)
+    else:
+        stop["end"] = iso(STATE["clock"])
+    record_change(
+        "machine", f"{machine_id} works again from {iso(STATE['clock'])}",
+        machine_id=machine_id, action="repair", start=iso(STATE["clock"]), end=None,
+        reason=None, source=source,
+    )
+    for machine in MACHINES.values():
+        refresh_machine_view(machine)
+    return jsonify({"repaired": machine_id, "downtime": STATE["downtime"]})
+
+
+@app.delete("/downtime/<stop_id>")
+def delete_downtime(stop_id):
+    """Remove one recorded stop (for example a maintenance that was called off)."""
+    before = len(STATE["downtime"])
+    STATE["downtime"][:] = [d for d in STATE["downtime"] if d["id"] != stop_id]
+    if len(STATE["downtime"]) == before:
+        raise RequestError(f"unknown stop {stop_id}", 404)
+    record_change("machine", f"stop {stop_id} removed")
+    for machine in MACHINES.values():
+        refresh_machine_view(machine)
+    return jsonify({"downtime": STATE["downtime"]})
+
+
 @app.post("/approve/<approval_id>")
 def approve(approval_id):
     """Register a manager approval for one plan.
@@ -821,6 +984,8 @@ def tick():
             job = machine["queue"][0]
             if job["start_at"] > STATE["clock"] or job["remaining"] <= 0:
                 continue
+            if downtime_at(machine["id"], STATE["clock"]) is not None:
+                continue  # A stopped machine produces nothing; the job waits.
 
             if job["remaining"] == job["units"]:
                 log_command("START", job)
@@ -832,6 +997,7 @@ def tick():
                 STATE["history"].append(
                     {
                         "order_id": job["order_id"],
+                        "order_name": job.get("order_name", job["order_id"]),
                         "machine_id": machine["id"],
                         # The hour that just ran ends one hour after the
                         # clock value we started this iteration with.
@@ -841,6 +1007,7 @@ def tick():
                 machine["queue"].pop(0)
                 machine["status"] = "done"
                 machine["job"] = job["order_id"]
+                machine["job_name"] = job.get("order_name", job["order_id"])
                 machine["remaining"] = 0
                 machine["start_at"] = iso(job["start_at"])
 
@@ -884,12 +1051,14 @@ def reset():
     STATE["history"].clear()
     STATE["commands"].clear()
     STATE["weather_events"].clear()
+    STATE["downtime"].clear()
     record_change("reset", f"factory reset to {iso(reset_clock)}")
     for machine in MACHINES.values():
         machine.update(
             {
                 "status": "idle",
                 "job": None,
+                "job_name": None,
                 "remaining": 0,
                 "start_at": None,
                 "queue": [],

@@ -51,17 +51,19 @@ from agent import (  # No fallback: a missing agent must fail loudly.
 )
 from approval import (  # Shared with the terminal chat (src/cli.py).
     PRIORITY_GUIDE,
-    SIMULATION_LABEL,
     approve_draft,
     approve_plan,
     format_draft_card,
     format_plan_card,
     is_manager,
     plain_text,
+    record_reject_reason,
     reject_draft,
     reject_plan,
     short,
 )
+import notices
+import texts
 from forecast_watch import prime as prime_forecast_notices, write_notice
 
 load_dotenv()
@@ -72,7 +74,10 @@ NETWORK_TIMEOUT = 30.0
 SEND_ATTEMPTS = 3
 RETRY_DELAY = 2.0
 TYPING_INTERVAL = 4.0
-WORKING_TEXT = "⏳ Working on it… (planning can take up to a minute)"
+WORKING_TEXT = {
+    "ar": "⏳ عم اشتغل عليها… (الخطة ممكن تاخد لحد دقيقة)",
+    "en": "⏳ Working on it… (planning can take up to a minute)",
+}
 # How often approved plans are re-checked against the latest forecast
 # (proposal step 8). 0 turns the monitor off.
 MONITOR_MINUTES = float(os.getenv("MONITOR_MINUTES", "60") or 0)
@@ -137,31 +142,35 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
-def decision_keyboard(plan_id: str, draft: bool = False) -> InlineKeyboardMarkup:
+BUTTONS = {"ar": ("✅ موافقة", "❌ رفض"), "en": ("✅ Approve", "❌ Reject")}
+
+
+def decision_keyboard(plan_id: str, draft: bool = False, lang: str = "en") -> InlineKeyboardMarkup:
     # The approval ID does not exist yet; only the plan (or draft) ID goes in
     # the button. A draft becomes a plan only when Approve is pressed.
     suffix = "_draft" if draft else ""
+    approve, reject = BUTTONS["ar" if lang == "ar" else "en"]
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("✅ Approve", callback_data=f"approve{suffix}:{plan_id}"),
-                InlineKeyboardButton("❌ Reject", callback_data=f"reject{suffix}:{plan_id}"),
+                InlineKeyboardButton(approve, callback_data=f"approve{suffix}:{plan_id}"),
+                InlineKeyboardButton(reject, callback_data=f"reject{suffix}:{plan_id}"),
             ]
         ]
     )
 
 
-WELCOME_TEXT = (
-    "👋 Hi! I'm SolarFlow AI, the factory's solar-aware production planner.\n"
-    "Ask me in plain English or Arabic, for example:\n"
-    "• What orders are active?\n"
-    "• Add order ORD-21: 300 units by tomorrow 16:00, priority 2\n"
-    "• Plan all active orders\n\n"
-    + PRIORITY_GUIDE
-    + "\n\nI only propose plans. Nothing starts until you press Approve.\n"
-    + "I remember our last messages; /new starts a fresh conversation.\n"
-    + SIMULATION_LABEL
-)
+def welcome_text(lang: str) -> str:
+    """The first message: what the bot does, priorities, and the dashboard link."""
+    lang = "ar" if lang == "ar" else "en"
+    priorities = texts.PRIORITY_GUIDE.get(lang, PRIORITY_GUIDE)
+    return (
+        texts.WELCOME[lang].format(priorities=priorities)
+        + "\n\n" + texts.DASHBOARD_LINE[lang].format(url=texts.dashboard_url())
+    )
+
+
+WELCOME_TEXT = welcome_text("en")  # Kept for older imports and tests.
 
 # How often the bot looks for dashboard changes (weather events, reset).
 # A cheap HTTP call; the AI model is not used for it.
@@ -169,7 +178,8 @@ CHANGE_POLL_SECONDS = float(os.getenv("CHANGE_POLL_SECONDS", "30") or 0)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await send_with_retry(lambda: update.message.reply_text(WELCOME_TEXT))
+    lang = await asyncio.to_thread(texts.manager_language, update.effective_user.id)
+    await send_with_retry(lambda: update.message.reply_text(welcome_text(lang)))
 
 
 async def new_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -180,12 +190,49 @@ async def new_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     )
 
 
+async def send_report(message, path: str) -> None:
+    """Send a report PDF as a file in the chat."""
+    file = Path(path)
+    if not file.is_file():
+        await send_with_retry(lambda: message.reply_text(f"⚠️ The report file {file.name} was not found."))
+        return
+
+    async def upload():
+        with file.open("rb") as handle:
+            return await message.reply_document(handle, filename=file.name)
+
+    if await send_with_retry(upload) is None:
+        print(f"[network] report {file.name} was not delivered")
+
+
+def reason_keyboard(plan_id: str, lang: str) -> InlineKeyboardMarkup:
+    """Quick reasons after a rejection; the agent then proposes a better plan."""
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(reason[lang], callback_data=f"why:{plan_id}:{code}")]
+         for code, reason in texts.REJECT_REASONS.items()]
+    )
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Send the manager's text to the real agent and show its answer."""
     user_id = update.effective_user.id
     text = update.message.text or ""
+    user_data = getattr(context, "user_data", None)
+    waiting = user_data.pop("reason_for", None) if user_data is not None else None
+    if waiting:
+        # The manager picked "another reason" and now wrote it.
+        await asyncio.to_thread(record_reject_reason, waiting, "other", text)
+        text = texts.reason_for_agent(waiting, "other", texts.language_of(text), text)
+    await answer_with_agent(update, update.message, user_id, text)
 
-    working = await send_with_retry(lambda: update.message.reply_text(WORKING_TEXT))
+
+async def answer_with_agent(update: Update, message, user_id: int, text: str) -> None:
+    """Run the agent on ``text`` and reply under ``message``, with a card if it proposes."""
+    lang = texts.language_of(text)
+    if text.startswith("[Plan "):
+        lang = await asyncio.to_thread(texts.manager_language, user_id)
+    first = not await asyncio.to_thread(database.get_chat_history, user_id)
+    working = await send_with_retry(lambda: message.reply_text(WORKING_TEXT[lang]))
     stop_typing = asyncio.Event()
     typing = asyncio.create_task(keep_typing(update, stop_typing))
     try:
@@ -202,23 +249,28 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await remove_message(working)
 
     if result is None:
-        await send_with_retry(lambda: update.message.reply_text(failure))
+        await send_with_retry(lambda: message.reply_text(failure))
         return
 
     reply = short(plain_text(result.get("reply") or "(no reply)"))
-    await send_with_retry(lambda: update.message.reply_text(reply))
+    if first:
+        # The first message of a conversation carries the dashboard link.
+        reply = short(reply + "\n\n" + texts.DASHBOARD_LINE[lang].format(url=texts.dashboard_url()))
+    await send_with_retry(lambda: message.reply_text(reply))
+    for path in result.get("files") or []:
+        await send_report(message, path)
 
     draft_id = result.get("pending_draft_id")
     if draft_id:
         draft = await asyncio.to_thread(database.get_draft, draft_id)
         if draft is None:
             await send_with_retry(
-                lambda: update.message.reply_text(f"⚠️ Draft {draft_id} could not be loaded. Nothing was scheduled.")
+                lambda: message.reply_text(f"⚠️ Draft {draft_id} could not be loaded. Nothing was scheduled.")
             )
             return
-        card = format_draft_card(draft)
+        card = format_draft_card(draft, lang=lang)
         await send_with_retry(
-            lambda: update.message.reply_text(card, reply_markup=decision_keyboard(draft_id, draft=True))
+            lambda: message.reply_text(card, reply_markup=decision_keyboard(draft_id, draft=True, lang=lang))
         )
         return
 
@@ -228,14 +280,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     plan = await asyncio.to_thread(database.get_plan, plan_id)
     if plan is None:
         await send_with_retry(
-            lambda: update.message.reply_text(
+            lambda: message.reply_text(
                 f"⚠️ Plan {plan_id} could not be loaded. Nothing was scheduled."
             )
         )
         return
-    card = format_plan_card(plan_id, plan)
+    card = format_plan_card(plan_id, plan, lang=lang)
     sent = await send_with_retry(
-        lambda: update.message.reply_text(card, reply_markup=decision_keyboard(plan_id))
+        lambda: message.reply_text(card, reply_markup=decision_keyboard(plan_id, lang=lang))
     )
     if sent is None:
         print(f"[network] plan card for {plan_id} was not delivered; it stays pending_approval.")
@@ -248,6 +300,10 @@ async def handle_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
     except NetworkError:
         pass  # Only stops the button spinner; the decision still runs.
+
+    if (query.data or "").startswith("why:"):
+        await handle_reason(update, context)
+        return
 
     action, _, plan_id = (query.data or "").partition(":")
     if action not in ("approve", "reject", "approve_draft", "reject_draft") or not plan_id:
@@ -262,15 +318,51 @@ async def handle_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
+    lang = await asyncio.to_thread(texts.manager_language, update.effective_user.id)
     if action == "approve":
-        outcome = await asyncio.to_thread(approve_plan, plan_id)
+        outcome = await asyncio.to_thread(approve_plan, plan_id, lang=lang)
     elif action == "reject":
-        outcome = await asyncio.to_thread(reject_plan, plan_id)
+        outcome = await asyncio.to_thread(reject_plan, plan_id, lang)
+        if outcome.startswith("❌"):
+            await send_with_retry(lambda: query.edit_message_text(outcome))
+            await send_with_retry(
+                lambda: query.message.reply_text(
+                    texts.REASON_QUESTION[lang], reply_markup=reason_keyboard(plan_id, lang)
+                )
+            )
+            return
     elif action == "approve_draft":
-        outcome = await asyncio.to_thread(approve_draft, plan_id)
+        outcome = await asyncio.to_thread(approve_draft, plan_id, lang=lang)
     else:
-        outcome = await asyncio.to_thread(reject_draft, plan_id)
+        outcome = await asyncio.to_thread(reject_draft, plan_id, lang)
     await send_with_retry(lambda: query.edit_message_text(outcome))
+
+
+async def handle_reason(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The manager picked why a plan was rejected: ask the agent for a better plan."""
+    query = update.callback_query
+    parts = (query.data or "").split(":", 2)
+    plan_id, code = (parts[1], parts[2]) if len(parts) == 3 else ("", "")
+    if code not in texts.REJECT_REASONS or not plan_id:
+        await send_with_retry(lambda: query.edit_message_text("⚠️ Unknown button."))
+        return
+    if not is_manager(update.effective_user.id):
+        await send_with_retry(lambda: query.edit_message_text("⛔ Only the factory manager can do this."))
+        return
+    lang = await asyncio.to_thread(texts.manager_language, update.effective_user.id)
+    if code == "other":
+        user_data = getattr(context, "user_data", None)
+        if user_data is not None:
+            user_data["reason_for"] = plan_id
+        await send_with_retry(lambda: query.edit_message_text(texts.REASON_ASK_TEXT[lang]))
+        return
+    label = texts.REJECT_REASONS[code][lang]
+    await send_with_retry(lambda: query.edit_message_text(label))
+    await asyncio.to_thread(record_reject_reason, plan_id, code)
+    await answer_with_agent(
+        update, query.message, update.effective_user.id,
+        texts.reason_for_agent(plan_id, code, lang),
+    )
 
 
 async def run_monitor_once(bot, chat_id: int, alerted: set[str]) -> int:
@@ -326,13 +418,19 @@ async def check_changes_once(bot, chat_id: int, state: dict, alerted: set[str]) 
         context.get_json, f"{context.factory_url}/changes?since={since or 0}"
     )
     state["revision"] = int(data.get("revision", 0))
+    notice_state = state.setdefault("notices", {})
     if since is None:
+        await asyncio.to_thread(notices.prime, context, notice_state)
         return 0
     changes = data.get("changes") or []
-    if not changes:
-        return 0
-    alerts = await asyncio.to_thread(react_to_changes, changes, context, alerted)
-    return await send_alerts(bot, chat_id, alerts)
+    sent = 0
+    if changes:
+        alerts = await asyncio.to_thread(react_to_changes, changes, context, alerted)
+        sent += await send_alerts(bot, chat_id, alerts)
+    lang = texts.manager_language(chat_id)
+    messages = await asyncio.to_thread(notices.collect, context, notice_state, lang, changes)
+    sent += await send_alerts(bot, chat_id, [{"message": text} for text in messages])
+    return sent
 
 
 async def change_watch_loop(app: Application, alerted: set[str]) -> None:

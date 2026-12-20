@@ -13,6 +13,26 @@ RoboCraft 2.0.0 · Green Economy & Energy track · Team 3lBaraka
 > Ministry of Environment) are real published data. All cost, energy, and CO₂
 > figures are **simulation outputs**.
 
+## What the manager can do
+
+- Add orders by a free name (for example a customer's name); the bot never
+  shows internal order numbers. Earliest start, fixed start, and lock an order.
+- Edit an order before it starts, or add units after it started.
+- Report a machine breakdown or maintenance: the agent plans without that
+  machine, and offers a better plan when it works again.
+- Reject a plan with a reason (fixed deadline, fixed start, sudden change,
+  other) and get a new plan that respects it.
+- Ask "where is order X?", "why is it planned there?", and "what if…?"
+  (planned without saving anything).
+- Get the PDF report as a file in Telegram (Arabic or English).
+- Automatic messages: an order finished, an order at risk, a morning summary,
+  machine stops made on the dashboard.
+- Cards and messages follow the manager's language and use 12-hour AM/PM times.
+
+The bot and its cards speak of the factory as a working factory; this
+document, the technical description, and the videos state clearly that the
+factory is a simulation. If asked directly, the bot answers honestly.
+
 ## Requirements
 
 - Python 3.10 or newer (tested on Python 3.12), and internet access
@@ -103,7 +123,8 @@ The agent remembers the last 20 messages; `/new` starts a fresh conversation.
 
 About 1,000 automated checks (the count varies slightly with the solver), no API key needed:
 `python src/test_scheduler.py` (and `test_controller`, `test_database`,
-`test_agent`, `test_telegram`, `test_cli`, `test_solar`, `test_forecast`).
+`test_agent`, `test_telegram`, `test_cli`, `test_solar`, `test_forecast`,
+`test_features`).
 
 ## Documents
 

@@ -240,7 +240,7 @@ def run_checks() -> None:
         check("yes calls /approve then /schedule", len(posts) == 2 and "/approve/APR-" in posts[0] and posts[1].endswith("/schedule"), posts)
         check("yes schedules the plan", status(plan_ids[0]) == "scheduled")
         check("the plan card is shown before the question", "Solar: 18.5 kWh" in script.text, script.text)
-        check("the approval question names the plan", any(plan_ids[0] in prompt for prompt in script.prompts), script.prompts)
+        check("the approval question asks about the plan", any("Approve this plan" in prompt for prompt in script.prompts), script.prompts)
         check("stray Markdown is stripped from replies", "SolarFlow> Here is the plan." in script.text, script.text)
 
     # 3. No rejects without calling the controller. Arabic answers work.
@@ -253,6 +253,25 @@ def run_checks() -> None:
             cli.run_chat(base, read=script.read, write=script.write, agent=proposing_agent(plan_ids), http=http)
             check(f"answer '{answer}' rejects the plan", status(plan_ids[0]) == "rejected")
             check(f"answer '{answer}' never calls the controller", http.calls == [], http.calls)
+
+    # 3b. After a rejection the chat asks why and the agent gets the reason.
+    with temp_db():
+        database.save_order("ORD-1", 100, "2026-12-16T18:00", 1)
+        plan_ids = []
+        seen = []
+        propose = proposing_agent(plan_ids)
+
+        def recording(user_id, text):
+            seen.append(text)
+            return propose(user_id, text)
+
+        script = Script(["Plan all active orders", "no", "1", "no", "", "/quit"])
+        cli.run_chat(base, read=script.read, write=script.write, agent=recording, http=FakeHttp())
+        check("the chat asks why the plan was rejected", "Why did you reject" in script.text, script.text)
+        check("the reason goes to the agent with the rejected plan",
+              len(seen) == 2 and seen[1].startswith(f"[Plan {plan_ids[0]} was rejected. Reason: a delivery deadline"),
+              seen)
+        check("skipping the reason asks nothing more", len(seen) == 2, seen)
 
     # 4. Only an explicit yes approves; anything else asks again.
     with temp_db():

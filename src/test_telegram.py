@@ -172,12 +172,18 @@ class FakeMessage:
         self.sent.append(record)
         return FakeSentMessage(record)
 
+    async def reply_document(self, document, filename=None):
+        record = {"document": filename, "size": len(document.read())}
+        self.sent.append(record)
+        return FakeSentMessage(record)
+
 
 class FakeQuery:
     def __init__(self, data: str):
         self.data = data
         self.answered = False
         self.edited: list[str] = []
+        self.message = FakeMessage()
 
     async def answer(self):
         self.answered = True
@@ -231,11 +237,17 @@ def run_checks() -> None:
         cleaned,
     )
 
-    # 1. The card shows the plan's own numbers and the simulation label.
+    # 1. The card shows the plan's own numbers, no internal IDs, and never
+    #    calls the factory a simulation.
     card = telegram_bot.format_plan_card("PLAN-0000abcd", PLAN)
-    for expected in ("PLAN-0000abcd", "30.75", "4.25", "0.251", "1.95", "On time: 2", "M1, M2"):
+    for expected in ("30.75", "4.25", "0.251", "1.95", "On time: 2", "M1, M2"):
         check(f"card shows {expected}", expected in card, card)
-    check("card is labelled a simulation", "Simulation" in card, card)
+    check("the card hides the plan ID", "PLAN-0000abcd" not in card, card)
+    check("the card never says simulation", "imulat" not in card, card)
+    arabic = telegram_bot.format_plan_card("PLAN-0000abcd", PLAN, lang="ar")
+    check("the Arabic card is in Arabic", "خطة مقترحة" in arabic and "شمسي" in arabic, arabic)
+    check("the Arabic card uses AM/PM", " م" in arabic or " ص" in arabic, arabic)
+    check("the Arabic card never says simulation", "محاكاة" not in arabic, arabic)
     rich_plan = {
         **PLAN,
         "orders": [
@@ -309,7 +321,7 @@ def run_checks() -> None:
             "queued orders are marked planned",
             all(database.get_order(o["id"])["status"] == "planned" for o in PLAN["orders"]),
         )
-        check("manager is told the plan was queued", "queued" in message and plan_id in message, message)
+        check("manager is told the plan was queued", "queued" in message and plan_id not in message, message)
         check("the key never appears in the message", MANAGER_KEY not in message)
 
         # 3. A second click does nothing.
@@ -430,12 +442,63 @@ def run_checks() -> None:
             asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=message), None))
         finally:
             telegram_bot.ask_agent = original
-        check("a working notice is sent first", message.sent[0]["text"] == telegram_bot.WORKING_TEXT, message.sent)
+        check("a working notice is sent first", message.sent[0]["text"] in telegram_bot.WORKING_TEXT.values(), message.sent)
         check("the working notice is removed once the agent answers", message.sent[0].get("deleted") is True, message.sent)
-        check("the agent reply follows", message.sent[1]["text"] == "Here is the plan.", message.sent)
-        check("a plan card follows", plan_id in message.sent[2]["text"], message.sent)
+        check("the agent reply follows", message.sent[1]["text"].startswith("Here is the plan."), message.sent)
+        check("the first reply of a conversation carries the dashboard link",
+              "/dashboard" in message.sent[1]["text"], message.sent)
+        check("a plan card follows", "Proposed plan" in message.sent[2]["text"] or "خطة مقترحة" in message.sent[2]["text"], message.sent)
         check("the card has Approve/Reject buttons", message.sent[2]["reply_markup"] is not None)
         check("showing the card does not approve anything", status(plan_id) == "pending_approval")
+
+
+    # 11b. Reject asks why, and the reason goes to the agent for a new plan.
+    with temp_db():
+        plan_id = new_plan()
+        query = FakeQuery(f"reject:{plan_id}")
+        asyncio.run(telegram_bot.handle_decision(FakeUpdate(1, query=query), None))
+        check("reject marks the plan rejected (button)", status(plan_id) == "rejected")
+        asked = query.message.sent[-1]
+        buttons = [b.callback_data for row in asked["reply_markup"].inline_keyboard for b in row]
+        check("the bot asks why with reason buttons",
+              buttons == [f"why:{plan_id}:{c}" for c in ("deadline", "start", "change", "other")], buttons)
+        seen = []
+        original = telegram_bot.ask_agent
+        telegram_bot.ask_agent = lambda user_id, text: seen.append(text) or {"reply": "New plan."}
+        try:
+            why = FakeQuery(f"why:{plan_id}:deadline")
+            asyncio.run(telegram_bot.handle_decision(FakeUpdate(1, query=why), None))
+
+            class Ctx:
+                user_data: dict = {}
+
+            ctx = Ctx()
+            other = FakeQuery(f"why:{plan_id}:other")
+            asyncio.run(telegram_bot.handle_decision(FakeUpdate(1, query=other), ctx))
+            typed = FakeMessage("the customer moved the date")
+            asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=typed), ctx))
+        finally:
+            telegram_bot.ask_agent = original
+        check("a reason button sends the reason to the agent",
+              seen and seen[0].startswith(f"[Plan {plan_id} was rejected. Reason: a delivery deadline"), seen)
+        check("the agent's answer is shown", any(m["text"].startswith("New plan.") for m in why.message.sent), why.message.sent)
+        check("'another reason' asks the manager to write it", other.edited and "✍️" in other.edited[-1], other.edited)
+        check("the written reason reaches the agent",
+              len(seen) == 2 and "the customer moved the date" in seen[1], seen)
+
+    # 11c. A report the agent wrote is sent as a file.
+    with temp_db(), tempfile.TemporaryDirectory() as folder:
+        pdf = Path(folder) / "monthly-2026-12.pdf"
+        pdf.write_bytes(b"%PDF-1.4 test")
+        original = telegram_bot.ask_agent
+        telegram_bot.ask_agent = lambda user_id, text: {"reply": "Report attached.", "files": [str(pdf)]}
+        try:
+            message = FakeMessage("monthly report")
+            asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=message), None))
+        finally:
+            telegram_bot.ask_agent = original
+        check("the report PDF is sent as a file",
+              any(m.get("document") == "monthly-2026-12.pdf" and m["size"] > 0 for m in message.sent), message.sent)
 
     # 12. An agent failure is reported honestly.
     def broken(user_id, text):
@@ -457,11 +520,14 @@ def run_checks() -> None:
     welcome = message.sent[0]["text"] if message.sent else ""
     check(
         "the welcome message explains the priority levels",
-        "1 = urgent" in welcome and "2 = normal" in welcome and "3 = low" in welcome
-        and "lower number is more important" in welcome,
+        "1 = مستعجل" in welcome and "2 = عادي" in welcome and "3 = بيستنى" in welcome,
         welcome,
     )
-    check("the welcome message still says nothing starts without approval", "Nothing starts until you press Approve" in welcome, welcome)
+    check("the welcome message says nothing starts without approval", "ما بيشتغل شي لحد ما تكبس موافقة" in welcome, welcome)
+    check("the welcome message carries the dashboard link", "/dashboard" in welcome, welcome)
+    english = telegram_bot.welcome_text("en")
+    check("the English welcome explains priorities and approval",
+          "1 = urgent" in english and "Nothing starts until you press Approve" in english, english)
 
     # 13. A send that hits a network error is retried, and gives up cleanly.
     from telegram.error import NetworkError, TimedOut
@@ -539,7 +605,7 @@ def run_checks() -> None:
                      shift="extended 05:00-22:00")
     card = approval.format_plan_card("PLAN-card", card_plan)
     check("the card shows the chosen option", "split across two machines" in card, card)
-    check("the card shows the extended shift", "extended 05:00-22:00" in card, card)
+    check("the card shows the extended shift in AM/PM", "extended 5:00 AM – 10:00 PM" in card, card)
     check("the card lists risks", "Risks:" in card and "extended shift" in card, card)
 
     # 17. Approving a replacement withdraws the old plan's unstarted jobs and
@@ -626,6 +692,9 @@ def run_checks() -> None:
 
         original_context = telegram_bot.AgentContext
         original_react = telegram_bot.react_to_changes
+        original_notices = telegram_bot.notices.collect, telegram_bot.notices.prime
+        telegram_bot.notices.collect = lambda context, state, lang, changes=None: []
+        telegram_bot.notices.prime = lambda context, state: None
         reacted = []
         telegram_bot.AgentContext = FakeContext
         telegram_bot.react_to_changes = lambda changes, context, alerted: reacted.append(changes) or [
@@ -640,6 +709,7 @@ def run_checks() -> None:
         finally:
             telegram_bot.AgentContext = original_context
             telegram_bot.react_to_changes = original_react
+            telegram_bot.notices.collect, telegram_bot.notices.prime = original_notices
         check("changes from before the bot started are not reported", first == 0 and state["revision"] >= 3)
         check("a new dashboard change is reported", second == 1 and "EV-1" in bot.sent[0]["text"], bot.sent)
         check("nothing new, nothing sent", third == 0 and len(bot.sent) == 1 and len(reacted) == 1, bot.sent)

@@ -375,7 +375,7 @@ def main() -> None:
         check("the draft is unchanged", database.get_draft(draft_id)["plan"] == stored["plan"])
         check("no pending plan exists before Approve", pending() == [] and result["pending_plan_id"] is None)
         card = approval.format_draft_card(database.get_draft(draft_id))
-        check("the card is a draft without a plan ID", draft_id in card and "PLAN-" not in card.split("\n")[0], card)
+        check("the card is a proposal without IDs", "Proposed replacement" in card and "PLAN-" not in card and draft_id not in card, card)
 
         expired = approval.approve_draft(draft_id, http=FakeHttp(factory), revision=lambda d: "other")
         check("a new forecast revision blocks the approval",
@@ -453,7 +453,7 @@ def main() -> None:
         check("the priority guide says only 1, 2, or 3", "only 1, 2, or 3" in approval.PRIORITY_GUIDE)
         # A legacy row above 3 is not rewritten.
         with closing(sqlite3.connect(database.get_db_path())) as conn:
-            conn.execute("INSERT INTO orders VALUES ('ORD-OLD', 10, '2026-12-18T17:00', 5, 'active', '2026-01-01T00:00:00')")
+            conn.execute("INSERT INTO orders (id, units, deadline, priority, status, created_at) VALUES ('ORD-OLD', 10, '2026-12-18T17:00', 5, 'active', '2026-01-01T00:00:00')")
             conn.commit()
         check("a legacy priority is kept as it is", database.get_order("ORD-OLD")["priority"] == 5)
 

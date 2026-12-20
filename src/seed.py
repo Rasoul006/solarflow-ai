@@ -131,11 +131,12 @@ def seed_orders(
             order["units"],
             order["deadline"],
             order["priority"],
+            name=order.get("name"),
         )
         inserted.append(order_id)
         if verbose:
             print(
-                f"INSERTED {order_id}  deadline={order['deadline']}  "
+                f"INSERTED {order.get('name', order_id)}  deadline={order['deadline']}  "
                 f"units={order['units']}  priority={order['priority']}"
             )
 

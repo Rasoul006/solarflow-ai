@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import uuid
 from contextlib import closing
@@ -37,7 +38,11 @@ CREATE TABLE IF NOT EXISTS orders (
     deadline TEXT NOT NULL,
     priority INTEGER NOT NULL,
     status TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    name TEXT,
+    earliest_start TEXT,
+    fixed_start TEXT,
+    locked INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS plans (
@@ -161,48 +166,157 @@ def _log_event(conn: sqlite3.Connection, kind: str, detail: Any) -> None:
     )
 
 
+# Order columns added after the first release. ``init_db`` adds any that an
+# older database file is missing, so existing data keeps working.
+ORDER_EXTRA_COLUMNS = {
+    "name": "TEXT",
+    "earliest_start": "TEXT",
+    "fixed_start": "TEXT",
+    "locked": "INTEGER NOT NULL DEFAULT 0",
+}
+# Clearing a start constraint: pass this (or an empty string) to update_order.
+CLEAR = "clear"
+
+
 def init_db() -> None:
-    """Create the database file and any missing tables."""
+    """Create the database file and any missing tables and columns."""
     with closing(_connect()) as conn:
         conn.executescript(SCHEMA)
+        have = {row["name"] for row in conn.execute("PRAGMA table_info(orders)")}
+        for column, kind in ORDER_EXTRA_COLUMNS.items():
+            if column not in have:
+                conn.execute(f"ALTER TABLE orders ADD COLUMN {column} {kind}")
         conn.commit()
 
 
-def save_order(order_id: str, units: int, deadline: str, priority: int) -> None:
+def _order_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    """An order as a dictionary; the name falls back to the internal ID."""
+    if row is None:
+        return None
+    order = dict(row)
+    order["name"] = order.get("name") or order["id"]
+    order["locked"] = bool(order.get("locked"))
+    return order
+
+
+def _check_moment(value: Any, field: str) -> str:
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError as exc:
+        raise ValueError(f"invalid order {field} {value!r}") from exc
+    return moment.strftime("%Y-%m-%dT%H:%M")
+
+
+def clean_name(name: Any) -> str:
+    """A trimmed order name with single spaces, or ``ValueError``."""
+    if not isinstance(name, str):
+        raise ValueError("the order name must be text")
+    cleaned = " ".join(name.split())
+    if not cleaned:
+        raise ValueError("the order name must not be empty")
+    if len(cleaned) > 60:
+        raise ValueError("the order name must be at most 60 characters")
+    return cleaned
+
+
+def name_key(name: str) -> str:
+    """How names are compared: case, spaces, and Arabic letter forms ignored."""
+    text = " ".join(str(name).casefold().split())
+    for forms, plain in (("أإآٱ", "ا"), ("ى", "ي"), ("ة", "ه"), ("ؤ", "و"), ("ئ", "ي")):
+        for form in forms:
+            text = text.replace(form, plain)
+    return "".join(ch for ch in text if ch not in "\u064b\u064c\u064d\u064e\u064f\u0650\u0651\u0652\u0640")
+
+
+def next_order_id() -> str:
+    """The next free internal order ID (ORD-<n>). The manager never sees it."""
+    with closing(_connect()) as conn:
+        rows = conn.execute("SELECT id FROM orders").fetchall()
+    numbers = [0]
+    for row in rows:
+        match = re.fullmatch(r"ORD-(\d+)", str(row["id"]))
+        if match:
+            numbers.append(int(match.group(1)))
+    return f"ORD-{max(numbers) + 1}"
+
+
+def find_open_orders_by_name(name: str) -> list[dict[str, Any]]:
+    """Open (active or planned) orders whose name matches ``name`` exactly."""
+    key = name_key(name)
+    return [order for order in get_orders(["active", "planned"]) if name_key(order["name"]) == key]
+
+
+def order_names(order_ids: list[str] | None = None) -> dict[str, str]:
+    """Map internal order IDs to the names the manager gave them."""
+    with closing(_connect()) as conn:
+        rows = conn.execute("SELECT id, name FROM orders").fetchall()
+    names = {row["id"]: row["name"] or row["id"] for row in rows}
+    if order_ids is None:
+        return names
+    return {order_id: names.get(order_id, order_id) for order_id in order_ids}
+
+
+def set_order_locked(order_id: str, locked: bool) -> dict[str, Any]:
+    """Lock or unlock an order. A locked planned order keeps its approved times."""
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"unknown order: {order_id}")
+        conn.execute("UPDATE orders SET locked = ? WHERE id = ?", (1 if locked else 0, order_id))
+        _log_event(conn, "order_locked" if locked else "order_unlocked", {"order_id": order_id})
+        conn.commit()
+        return _order_row(conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
+
+
+def save_order(order_id: str, units: int, deadline: str, priority: int,
+               name: str | None = None, earliest_start: str | None = None,
+               fixed_start: str | None = None) -> None:
     """Insert a new active order.
 
     Orders are insert-only. A duplicate ID raises ``ValueError``; use
     :func:`update_order_status` to change an existing order's status.
+    ``name`` is what the manager calls the order (defaults to the ID).
+    ``earliest_start`` means "do not start before"; ``fixed_start`` means
+    "start exactly then".
     """
     units = int(units)
     priority = check_priority(priority)
     if units <= 0:
         raise ValueError("order units must be a positive integer")
-    try:
-        datetime.fromisoformat(str(deadline))
-    except ValueError as exc:
-        raise ValueError(f"invalid order deadline {deadline!r}") from exc
+    deadline = _check_moment(deadline, "deadline")
+    name = clean_name(name) if name is not None else order_id
+    earliest = _check_moment(earliest_start, "earliest start") if earliest_start else None
+    fixed = _check_moment(fixed_start, "fixed start") if fixed_start else None
+    _check_window(deadline, earliest, fixed)
 
     with closing(_connect()) as conn:
         try:
             conn.execute(
                 """
-                INSERT INTO orders (id, units, deadline, priority, status, created_at)
-                VALUES (?, ?, ?, ?, 'active', ?)
+                INSERT INTO orders (id, units, deadline, priority, status, created_at,
+                                    name, earliest_start, fixed_start, locked)
+                VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, 0)
                 """,
-                (order_id, units, deadline, priority, _now()),
+                (order_id, units, deadline, priority, _now(), name, earliest, fixed),
             )
         except sqlite3.IntegrityError as exc:
             raise ValueError(f"order already exists: {order_id}") from exc
-        _log_event(conn, "order_created", {"order_id": order_id, "units": units})
+        _log_event(conn, "order_created", {"order_id": order_id, "units": units, "name": name})
         conn.commit()
+
+
+def _check_window(deadline: str, earliest: str | None, fixed: str | None) -> None:
+    if earliest and earliest >= deadline:
+        raise ValueError("the earliest start must be before the deadline")
+    if fixed and fixed >= deadline:
+        raise ValueError("the fixed start must be before the deadline")
 
 
 def get_order(order_id: str) -> dict[str, Any] | None:
     """Return one order as a dictionary, or ``None`` when it does not exist."""
     with closing(_connect()) as conn:
         row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-        return _row_to_dict(row)
+        return _order_row(row)
 
 
 def get_orders(statuses: list[str]) -> list[dict[str, Any]]:
@@ -215,7 +329,7 @@ def get_orders(statuses: list[str]) -> list[dict[str, Any]]:
             f"SELECT * FROM orders WHERE status IN ({marks}) ORDER BY deadline, priority, id",
             tuple(statuses),
         ).fetchall()
-        return [dict(row) for row in rows]
+        return [_order_row(row) for row in rows]
 
 
 def get_active_orders() -> list[dict[str, Any]]:
@@ -228,7 +342,7 @@ def get_active_orders() -> list[dict[str, Any]]:
             ORDER BY deadline, priority, id
             """
         ).fetchall()
-        return [dict(row) for row in rows]
+        return [_order_row(row) for row in rows]
 
 
 def update_order_status(order_id: str, status: str) -> None:
@@ -257,14 +371,19 @@ def update_order(
     deadline: str | None = None,
     priority: int | None = None,
     allow_planned: bool = False,
+    name: str | None = None,
+    earliest_start: str | None = None,
+    fixed_start: str | None = None,
 ) -> dict[str, Any]:
-    """Change an active order's units, deadline, or priority.
+    """Change an active order's units, deadline, priority, or start window.
 
     Only ``active`` orders can change: a planned order is already queued in
     the factory, and a done or cancelled order is history. ``allow_planned``
     is used only by the approval flow, after the manager approved a
-    replacement plan for that order. Every change is logged with its old and
-    new values. Returns the updated order.
+    replacement plan for that order. A name alone may change on any open
+    order, because it changes nothing in the factory. ``earliest_start`` or
+    ``fixed_start`` set to :data:`CLEAR` (or "") removes that constraint.
+    Every change is logged with its old and new values. Returns the order.
     """
     changes: dict[str, Any] = {}
     if units is not None:
@@ -273,25 +392,30 @@ def update_order(
             raise ValueError("order units must be a positive integer")
         changes["units"] = units
     if deadline is not None:
-        try:
-            datetime.fromisoformat(str(deadline))
-        except ValueError as exc:
-            raise ValueError(f"invalid order deadline {deadline!r}") from exc
-        changes["deadline"] = str(deadline)
+        changes["deadline"] = _check_moment(deadline, "deadline")
     if priority is not None:
         changes["priority"] = check_priority(priority)
+    for field, value in (("earliest_start", earliest_start), ("fixed_start", fixed_start)):
+        if value is None:
+            continue
+        changes[field] = None if value in ("", CLEAR) else _check_moment(value, field.replace("_", " "))
+    if name is not None:
+        changes["name"] = clean_name(name)
     if not changes:
-        raise ValueError("nothing to change: give units, deadline, or priority")
+        raise ValueError("nothing to change: give units, deadline, priority, name, or a start time")
 
     with closing(_connect()) as conn:
         row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
         if row is None:
             raise ValueError(f"unknown order: {order_id}")
-        allowed = ("active", "planned") if allow_planned else ("active",)
+        only_name = set(changes) == {"name"}
+        allowed = ("active", "planned") if (allow_planned or only_name) else ("active",)
         if row["status"] not in allowed:
             raise ValueError(
                 f"order {order_id} is {row['status']}; only active orders can be changed"
             )
+        merged = {**dict(row), **changes}
+        _check_window(merged["deadline"], merged.get("earliest_start"), merged.get("fixed_start"))
 
         assignments = ", ".join(f"{field} = ?" for field in changes)
         conn.execute(
@@ -309,7 +433,7 @@ def update_order(
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-    return dict(updated)
+    return _order_row(updated)
 
 
 def _new_plan_id() -> str:

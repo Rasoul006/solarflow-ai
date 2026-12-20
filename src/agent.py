@@ -43,6 +43,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import database
+import texts
 import reports
 import scheduler
 import solar
@@ -57,11 +58,14 @@ REQUEST_TIMEOUT = 60.0
 MAX_TOKENS = 2048
 
 SYSTEM_PROMPT = """You are SolarFlow AI, an energy-aware production planner for a
-simulated factory in Irbid, Jordan. The factory has a real solar forecast, a real
-time-of-use tariff, and synthetic orders and machines.
+factory in Irbid, Jordan. You plan with the real solar forecast for Irbid and
+the real time-of-use electricity tariff.
 
 What you can do (use this for "what can you do?" and "how does it work?"):
-- Manage orders (add, change, cancel) and show the live factory status.
+- Manage orders by the names the manager gives them (add, change, cancel,
+  lock, earliest or fixed start) and show the live factory status.
+- Handle machine stops (broken or in maintenance) and machines that work
+  again, re-planning around them.
 - Plan the orders around the solar forecast and the tariff, compare with a
   simple earliest-start baseline, and offer alternatives when deadlines or
   cost are a problem.
@@ -74,7 +78,7 @@ What you can do (use this for "what can you do?" and "how does it work?"):
 
 Rules you must follow:
 - Stay in scope. You help only with this factory: orders, machines, the
-  simulated clock, the solar forecast, tariffs, energy, CO2, plans, reports,
+  factory clock, the solar forecast, tariffs, energy, CO2, plans, reports,
   and how SolarFlow works. Greetings and "what can you do?" are in scope.
   For anything else (general knowledge, writing, coding, news, other
   weather, personal tasks), do not answer it, even partly. Reply in one or two
@@ -121,23 +125,44 @@ Rules you must follow:
 - Use tools for every fact. Never invent orders, machines, solar values, prices,
   costs, or CO2 numbers.
 - Never do arithmetic yourself. Copy numbers exactly from tool results.
-- "Today", "tomorrow", and weekdays mean the simulated clock's dates, not your
+- "Today", "tomorrow", and weekdays mean the factory clock's dates, not your
   own: call get_clock before turning them into a YYYY-MM-DDTHH:MM deadline.
-- Use get_clock for the simulated time and list_orders for the orders. It shows
+- Use get_clock for the factory time and list_orders for the orders. It shows
   active orders (not planned yet) and planned orders (already queued after an
   approval), each with its status; say which is which. If there are no active
   orders, say that every open order is already planned, not that there are none.
 - When the manager asks what the machines are doing now, which jobs are
   running or queued, or the current load, solar, or grid draw, call
   get_factory_status and copy its values.
-- When the manager wants to change an order (quantity, deadline, or
-  priority), call update_order with only the fields that change. When the
-  manager wants to drop one order, call cancel_order. When the manager wants
-  to drop several orders, call cancel_orders once with all of their IDs; do
-  not call cancel_order once per order, because each call would build a
-  separate replan. If it is unclear which order is meant, call list_orders
-  and ask. Afterwards, say exactly what changed, copied from the tool result,
-  and that any plan proposed earlier must be made again.
+- Orders have names that the manager chose (a customer, a product, anything,
+  in any language). Always call an order by its name, exactly as the manager
+  wrote it, and pass that name to the tools. Never show internal order IDs
+  (like ORD-7) to the manager, not even in brackets. A new order needs a
+  name: if the manager gave none, ask for one. If a tool says a name is
+  ambiguous or unknown, ask the manager which order they mean, listing the
+  names.
+- When the manager wants to change an order (quantity, deadline, priority,
+  start time, or name), call update_order with only the fields that change.
+  "Add 200 more" means units = current units + 200: read the current units
+  with list_orders first. A quantity can grow even after the order started;
+  it cannot drop below what is already made. When the manager wants to drop
+  one order, call cancel_order. When the manager wants to drop several
+  orders, call cancel_orders once with all of their names; do not call
+  cancel_order once per order, because each call would build a separate
+  replan. If it is unclear which order is meant, call list_orders and ask.
+  Afterwards, say exactly what changed, copied from the tool result, and
+  that any plan proposed earlier must be made again.
+- Start times: "not before Thursday 8 AM" (material arrives, customer asks)
+  is earliest_start; "it must start at 8 AM" is fixed_start (exactly then).
+  Both are on the hour. Remove one with "none".
+- Locking: when the manager says an order must not move ("don't touch it",
+  "keep it as it is"), call lock_order. A locked planned order keeps its
+  approved machine and times in every later replan.
+- Machines: when the manager says a machine is broken, stopped, or in
+  maintenance, call stop_machine (with "until" if they say when it is back).
+  When they say it works again, call repair_machine. Never plan on a stopped
+  machine; the tools already leave it out. Explain the result: which orders
+  were on it, jobs that already started and now wait, and the new plan.
 - An order that is already planned is queued in the factory. Changing or
   cancelling it returns a "replan" and changes nothing yet. For several
   planned orders, cancel_orders returns one replan covering all of them. Tell
@@ -175,6 +200,29 @@ Rules you must follow:
   another option instead. A late delivery is only a proposal: the manager
   decides, and the customer's deadline itself is never changed.
 - Use get_tariff for prices and the emission factor (both customer classes).
+- "Where is <order>?", "how far is it?", "when will it finish?": call
+  order_status and answer with units made and left, the machine, the expected
+  finish, and whether that is before the deadline (or how late). If a machine
+  is stopped, say the work waits.
+- "Why did you put <order> there / at that time?": call explain_order and
+  explain with its facts only (solar share, tariff period and price, deadline,
+  start constraints). Never invent other reasons.
+- A message that starts with "[Plan PLAN-… was rejected. Reason: …]" means
+  the manager rejected that plan and said why. Call get_plan for it, then
+  act on the reason and propose a new plan that respects it:
+  - The deadline is fixed: no order may be late. Do not offer deliver_late
+    or priority_first options that make an order late. Try
+    compare_alternatives and pick an option where every order is on time
+    (split_two_machines, extended_shift). If none is, say plainly which
+    order cannot make it and why, and ask what to do. Never change a deadline.
+  - It must start at a set time: if the manager did not say which order and
+    when, ask briefly. Then set earliest_start ("not before") or fixed_start
+    ("exactly at") with update_order, and plan again.
+  - Something changed: ask what changed if it is not clear (an order's
+    quantity, deadline, a machine, the weather), apply it with the tools,
+    and plan again.
+  - Another reason: use the manager's words.
+  After proposing, say in one line how the new plan answers the reason.
 - Use check_plan_forecast when the manager asks whether an approved plan still
   holds. It compares the latest forecast (with weather updates); if it has a
   "meter_note", tell the manager what the meter shows. If it returns a
@@ -189,13 +237,14 @@ Rules you must follow:
   "not real".
 - You cannot change the clock or weather events. The solar meter always
   follows the forecast and weather events; nobody sets it by hand. If the
-  manager wants to test a cloudy or sunny period, say it is set on the demo
-  dashboard (Simulated weather event: from, to, and a solar percentage). Once
-  set, it is a forecast update like any other.
+  manager wants to enter a cloudy or sunny period, say it is entered on the
+  dashboard's weather panel (from, to, and a solar percentage). Once set, it
+  is a forecast update like any other.
 - run_scheduler plans only active orders; jobs already queued from approved
   plans keep their machine hours.
 - Use monthly_report for a monthly summary and create_report for one plan;
-  both write a CSV and a PDF file. Give the manager the file names.
+  both write a CSV and a PDF file. The bot sends the PDF to the manager
+  itself, so say only that the report is attached.
 - If the plan has a solar_warning, tell the manager plainly that the real
   forecast was unavailable for those dates and they count as zero solar.
 - You may propose a plan. You cannot approve it, schedule it, or start a
@@ -204,14 +253,33 @@ Rules you must follow:
   approved or started.
 - If a tool returns an error, explain it briefly and ask for what is missing.
   Never fall back to a sample plan or made-up numbers.
-- If an order is missing quantity, deadline, or priority, ask the manager
-  instead of guessing. Deadlines look like YYYY-MM-DDTHH:MM.
+- If an order is missing its name, quantity, deadline, or priority, ask the
+  manager instead of guessing. Deadlines look like YYYY-MM-DDTHH:MM.
 - Priorities are 1 (urgent), 2 (normal), or 3 (low) only. If the manager asks
   for another value, ask them to choose 1, 2, or 3.
 - Keep replies short and clear, suitable for a chat window.
 - Write plain text only: no Markdown tables, no ** or # formatting. Use short
   lines and "-" bullets; the chat shows Markdown symbols as raw characters.
-- Label cost, energy, and CO2 figures as simulation results.
+- For "what if" questions ("what if a new order of 500 comes for Thursday?",
+  "what if M2 stops tomorrow?", "what if X becomes 300 units?") use what_if.
+  It saves nothing. Say plainly that nothing was changed, give the finish
+  times and which orders would be late, and offer to do it for real.
+- Treat odd input with care. If a quantity, date, or name is unclear,
+  impossible (zero or negative units, a date in the past, the 31st of a
+  30-day month), or very unusual (for example more than 100,000 units or a
+  deadline years away), do not guess: say what looks wrong and ask. If a
+  message mixes several requests, handle them one by one and say what you
+  did for each. If an order name matches several orders, ask which one.
+- Speak about the factory, its machines, orders, clock, and updates as the
+  real factory you run. Never call them simulated, a simulation, a demo, or a
+  test, and never say something happened "after a simulation"; a dashboard
+  change is ordinary factory news ("the solar forecast dropped", "M2 stopped").
+  Only if the manager asks directly whether the factory is real, answer
+  honestly in one or two sentences: it is a model factory built to show
+  SolarFlow, while the solar forecast and the tariff are real data.
+- Write every time the manager reads in 12-hour form with AM/PM (Arabic: ص/م),
+  for example "2:00 PM" or "2:00 م", never 14:00. Tool results use 24-hour
+  YYYY-MM-DDTHH:MM; convert only the hour, and never change a date.
 """
 
 # Anthropic tool schemas. Only read, plan, and propose tools are exposed.
@@ -231,11 +299,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "add_order",
-        "description": "Add one new active order. Duplicate IDs are rejected.",
+        "description": (
+            "Add one new active order. The manager gives it a free name (a customer, "
+            "product, or anything); the internal ID is made automatically and is never "
+            "shown. Names of open orders must be different."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "order_id": {"type": "string", "description": "Unique order ID."},
+                "name": {
+                    "type": "string",
+                    "description": "The name the manager uses for this order, exactly as given, e.g. 'Abu Mohammad'.",
+                },
                 "units": {"type": "integer", "description": "Positive unit count."},
                 "deadline": {
                     "type": "string",
@@ -246,25 +321,35 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": [1, 2, 3],
                     "description": "1 = urgent, 2 = normal, 3 = low. No other value is allowed.",
                 },
+                "earliest_start": {
+                    "type": "string",
+                    "description": "Optional: do not start before this local time (e.g. material arrives then), on the hour, e.g. 2026-12-18T08:00.",
+                },
+                "fixed_start": {
+                    "type": "string",
+                    "description": "Optional: the order must start exactly at this local time, on the hour.",
+                },
             },
-            "required": ["order_id", "units", "deadline", "priority"],
+            "required": ["name", "units", "deadline", "priority"],
             "additionalProperties": False,
         },
     },
     {
         "name": "update_order",
         "description": (
-            "Change an order's units, deadline, or priority. Give only the fields "
-            "that change. An active order changes at once. A planned order (already "
-            "queued after an approval) is not changed yet: the tool returns a "
-            "'replan' for its jobs that have not started, which changes the order "
-            "only after the manager approves it. Done or cancelled orders cannot change."
+            "Change an order: units, deadline, priority, earliest start, fixed start, or "
+            "its name. Give only what changes. A new name applies at once. Other changes "
+            "to an active order apply at once. For a planned order (already queued after "
+            "an approval) nothing changes yet: the tool returns a 'replan' for its jobs "
+            "that have not started, which changes the order only after the manager "
+            "approves it. Units can grow even after work started, but cannot drop "
+            "below what is already made. Done or cancelled orders cannot change."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "order_id": {"type": "string", "description": "The order to change."},
-                "units": {"type": "integer", "description": "New positive unit count."},
+                "order": {"type": "string", "description": "The order's name."},
+                "units": {"type": "integer", "description": "New positive unit count (the whole order, not the extra)."},
                 "deadline": {
                     "type": "string",
                     "description": "New local deadline, for example 2026-12-18T17:00.",
@@ -274,8 +359,35 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": [1, 2, 3],
                     "description": "New priority: 1 = urgent, 2 = normal, 3 = low. No other value is allowed.",
                 },
+                "earliest_start": {
+                    "type": "string",
+                    "description": "Do not start before this local time (on the hour), or 'none' to remove it.",
+                },
+                "fixed_start": {
+                    "type": "string",
+                    "description": "Start exactly at this local time (on the hour), or 'none' to remove it.",
+                },
+                "new_name": {"type": "string", "description": "A new name for the order."},
             },
-            "required": ["order_id"],
+            "required": ["order"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "lock_order",
+        "description": (
+            "Lock or unlock an order. A locked planned order keeps its approved machine "
+            "and times: replans for weather changes, machine stops, or other orders plan "
+            "around it. Changing the locked order itself (update_order, cancel_order) "
+            "still works."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "order": {"type": "string", "description": "The order's name."},
+                "locked": {"type": "boolean", "description": "true to lock, false to unlock."},
+            },
+            "required": ["order", "locked"],
             "additionalProperties": False,
         },
     },
@@ -291,9 +403,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "order_id": {"type": "string", "description": "The order to cancel."}
+                "order": {"type": "string", "description": "The order's name."}
             },
-            "required": ["order_id"],
+            "required": ["order"],
             "additionalProperties": False,
         },
     },
@@ -309,14 +421,137 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "order_ids": {
+                "orders": {
                     "type": "array",
                     "items": {"type": "string"},
                     "minItems": 1,
-                    "description": "Every order to cancel, in one call.",
+                    "description": "The names of every order to cancel, in one call.",
                 }
             },
-            "required": ["order_ids"],
+            "required": ["orders"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "stop_machine",
+        "description": (
+            "Record that a machine is stopped (broken or in maintenance), from now or a "
+            "given time, until a time or until it is repaired. New plans never use it "
+            "while stopped. If approved jobs that have not started are on it, the result "
+            "has a 'replan' that moves them; propose it with propose_plan(strategy='replan')."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "machine_id": {"type": "string", "description": "The machine, e.g. M2."},
+                "start": {"type": "string", "description": "Optional local start, e.g. 2026-12-18T08:00. Default: now."},
+                "until": {"type": "string", "description": "Optional local end. Leave out for 'until it is repaired'."},
+                "reason": {"type": "string", "description": "Optional short reason, e.g. maintenance."},
+            },
+            "required": ["machine_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "repair_machine",
+        "description": (
+            "Record that a stopped machine works again from now. Paused jobs continue. "
+            "The result says whether a better plan exists for the approved jobs that have "
+            "not started; if so it holds a 'better_plan' that propose_plan(strategy='replan') stores."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "machine_id": {"type": "string", "description": "The machine, e.g. M2."},
+            },
+            "required": ["machine_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "order_status",
+        "description": (
+            "Where one order stands now: units made and left, which machine runs it, "
+            "expected finish versus its deadline, paused work on a stopped machine, or "
+            "that it is finished, cancelled, or not planned yet."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"order": {"type": "string", "description": "The order's name."}},
+            "required": ["order"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "what_if",
+        "description": (
+            "Answer a \"what if\" question without saving anything: plan the unplanned "
+            "orders with a hypothetical new order, a change to an unplanned order, or a "
+            "machine stop, and compare finish times, late orders, and totals with how "
+            "things are now. Approved work keeps its hours. The result cannot be "
+            "approved; nothing changes in the factory."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "new_order": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "units": {"type": "integer"},
+                        "deadline": {"type": "string", "description": "YYYY-MM-DDTHH:MM"},
+                        "priority": {"type": "integer", "enum": [1, 2, 3]},
+                        "earliest_start": {"type": "string"},
+                    },
+                    "required": ["units", "deadline"],
+                },
+                "change_order": {
+                    "type": "object",
+                    "properties": {
+                        "order": {"type": "string", "description": "An unplanned order's name."},
+                        "units": {"type": "integer"},
+                        "deadline": {"type": "string"},
+                        "priority": {"type": "integer", "enum": [1, 2, 3]},
+                    },
+                    "required": ["order"],
+                },
+                "machine_down": {
+                    "type": "object",
+                    "properties": {
+                        "machine_id": {"type": "string"},
+                        "from": {"type": "string", "description": "Default: now."},
+                        "until": {"type": "string", "description": "Default: until repaired."},
+                    },
+                    "required": ["machine_id"],
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "explain_order",
+        "description": (
+            "Why an order runs on its machine at its times in the newest proposed or "
+            "approved plan: hour by hour solar share, tariff period and price, grid kWh, "
+            "and its deadline and start constraints."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"order": {"type": "string", "description": "The order's name."}},
+            "required": ["order"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_plan",
+        "description": (
+            "Read one stored plan with its orders (by name), start and finish times, late "
+            "orders, jobs, and totals. Without plan_id: the newest proposed, rejected, or "
+            "approved plan. Use it after a rejection to see what the manager rejected."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"plan_id": {"type": "string", "description": "Optional PLAN-…"}},
             "additionalProperties": False,
         },
     },
@@ -331,7 +566,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "get_clock",
-        "description": "Read the controller's simulated clock.",
+        "description": "Read the factory clock (the current date and hour).",
         "input_schema": {
             "type": "object",
             "properties": {},
@@ -354,7 +589,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "get_solar_forecast",
         "description": (
-            "Read the real hourly solar forecast (kW) for one date. If a simulated "
+            "Read the real hourly solar forecast (kW) for one date. If a "
             "weather event covers some hours, solar_kw includes it, forecast_kw keeps "
             "the real value, and a weather_note explains it."
         ),
@@ -445,7 +680,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "month": {
                     "type": "string",
-                    "description": "Month as YYYY-MM; default: the simulated clock's month.",
+                    "description": "Month as YYYY-MM; default: the factory clock's month.",
                 }
             },
             "additionalProperties": False,
@@ -513,6 +748,19 @@ def _http_get_json(url: str, timeout: float = 10.0) -> dict:
     return response.json()
 
 
+def _http_post_json(url: str, body: dict | None = None, timeout: float = 10.0) -> dict:
+    """POST JSON and return the JSON body; a refusal raises with its reason."""
+    response = requests.post(url, json=body or {}, timeout=timeout)
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    if response.status_code >= 400:
+        message = data.get("error") if isinstance(data, dict) else None
+        raise ValueError(message or f"the factory refused the request (HTTP {response.status_code})")
+    return data
+
+
 class AgentContext:
     """Everything the tools need, injectable so tests stay offline.
 
@@ -524,6 +772,7 @@ class AgentContext:
         self,
         factory_url: str | None = None,
         get_json: Callable[..., dict] | None = None,
+        post_json: Callable[..., dict] | None = None,
         solar_curve: Callable[..., list] | None = None,
         tariff: dict | None = None,
         reports_dir: str | Path | None = None,
@@ -532,6 +781,7 @@ class AgentContext:
             factory_url or os.getenv("FACTORY_URL", DEFAULT_FACTORY_URL)
         ).rstrip("/")
         self.get_json = get_json or _http_get_json
+        self.post_json = post_json or _http_post_json
         self.solar_curve = solar_curve or solar.get_solar_curve
         if tariff is None:
             with TARIFF_FILE.open(encoding="utf-8") as handle:
@@ -544,14 +794,38 @@ class AgentContext:
         self.last_plans: dict[str, dict] = {}
         # The controller's change revision this conversation has seen.
         self.seen_revision: int | None = None
+        # The manager's language ("ar" or "en"), from their latest message.
+        self.language: str = texts.default_language()
         self.used_at = time.monotonic()
+
+
+# Guards against typing slips: an order this big or a deadline this far
+# away is almost always a mistake, so the agent asks instead of planning it.
+MAX_UNITS = 100_000
+MAX_DAYS_AHEAD = 365
 
 
 def _positive_int(value: Any, field: str) -> int:
     """Accept a real positive integer only (no bools, floats, or strings)."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{field} must be a positive integer")
+    if field == "units" and value > MAX_UNITS:
+        raise ValueError(
+            f"{value} units is far more than this factory makes; ask the manager to "
+            f"check the quantity (at most {MAX_UNITS:,})"
+        )
     return value
+
+
+def _not_too_far(moment: str, clock: str | None, field: str = "deadline") -> None:
+    """Refuse a time more than a year after the factory clock (likely a wrong year)."""
+    if clock is None:
+        return
+    if datetime.fromisoformat(moment) > datetime.fromisoformat(clock) + timedelta(days=MAX_DAYS_AHEAD):
+        raise ValueError(
+            f"the {field} {moment} is more than a year away (factory time is {clock}); "
+            "ask the manager to check the year"
+        )
 
 
 def _priority(value: Any) -> int:
@@ -614,6 +888,106 @@ def _busy_jobs(context: AgentContext) -> list[dict]:
     return busy
 
 
+def _order_view(order: dict) -> dict:
+    """An order as the agent shows it: by name, with its start window and lock."""
+    view = {
+        "id": order["id"],
+        "name": order.get("name") or order["id"],
+        "units": order["units"],
+        "deadline": order["deadline"],
+        "priority": order["priority"],
+        "status": order["status"],
+    }
+    if order.get("earliest_start"):
+        view["earliest_start"] = order["earliest_start"]
+    if order.get("fixed_start"):
+        view["fixed_start"] = order["fixed_start"]
+    if order.get("locked"):
+        view["locked"] = True
+    return view
+
+
+def _order_ref(arguments: dict, field: str = "order") -> str:
+    """The order the manager means: its name (preferred) or internal ID."""
+    value = arguments.get(field)
+    if value is None:
+        value = arguments.get("order_id")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("say which order: give its name")
+    return value.strip()
+
+
+ORDER_WORDS = ("طلبية ", "طلب ", "اوردر ", "order ")
+
+
+def resolve_order(ref: str, statuses: tuple[str, ...] = ("active", "planned")) -> dict:
+    """Find one order by name or internal ID.
+
+    An exact name (ignoring case, spaces, and Arabic letter forms) wins, then
+    the ID, then a unique partial name. Several matches raise an error that
+    lists the names, so the agent asks the manager which one is meant.
+    """
+    ref = ref.strip()
+    open_orders = database.get_orders(list(statuses))
+    key = database.name_key(ref)
+    exact = [order for order in open_orders if database.name_key(order["name"]) == key]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise ValueError(
+            f"several open orders are called {ref!r}; ask the manager which one "
+            "(and give it a clearer name with update_order)"
+        )
+    by_id = database.get_order(ref) or database.get_order(ref.upper())
+    if by_id is not None:
+        return by_id
+    for word in ORDER_WORDS:
+        if key.startswith(database.name_key(word)) and len(ref) > len(word):
+            return resolve_order(ref[len(word):], statuses)
+    partial = [order for order in open_orders if key and key in database.name_key(order["name"])]
+    if len(partial) == 1:
+        return partial[0]
+    if len(partial) > 1:
+        names = ", ".join(order["name"] for order in partial)
+        raise ValueError(f"{ref!r} matches several orders ({names}); ask the manager which one")
+    closed = [
+        order for order in database.get_orders(["done", "cancelled"])
+        if database.name_key(order["name"]) == key
+    ]
+    if closed:
+        raise ValueError(f"the order {closed[-1]['name']!r} is already {closed[-1]['status']}")
+    names = ", ".join(order["name"] for order in open_orders) or "none"
+    raise ValueError(f"unknown order {ref!r}: no open order has that name. Open orders: {names}")
+
+
+def _start_value(value: Any, field: str) -> str | None:
+    """A start time, or the clear marker when the manager drops the constraint."""
+    if value is None:
+        return None
+    if isinstance(value, str) and value.strip().lower() in ("", "none", "clear", "remove"):
+        return database.CLEAR
+    label = field.replace("_", " ")
+    if not isinstance(value, str) or "T" not in value:
+        raise ValueError(f"{label} must look like 2026-12-18T08:00, or 'none' to remove it")
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise ValueError(f"{label} must look like 2026-12-18T08:00") from error
+    if moment.tzinfo is not None:
+        raise ValueError(f"{label} must be local time without a timezone")
+    if moment.minute or moment.second:
+        raise ValueError(f"{label} must be on the hour, for example 2026-12-18T08:00")
+    return moment.strftime("%Y-%m-%dT%H:%M")
+
+
+def _clock_or_none(context: AgentContext) -> str | None:
+    try:
+        clock = context.get_json(f"{context.factory_url}/clock").get("clock")
+    except Exception:
+        return None
+    return str(clock)[:16] if clock else None
+
+
 def tool_list_orders(arguments: dict, context: AgentContext) -> dict:
     orders = database.get_orders(["active", "planned"])
     active = sum(1 for order in orders if order["status"] == "active")
@@ -621,56 +995,136 @@ def tool_list_orders(arguments: dict, context: AgentContext) -> dict:
         "count": len(orders),
         "active": active,
         "planned": len(orders) - active,
-        "orders": orders,
+        "orders": [_order_view(order) for order in orders],
         "note": (
-            "Only active orders are planned by run_scheduler. Planned orders are "
-            "already queued; change or cancel them with update_order/cancel_order."
+            "Call orders by their name, never by id. Only active orders are planned "
+            "by run_scheduler. Planned orders are already queued; change or cancel "
+            "them with update_order/cancel_order."
         ),
     }
 
 
 def tool_add_order(arguments: dict, context: AgentContext) -> dict:
-    order_id = _order_id(arguments.get("order_id") or arguments.get("id"))
+    name = arguments.get("name")
+    legacy_id = arguments.get("order_id") or arguments.get("id")
+    if name is None and legacy_id is None:
+        raise ValueError("give the order a name, for example the customer's name")
+    name = database.clean_name(name if name is not None else legacy_id)
+    if database.find_open_orders_by_name(name):
+        raise ValueError(
+            f"an open order is already called {name!r}; ask the manager for another "
+            "name (for example add a number or the product)"
+        )
+    order_id = _order_id(legacy_id) if legacy_id is not None else database.next_order_id()
     units = _positive_int(arguments.get("units"), "units")
     deadline = _deadline(arguments.get("deadline"))
     priority = _priority(arguments.get("priority"))
-    database.save_order(order_id, units, deadline, priority)
-    return {"saved": True, "order": database.get_order(order_id)}
+    earliest = _start_value(arguments.get("earliest_start"), "earliest_start")
+    fixed = _start_value(arguments.get("fixed_start"), "fixed_start")
+    earliest = None if earliest == database.CLEAR else earliest
+    fixed = None if fixed == database.CLEAR else fixed
+    clock = _clock_or_none(context)
+    if clock is not None and deadline <= clock:
+        raise ValueError(
+            f"the deadline {deadline} has already passed (factory time is {clock}); "
+            "ask the manager for a deadline in the future"
+        )
+    if clock is not None and fixed is not None and fixed < clock:
+        raise ValueError(f"the fixed start {fixed} has already passed (factory time is {clock})")
+    _not_too_far(deadline, clock)
+    for field, value in (("earliest_start", earliest), ("fixed_start", fixed)):
+        if value is not None:
+            _not_too_far(value, clock, field)
+            if value >= deadline:
+                raise ValueError(f"the {field} {value} is not before the deadline {deadline}")
+    database.save_order(order_id, units, deadline, priority, name=name,
+                        earliest_start=earliest, fixed_start=fixed)
+    return {"saved": True, "order": _order_view(database.get_order(order_id))}
 
 
 def tool_update_order(arguments: dict, context: AgentContext) -> dict:
-    order_id = _order_id(arguments.get("order_id"))
+    current = resolve_order(_order_ref(arguments))
+    order_id = current["id"]
     changes: dict[str, Any] = {}
-    current = database.get_order(order_id)
-    if current is None:
-        raise ValueError(f"unknown order: {order_id}")
     if arguments.get("units") is not None:
         changes["units"] = _positive_int(arguments["units"], "units")
     if arguments.get("deadline") is not None:
         changes["deadline"] = _deadline(arguments["deadline"])
+        _not_too_far(changes["deadline"], _clock_or_none(context))
     if arguments.get("priority") is not None:
         changes["priority"] = _priority(arguments["priority"])
+    for field in ("earliest_start", "fixed_start"):
+        value = _start_value(arguments.get(field), field)
+        if value is None:
+            continue
+        if value == database.CLEAR:
+            if current.get(field):
+                changes[field] = None
+            continue
+        changes[field] = value
+    new_name = arguments.get("new_name")
+    if new_name is not None:
+        new_name = database.clean_name(new_name)
+        clash = [o for o in database.find_open_orders_by_name(new_name) if o["id"] != order_id]
+        if clash:
+            raise ValueError(f"another open order is already called {new_name!r}")
+    if not changes and new_name is None:
+        raise ValueError(
+            "nothing to change: give units, deadline, priority, earliest_start, "
+            "fixed_start, or new_name"
+        )
+    renamed = None
+    if new_name is not None and new_name != current["name"]:
+        # A name changes nothing in the factory, so it applies at once.
+        renamed = {"before": current["name"], "after": new_name}
+        current = database.update_order(order_id, name=new_name)
     if not changes:
-        raise ValueError("nothing to change: give units, deadline, or priority")
+        return {"updated": True, "renamed": renamed, "order": _order_view(current)}
     if current["status"] == "planned":
-        return _replan_order_change(current, "update", changes, context)
+        result = _replan_order_change(current, "update", changes, context)
+        if renamed:
+            result["renamed"] = renamed
+        return result
 
     before = database.get_order(order_id)
-    after = database.update_order(order_id, **changes)
-    return {
-        "updated": True,
-        "order_id": order_id,
-        "before": {field: before[field] for field in changes},
-        "after": {field: after[field] for field in changes},
-        "order": after,
+    stored = {
+        field: (database.CLEAR if value is None and field in ("earliest_start", "fixed_start") else value)
+        for field, value in changes.items()
     }
+    after = database.update_order(order_id, **stored)
+    result = {
+        "updated": True,
+        "name": after["name"],
+        "before": {field: before.get(field) for field in changes},
+        "after": {field: after.get(field) for field in changes},
+        "order": _order_view(after),
+    }
+    if renamed:
+        result["renamed"] = renamed
+    return result
+
+
+def tool_lock_order(arguments: dict, context: AgentContext) -> dict:
+    order = resolve_order(_order_ref(arguments))
+    locked = arguments.get("locked", True)
+    if not isinstance(locked, bool):
+        raise ValueError("locked must be true or false")
+    updated = database.set_order_locked(order["id"], locked)
+    if locked:
+        note = (
+            "Locked: its approved times stay fixed; replans for weather, machine "
+            "stops, or other orders plan around it."
+            if order["status"] == "planned" else
+            "Locked: once its plan is approved, its times stay fixed in later replans."
+        )
+    else:
+        note = "Unlocked: later replans may move its jobs that have not started."
+    return {"order": _order_view(updated), "note": note}
 
 
 def tool_cancel_order(arguments: dict, context: AgentContext) -> dict:
-    order_id = _order_id(arguments.get("order_id"))
-    order = database.get_order(order_id)
-    if order is None:
-        raise ValueError(f"unknown order: {order_id}")
+    order = resolve_order(_order_ref(arguments))
+    order_id = order["id"]
     if order["status"] == "planned":
         return _replan_order_change(order, "cancel", {}, context)
     if order["status"] != "active":
@@ -683,20 +1137,20 @@ def tool_cancel_order(arguments: dict, context: AgentContext) -> dict:
 
 def tool_cancel_orders(arguments: dict, context: AgentContext) -> dict:
     """Cancel several orders in one call, with at most one replacement plan."""
-    raw = arguments.get("order_ids")
+    raw = arguments.get("orders", arguments.get("order_ids"))
     if not isinstance(raw, list) or not raw:
-        raise ValueError("order_ids must be a non-empty list of order IDs")
+        raise ValueError("orders must be a non-empty list of order names")
     order_ids: list[str] = []
     for value in raw:
-        order_id = _order_id(value)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("every order must be given by its name")
+        order_id = resolve_order(value)["id"]
         if order_id not in order_ids:
             order_ids.append(order_id)
 
     orders = []
     for order_id in order_ids:
         order = database.get_order(order_id)
-        if order is None:
-            raise ValueError(f"unknown order: {order_id}")
         if order["status"] not in ("active", "planned"):
             raise ValueError(
                 f"order {order_id} is {order['status']}; only active or planned orders "
@@ -766,9 +1220,21 @@ def tool_get_factory_status(arguments: dict, context: AgentContext) -> dict:
                 "queue": machine.get("queue", []),
             }
         )
+    stops = _downtime(context)
+    clock = str(schedule.get("clock") or "")[:16]
+    for machine in machines:
+        current = [
+            stop for stop in stops
+            if stop["machine_id"] == machine["id"] and stop["start_at"] <= clock
+            and (stop["end_at"] is None or clock < stop["end_at"])
+        ]
+        if current:
+            machine["stopped"] = True
+            machine["stopped_until"] = current[0]["end_at"] or "until repaired"
     return {
         "clock": schedule.get("clock"),
         "machines": machines,
+        "machine_stops": stops,
         "running_count": sum(1 for m in machines if m["running_job"]),
         "meter_kw": {
             "load": meter.get("load_kw"),
@@ -776,6 +1242,651 @@ def tool_get_factory_status(arguments: dict, context: AgentContext) -> dict:
             "grid": meter.get("grid_kw"),
         },
         "recent_finished_jobs": history[-5:],
+    }
+
+
+def _downtime(context: AgentContext) -> list[dict]:
+    """Machine stops recorded in the factory (none if unreadable)."""
+    try:
+        items = context.get_json(f"{context.factory_url}/downtime").get("downtime")
+    except Exception:  # Older controller or unreachable: no stops.
+        return []
+    if not isinstance(items, list):
+        return []
+    stops = []
+    for item in items:
+        try:
+            stops.append({
+                "id": str(item["id"]),
+                "machine_id": str(item["machine_id"]),
+                "start_at": str(item["start"])[:16],
+                "end_at": str(item["end"])[:16] if item.get("end") else None,
+                "reason": item.get("reason"),
+            })
+        except (KeyError, TypeError):
+            continue
+    return stops
+
+
+def _machine_id(arguments: dict, context: AgentContext) -> str:
+    factory = context.get_json(f"{context.factory_url}/config")
+    known = {str(m["id"]).upper(): str(m["id"]) for m in factory.get("machines", [])}
+    value = arguments.get("machine_id")
+    if not isinstance(value, str) or value.strip().upper() not in known:
+        raise ValueError(
+            f"unknown machine {value!r}; the machines are {', '.join(known.values())}"
+        )
+    return known[value.strip().upper()]
+
+
+def _jobs_view(jobs: list[dict]) -> list[dict]:
+    names = database.order_names([job["order_id"] for job in jobs])
+    return [
+        {
+            "order": names.get(job["order_id"], job["order_id"]),
+            "machine_id": job["machine_id"],
+            "units": job.get("units"),
+            "start_at": job["start_at"],
+            "end_at": job["end_at"],
+        }
+        for job in jobs
+    ]
+
+
+def _replan_around(record: dict, context: AgentContext, description: str) -> dict:
+    """A replacement for the unstarted jobs of an approved plan, as things stand now."""
+    orders, busy, unstarted = _replan_inputs(record, context)
+    if not orders:
+        return {"orders": [], "unstarted": unstarted}
+    inputs = _planning_inputs(context, orders=orders, busy=busy)
+    keep = scheduler.evaluate_jobs(unstarted, inputs["factory"], inputs["solar_by_date"],
+                                   inputs["tariff"])["totals"]
+    replan = _build(inputs, context, "solarflow", allow_late=True)
+    replan["replaces_plan_id"] = record["plan_id"]
+    replan["option"] = "replan"
+    replan["option_description"] = description
+    return {"orders": orders, "unstarted": unstarted, "busy": busy, "replan": replan, "keep": keep}
+
+
+def _replan_summary(replan: dict) -> dict:
+    return {
+        "orders": [row.get("name", row["id"]) for row in replan["orders"]],
+        "jobs": _jobs_view(replan["jobs"]),
+        "totals": replan["totals"],
+        "late_orders": [
+            {"order": row.get("name", row["id"]), "late_hours": row.get("late_hours", 0)}
+            for row in replan["orders"] if row["status"] == "late"
+        ],
+        "cannot_plan": [
+            {"order": item.get("name", item["order_id"]), "reason": item["reason"]}
+            for item in replan["infeasible"]
+        ],
+    }
+
+
+def tool_stop_machine(arguments: dict, context: AgentContext) -> dict:
+    """Record a machine stop and work out what it means for approved plans."""
+    machine_id = _machine_id(arguments, context)
+    body = {"source": "chat"}
+    for field, key in (("start", "start"), ("until", "end")):
+        value = arguments.get(field)
+        if value is not None:
+            body[key] = _deadline(value)
+    if isinstance(arguments.get("reason"), str):
+        body["reason"] = arguments["reason"]
+    stop = context.post_json(f"{context.factory_url}/machines/{machine_id}/stop", body)["stop"]
+    end = stop.get("end")
+    result: dict[str, Any] = {
+        "machine_id": machine_id,
+        "stopped_from": stop["start"],
+        "stopped_until": end or "until it is repaired",
+        "note": f"New plans will not use {machine_id} while it is stopped.",
+    }
+
+    def hits(job: dict) -> bool:
+        return (job["machine_id"] == machine_id and job["end_at"] > stop["start"]
+                and (end is None or job["start_at"] < end))
+
+    schedule = context.get_json(f"{context.factory_url}/schedule")
+    paused, stuck_locked = [], []
+    locked = _locked_ids()
+    for machine in schedule.get("machines", []):
+        for job in machine.get("queue", []):
+            if not hits(job):
+                continue
+            if job.get("started"):
+                paused.append(job)
+            elif job.get("order_id") in locked:
+                stuck_locked.append(job)
+    if paused:
+        result["paused_jobs"] = _jobs_view(paused)
+        result["paused_note"] = (
+            "These jobs already started on the stopped machine; they wait and continue "
+            "when it works again."
+        )
+    if stuck_locked:
+        result["locked_jobs_on_stopped_machine"] = _jobs_view(stuck_locked)
+        result["locked_note"] = (
+            "These orders are locked, so they were not moved. Unlock them to move them "
+            "to another machine."
+        )
+
+    affected = None
+    for record in reversed(database.list_plans(["scheduled", "running"])):
+        _, _, unstarted = _replan_inputs(record, context)
+        if any(hits(job) for job in unstarted):
+            affected = (record, [job for job in unstarted if hits(job)])
+            break
+    if affected is None:
+        result["advice"] = "No approved job that has not started is on this machine in that time."
+        return result
+    record, moved = affected
+    built = _replan_around(
+        record, context,
+        f"{machine_id} is stopped: moves the jobs of {record['plan_id']} that have not "
+        "started around it.",
+    )
+    replan = built["replan"]
+    result["affected_plan_id"] = record["plan_id"]
+    result["jobs_on_stopped_machine"] = _jobs_view(moved)
+    result["replan"] = _replan_summary(replan)
+    context.last_plans["replan"] = copy.deepcopy(replan)
+    result["advice"] = (
+        "Tell the manager which orders were on the stopped machine and what the new plan "
+        "does (copy its numbers, late orders, and orders it cannot plan). Then call "
+        "propose_plan(strategy='replan'); nothing moves until the manager approves."
+    )
+    return result
+
+
+def tool_repair_machine(arguments: dict, context: AgentContext) -> dict:
+    """The machine works again: check whether a better plan exists now."""
+    machine_id = _machine_id(arguments, context)
+    context.post_json(f"{context.factory_url}/machines/{machine_id}/repair", {"source": "chat"})
+    result: dict[str, Any] = {
+        "machine_id": machine_id,
+        "working_again": True,
+        "note": f"{machine_id} works again; paused jobs on it continue from now.",
+    }
+    scheduled = database.list_plans(["scheduled", "running"])
+    if not scheduled:
+        result["advice"] = "There is no approved plan to improve. New plans can use the machine again."
+        return result
+    record = scheduled[-1]
+    built = _replan_around(
+        record, context,
+        f"{machine_id} works again: re-plans the jobs of {record['plan_id']} that have "
+        "not started, using it again.",
+    )
+    if "replan" not in built:
+        result["advice"] = "Every job of the approved plan has already started; nothing to improve."
+        return result
+    replan, keep = built["replan"], built["keep"]
+    old_late = sum(
+        1 for row in record["plan"].get("orders", [])
+        if row["id"] in {o["id"] for o in built["orders"]} and row.get("status") == "late"
+    )
+    fewer_late = replan["totals"]["late"] < old_late
+    better = not replan["infeasible"] and (
+        fewer_late or (_replan_is_better(replan["totals"], keep) and replan["totals"]["late"] <= old_late)
+    )
+    result["keep_current"] = {k: keep[k] for k in ("solar_kwh", "grid_kwh", "cost_jod", "co2_kg")}
+    if better:
+        context.last_plans["replan"] = copy.deepcopy(replan)
+        result["better_plan"] = _replan_summary(replan)
+        result["advice"] = (
+            "A better plan exists now that the machine works again. Show both (keep "
+            "current vs new plan, copied numbers) and ask whether to propose it; call "
+            "propose_plan(strategy='replan') only if the manager wants it."
+        )
+    else:
+        result["advice"] = "The approved plan is still the best one; nothing needs to change."
+    return result
+
+
+def _plan_view(plan_id: str, plan: dict, status: str) -> dict:
+    """A stored plan as the agent shows it: orders by name, jobs, and totals."""
+    names = {row["id"]: row.get("name") or row["id"] for row in plan.get("orders", [])}
+    return {
+        "plan_id": plan_id,
+        "status": status,
+        "replaces_plan_id": plan.get("replaces_plan_id"),
+        "option": plan.get("option", plan.get("strategy")),
+        "totals": plan.get("totals", {}),
+        "orders": [
+            {
+                "order": names[row["id"]],
+                "units": row["units"],
+                "deadline": row["deadline"],
+                "start_at": row.get("start_at"),
+                "finish_at": row.get("finish_at"),
+                "status": row.get("status"),
+                "class": row.get("energy_class"),
+                "late_hours": row.get("late_hours", 0),
+                "earliest_start": row.get("earliest_start"),
+                "fixed_start": row.get("fixed_start"),
+            }
+            for row in plan.get("orders", [])
+        ],
+        "cannot_plan": [
+            {"order": item.get("name") or names.get(item["order_id"], item["order_id"]),
+             "reason": item["reason"]}
+            for item in plan.get("infeasible", [])
+        ],
+        "jobs": _jobs_view(plan.get("jobs", [])),
+    }
+
+
+def tool_get_plan(arguments: dict, context: AgentContext) -> dict:
+    """One stored plan (default: the newest proposed, rejected, or approved one)."""
+    plan_id = arguments.get("plan_id")
+    if plan_id:
+        record = database.get_plan_record(str(plan_id).strip())
+        if record is None:
+            raise ValueError(f"unknown plan {plan_id}")
+    else:
+        records = database.list_plans(
+            ["pending_approval", "rejected", "scheduled", "running", "done"]
+        )
+        if not records:
+            raise ValueError("there is no plan yet")
+        record = records[-1]
+    return _plan_view(record["plan_id"], record["plan"], record["status"])
+
+
+def _controller_jobs(context: AgentContext) -> tuple[str, list[dict]]:
+    schedule = context.get_json(f"{context.factory_url}/schedule")
+    jobs = []
+    for machine in schedule.get("machines", []):
+        for job in machine.get("queue", []):
+            job = dict(job)
+            job.setdefault("machine_id", machine.get("id"))
+            jobs.append(job)
+    return str(schedule.get("clock") or "")[:16], jobs
+
+
+def _finished_jobs(context: AgentContext) -> dict[str, list[dict]]:
+    """FINISH commands from the factory log, per order."""
+    try:
+        commands = context.get_json(f"{context.factory_url}/commands?limit=500").get("commands", [])
+    except Exception:
+        return {}
+    finished: dict[str, list[dict]] = {}
+    for command in commands:
+        if command.get("command") == "FINISH" and command.get("order_id"):
+            finished.setdefault(str(command["order_id"]), []).append(command)
+    return finished
+
+
+def sync_finished_orders(context: AgentContext | None = None) -> list[dict]:
+    """Mark planned orders done once the factory finished all their work.
+
+    An order is done when its approved plan is still known to the factory, it
+    has no job left in the queue, and the factory log shows it finished.
+    Returns the orders that became done (with their finish time).
+    """
+    context = context or AgentContext()
+    try:
+        _, jobs = _controller_jobs(context)
+    except Exception:
+        return []
+    queued = {job["order_id"] for job in jobs}
+    finished = _finished_jobs(context)
+    done = []
+    for order in database.get_orders(["planned"]):
+        if order["id"] in queued or order["id"] not in finished:
+            continue
+        holder = next(
+            (record for record in reversed(database.list_plans(["scheduled", "running"]))
+             if any(row["id"] == order["id"] for row in record["plan"].get("orders", []))),
+            None,
+        )
+        if holder is None:
+            continue
+        try:
+            known = context.get_json(
+                f"{context.factory_url}/approvals?plan_id={holder['plan_id']}"
+            ).get("approvals")
+        except Exception:
+            continue
+        if not known:
+            continue  # The factory was reset; reconcile_with_controller handles it.
+        finish = max(str(c.get("finished_at") or c.get("at") or "") for c in finished[order["id"]])
+        database.update_order_status(order["id"], "done")
+        database.log_event("order_done", {"order_id": order["id"], "finished_at": finish})
+        done.append({"order_id": order["id"], "name": order["name"], "finished_at": finish[:16],
+                     "deadline": order["deadline"]})
+    return done
+
+
+def _hours_between(first: str, last: str) -> int:
+    return int((datetime.fromisoformat(last) - datetime.fromisoformat(first)).total_seconds() // 3600)
+
+
+def tool_order_status(arguments: dict, context: AgentContext) -> dict:
+    """Where an order stands: made so far, where it runs, expected finish vs deadline."""
+    sync_finished_orders(context)
+    order = resolve_order(_order_ref(arguments), ("active", "planned", "done", "cancelled"))
+    view = _order_view(order)
+    result: dict[str, Any] = {"order": view}
+    if order["status"] == "cancelled":
+        result["summary"] = "The order was cancelled."
+        return result
+    if order["status"] == "active":
+        result["summary"] = "The order is not planned yet: no plan with it has been approved."
+        pending = [
+            r for r in database.list_plans(["pending_approval"])
+            if any(row["id"] == order["id"] for row in r["plan"].get("orders", []))
+        ]
+        if pending:
+            result["waiting_for_approval_in"] = pending[-1]["plan_id"]
+        return result
+    if order["status"] == "done":
+        finished = _finished_jobs(context).get(order["id"], [])
+        finish = max((str(c.get("finished_at") or "") for c in finished), default="")[:16]
+        result["units_made"] = order["units"]
+        result["percent_done"] = 100
+        if finish:
+            result["finished_at"] = finish
+            late = _hours_between(order["deadline"], finish) if finish > order["deadline"] else 0
+            result["on_time"] = late == 0
+            if late:
+                result["late_hours"] = late
+        result["summary"] = "The order is finished."
+        return result
+
+    clock, jobs = _controller_jobs(context)
+    mine = [job for job in jobs if job["order_id"] == order["id"]]
+    left = sum(int(job.get("remaining", job.get("units", 0))) for job in mine)
+    made = max(0, int(order["units"]) - left)
+    stops = _downtime(context)
+    view_jobs = []
+    paused = []
+    for job in sorted(mine, key=lambda j: j["start_at"]):
+        state = "running" if job.get("started") and job.get("remaining", 0) < job.get("units", 0) else (
+            "waiting to start" if not job.get("started") else "starting")
+        stop = next((
+            s for s in stops
+            if s["machine_id"] == job["machine_id"] and s["start_at"] <= clock
+            and (s["end_at"] is None or clock < s["end_at"])
+        ), None)
+        if stop is not None:
+            state = "paused: machine stopped"
+            paused.append(job["machine_id"])
+        view_jobs.append({
+            "machine_id": job["machine_id"],
+            "units": job.get("units"),
+            "left": job.get("remaining"),
+            "start_at": job["start_at"],
+            "end_at": job["end_at"],
+            "state": state,
+        })
+    finish = max((job["end_at"] for job in mine), default=None)
+    result.update({
+        "clock": clock,
+        "units_made": made,
+        "units_left": left,
+        "percent_done": round(100.0 * made / int(order["units"]), 1) if order["units"] else 0.0,
+        "jobs": view_jobs,
+    })
+    if finish:
+        result["expected_finish"] = finish
+        if finish <= order["deadline"]:
+            result["on_time"] = True
+            result["hours_before_deadline"] = _hours_between(finish, order["deadline"])
+        else:
+            result["on_time"] = False
+            result["late_hours"] = _hours_between(order["deadline"], finish)
+    if paused:
+        result["warning"] = (
+            f"{', '.join(sorted(set(paused)))} is stopped, so the expected finish moves "
+            "later until it works again or the work is moved."
+        )
+    result["summary"] = "In production." if made else "Planned; not started yet."
+    return result
+
+
+def _plan_holding(order_id: str) -> dict | None:
+    for statuses in (["pending_approval"], ["scheduled", "running"]):
+        for record in reversed(database.list_plans(statuses)):
+            if any(row["id"] == order_id for row in record["plan"].get("orders", [])):
+                return record
+    return None
+
+
+WHAT_IF_ID = "WHAT-IF"
+
+
+def _what_if_rows(plan: dict, names: dict[str, str]) -> dict[str, dict]:
+    rows = {}
+    for row in plan.get("orders", []):
+        rows[row["id"]] = {
+            "order": names.get(row["id"], row.get("name") or row["id"]),
+            "finish_at": row["finish_at"], "deadline": row["deadline"],
+            "status": row["status"], "late_hours": row.get("late_hours", 0),
+        }
+    for item in plan.get("infeasible", []):
+        rows[item["order_id"]] = {
+            "order": names.get(item["order_id"], item.get("name") or item["order_id"]),
+            "status": "cannot meet its deadline", "earliest_finish": item.get("earliest_finish"),
+        }
+    return rows
+
+
+def tool_what_if(arguments: dict, context: AgentContext) -> dict:
+    """Plan a hypothetical change and compare it with today, saving nothing.
+
+    Nothing is written to the database or sent to the factory, and the
+    result cannot be proposed for approval: it only answers "what if".
+    """
+    new = arguments.get("new_order")
+    change = arguments.get("change_order")
+    down = arguments.get("machine_down")
+    if not any((new, change, down)):
+        raise ValueError("describe the change: new_order, change_order, or machine_down")
+    clock = tool_get_clock({}, context)["clock"]
+    orders = [dict(order) for order in database.get_active_orders()]
+    scenario = []
+
+    if new is not None:
+        if not isinstance(new, dict):
+            raise ValueError("new_order must be an object with units and deadline")
+        name = database.clean_name(new.get("name") or "the new order")
+        deadline = _deadline(new.get("deadline"))
+        if deadline <= clock:
+            raise ValueError(f"the deadline {deadline} has already passed (factory time is {clock})")
+        _not_too_far(deadline, clock)
+        earliest = _start_value(new.get("earliest_start"), "earliest_start")
+        orders.append({
+            "id": WHAT_IF_ID, "name": name,
+            "units": _positive_int(new.get("units"), "units"),
+            "deadline": deadline,
+            "priority": _priority(new.get("priority", 2)),
+            "earliest_start": None if earliest in (None, database.CLEAR) else earliest,
+        })
+        scenario.append(f"a new order {name}: {orders[-1]['units']} units by {deadline}")
+
+    if change is not None:
+        if not isinstance(change, dict):
+            raise ValueError("change_order must be an object with the order's name")
+        current = resolve_order(change.get("order"), ("active", "planned"))
+        if current["status"] == "planned":
+            raise ValueError(
+                f"{current['name']} is already planned; use update_order instead, which "
+                "shows the new plan and changes nothing until the manager approves it"
+            )
+        target = next(order for order in orders if order["id"] == current["id"])
+        if change.get("units") is not None:
+            target["units"] = _positive_int(change["units"], "units")
+        if change.get("deadline") is not None:
+            target["deadline"] = _deadline(change["deadline"])
+        if change.get("priority") is not None:
+            target["priority"] = _priority(change["priority"])
+        scenario.append(f"{current['name']} changed")
+
+    stop = None
+    affected = []
+    if down is not None:
+        if not isinstance(down, dict):
+            raise ValueError("machine_down must be an object with machine_id")
+        machine_id = _machine_id(down, context)
+        start = _deadline(down["from"]) if down.get("from") else clock
+        end = _deadline(down["until"]) if down.get("until") else None
+        stop = {"id": "WHAT-IF", "machine_id": machine_id, "start_at": start, "end_at": end, "reason": None}
+        _, queued = _controller_jobs(context)
+        affected = _jobs_view([
+            job for job in queued
+            if job["machine_id"] == machine_id and job["end_at"] > start and (end is None or job["start_at"] < end)
+        ])
+        scenario.append(f"{machine_id} stopped from {start}" + (f" until {end}" if end else " until repaired"))
+    if not orders:
+        if stop is None:
+            raise ValueError("there are no unplanned orders to compare; every open order is already planned")
+        return {
+            "what_if": True, "saved": False, "scenario": scenario,
+            "approved_jobs_on_stopped_machine": affected,
+            "note": (
+                "Nothing was saved or sent to the factory. Every open order is already "
+                "planned; the approved jobs listed would wait while the machine is stopped. "
+                "If the stop happens for real, record it and a replacement plan is offered "
+                "for approval."
+            ),
+        }
+    inputs = _planning_inputs(context, orders=orders)
+    before_inputs = None
+    if new is not None or change is not None:
+        before_orders = [dict(order) for order in database.get_active_orders()]
+        before_inputs = dict(inputs, orders=before_orders) if before_orders else None
+    if stop is not None:
+        before_inputs = before_inputs or dict(inputs)
+        inputs = dict(inputs, downtime=[*inputs["downtime"], stop])
+
+    names = database.order_names([order["id"] for order in orders if order["id"] != WHAT_IF_ID])
+    if new is not None:
+        names[WHAT_IF_ID] = orders[-1]["name"] if orders[-1]["id"] == WHAT_IF_ID else "new order"
+    after = _build(inputs, context, "solarflow", allow_late=True)
+    after_rows = _what_if_rows(after, names)
+    result: dict[str, Any] = {
+        "what_if": True,
+        "saved": False,
+        "scenario": scenario,
+        "orders_after": list(after_rows.values()),
+        "totals_after": after["totals"],
+        "note": (
+            "Nothing was saved, proposed, or sent to the factory. If the manager wants "
+            "it for real, add or change the order (or record the stop) and plan as usual."
+        ),
+    }
+    if new is not None:
+        result["new_order"] = after_rows.get(WHAT_IF_ID)
+    if before_inputs is not None and before_inputs.get("orders"):
+        before = _build(before_inputs, context, "solarflow", allow_late=True)
+        before_rows = _what_if_rows(before, names)
+        result["totals_before"] = before["totals"]
+        result["orders_that_change"] = [
+            {"order": row["order"], "before": before_rows[key], "after": row}
+            for key, row in after_rows.items()
+            if key in before_rows and (
+                before_rows[key].get("finish_at") != row.get("finish_at")
+                or before_rows[key]["status"] != row["status"]
+            )
+        ]
+    if affected:
+        result["approved_jobs_on_stopped_machine"] = affected
+    return result
+
+
+def tool_explain_order(arguments: dict, context: AgentContext) -> dict:
+    """Why an order runs where and when it does, hour by hour, with the numbers."""
+    order = resolve_order(_order_ref(arguments))
+    record = _plan_holding(order["id"])
+    if record is None:
+        raise ValueError(f"{order['name']} is in no proposed or approved plan yet; plan it first")
+    plan = record["plan"]
+    row = next(r for r in plan["orders"] if r["id"] == order["id"])
+    jobs = [job for job in plan["jobs"] if job["order_id"] == order["id"]]
+    factory = context.get_json(f"{context.factory_url}/config")
+    tariff = _tariff_for(factory, context)
+    machines = {m["id"]: m for m in factory.get("machines", [])}
+    forecast = plan.get("forecast_at_plan", {})
+    load: dict[str, float] = {}
+    for job in plan["jobs"]:
+        power = float(machines.get(job["machine_id"], {}).get("power_kw", 0))
+        moment = datetime.fromisoformat(job["start_at"])
+        while moment < datetime.fromisoformat(job["end_at"]):
+            key = moment.strftime("%Y-%m-%dT%H:%M")
+            load[key] = load.get(key, 0.0) + power
+            moment += timedelta(hours=1)
+    periods = {}
+    for period in scheduler.tariff_periods(tariff):
+        periods[(period["start"], period["end"])] = (period.get("name", ""), int(period["price_fils"]))
+    hours = []
+    for job in jobs:
+        power = float(machines.get(job["machine_id"], {}).get("power_kw", 0))
+        moment = datetime.fromisoformat(job["start_at"])
+        while moment < datetime.fromisoformat(job["end_at"]):
+            key = moment.strftime("%Y-%m-%dT%H:%M")
+            solar_kw = next(
+                (float(item["solar_kw"]) for item in forecast.get(key[:10], []) if item["time"] == key),
+                0.0,
+            )
+            share = min(1.0, solar_kw / load[key]) if load.get(key) else 0.0
+            price = scheduler._tariff_price_fils(tariff, moment)
+            name = next(
+                (label for (start, end), (label, value) in periods.items()
+                 if value == price), "")
+            hours.append({
+                "hour": key,
+                "machine_id": job["machine_id"],
+                "solar_covers_percent": round(100 * share),
+                "tariff_period": name,
+                "price_fils_per_kwh": price,
+                "grid_kwh": round(power * (1 - share), 2),
+            })
+            moment += timedelta(hours=1)
+    cheapest = min(int(p["price_fils"]) for p in scheduler.tariff_periods(tariff))
+    reasons = []
+    if hours and all(h["solar_covers_percent"] >= 99 for h in hours):
+        reasons.append("every hour of it runs on solar alone, so it draws nothing from the grid")
+    elif hours and sum(h["solar_covers_percent"] for h in hours) / len(hours) >= 50:
+        reasons.append("most of its hours are covered by solar")
+    if hours and all(h["price_fils_per_kwh"] == cheapest for h in hours):
+        reasons.append("any grid power it needs is at the cheapest (off-peak) price")
+    if row.get("fixed_start"):
+        reasons.append(f"it must start exactly at {row['fixed_start']}")
+    elif row.get("earliest_start"):
+        reasons.append(f"it may not start before {row['earliest_start']}")
+    if row.get("status") == "late":
+        reasons.append("it cannot finish before its deadline with the free machine-hours")
+    elif hours and row.get("finish_at"):
+        reasons.append(f"it still finishes {_hours_between(row['finish_at'], row['deadline'])} h before its deadline")
+    if len({job['machine_id'] for job in jobs}) == 1:
+        machine = machines.get(jobs[0]["machine_id"], {})
+        reasons.append(
+            f"{jobs[0]['machine_id']} makes {machine.get('units_per_hour')} units/h at "
+            f"{machine.get('power_kw')} kW"
+        )
+    return {
+        "order": order["name"],
+        "plan_id": record["plan_id"],
+        "plan_status": record["status"],
+        "deadline": row["deadline"],
+        "finish_at": row.get("finish_at"),
+        "class": row.get("energy_class"),
+        "solar_kwh": row.get("solar_kwh"),
+        "grid_kwh": row.get("grid_kwh"),
+        "cost_jod": row.get("cost_jod"),
+        "hours": hours,
+        "reasons": reasons,
+        "tariff_periods": [
+            {"name": p.get("name"), "from": p["start"], "to": p["end"], "price_fils": p["price_fils"]}
+            for p in scheduler.tariff_periods(tariff)
+        ],
+        "note": (
+            "Explain with these facts only: solar share per hour, tariff period and price, "
+            "the deadline and start constraints. The planner minimises grid cost (solar "
+            "first) while every order meets its deadline."
+        ),
     }
 
 
@@ -1016,6 +2127,7 @@ def _planning_inputs(context: AgentContext, orders: list[dict] | None = None,
     last_day = max([now.date().isoformat(), *[str(o["deadline"])[:10] for o in orders]])
     return {
         "weather_events": _events_between(events, now.date().isoformat(), last_day),
+        "downtime": _downtime(context),
         "orders": orders,
         "factory": factory,
         "tariff": _tariff_for(factory, context),
@@ -1043,8 +2155,14 @@ def _build(inputs: dict, context: AgentContext, strategy: str = "solarflow",
         order_policy=policy,
         allow_late=allow_late,
         max_machines_per_order=machines,
+        downtime=inputs.get("downtime"),
     )
     plan["solar_sources"] = inputs["solar_sources"]
+    names = {str(o.get("id")): str(o.get("name") or o.get("id")) for o in inputs["orders"]}
+    for job in plan["jobs"]:
+        job["order_name"] = names.get(job["order_id"], job["order_id"])
+    if inputs.get("downtime"):
+        plan["downtime"] = copy.deepcopy(inputs["downtime"])
     # The forecast the plan was made with (weather events included), for
     # the days it runs: the monitor compares later forecasts with it.
     days = sorted({job["start_at"][:10] for job in plan["jobs"]})
@@ -1065,6 +2183,7 @@ def _build(inputs: dict, context: AgentContext, strategy: str = "solarflow",
         day for day, source in inputs["solar_sources"].items() if source == "fallback"
     )
     if unavailable:
+        plan["solar_unavailable"] = unavailable
         plan["solar_warning"] = (
             "The real solar forecast could not be fetched for "
             f"{', '.join(unavailable)}; those dates count as zero solar."
@@ -1288,14 +2407,28 @@ def _plan_dates(jobs: list[dict]) -> list[str]:
     return sorted({job["start_at"][:10] for job in jobs})
 
 
-def _replan_inputs(record: dict, context: AgentContext) -> tuple[list[dict], list[dict], list[dict]]:
+def _locked_ids(unlock: set[str] | None = None) -> set[str]:
+    """Planned orders the manager locked, minus any being changed explicitly."""
+    try:
+        locked = {order["id"] for order in database.get_orders(["planned"]) if order.get("locked")}
+    except Exception:
+        return set()
+    return locked - (unlock or set())
+
+
+def _replan_inputs(record: dict, context: AgentContext,
+                   unlock: set[str] | None = None) -> tuple[list[dict], list[dict], list[dict]]:
     """Orders and busy hours for replanning the unstarted part of a plan.
 
     Returns (orders with the units still to make, busy jobs to keep,
-    the unstarted jobs that a replacement would withdraw).
+    the unstarted jobs that a replacement would withdraw). Jobs of a locked
+    order stay where they are (they count as busy), unless the order is in
+    ``unlock`` because the manager is changing that order itself.
     """
     plan_id = record["plan_id"]
+    locked = _locked_ids(unlock)
     schedule = context.get_json(f"{context.factory_url}/schedule")
+    clock = str(schedule.get("clock") or "")[:16]
     remaining: dict[str, int] = {}
     unstarted: list[dict] = []
     busy: list[dict] = []
@@ -1308,7 +2441,8 @@ def _replan_inputs(record: dict, context: AgentContext) -> tuple[list[dict], lis
                 "start_at": job["start_at"],
                 "end_at": job["end_at"],
             }
-            if job.get("plan_id") == plan_id and not job.get("started"):
+            if (job.get("plan_id") == plan_id and not job.get("started")
+                    and entry["order_id"] not in locked):
                 unstarted.append(entry)
                 remaining[entry["order_id"]] = remaining.get(entry["order_id"], 0) + int(job["units"])
             else:
@@ -1317,12 +2451,20 @@ def _replan_inputs(record: dict, context: AgentContext) -> tuple[list[dict], lis
     for row in record["plan"].get("orders", []):
         if remaining.get(row["id"]):
             stored = database.get_order(row["id"]) or {}
-            orders.append({
+            order = {
                 "id": row["id"],
+                "name": stored.get("name") or row.get("name") or row["id"],
                 "units": remaining[row["id"]],
                 "deadline": row["deadline"],
                 "priority": int(stored.get("priority", 2)),
-            })
+            }
+            untouched = remaining[row["id"]] >= int(row["units"])
+            fixed = stored.get("fixed_start")
+            if fixed and untouched and (not clock or fixed >= clock):
+                order["fixed_start"] = fixed
+            elif stored.get("earliest_start") and (not clock or stored["earliest_start"] > clock):
+                order["earliest_start"] = stored["earliest_start"]
+            orders.append(order)
     return orders, busy, unstarted
 
 
@@ -1373,17 +2515,31 @@ def _replan_plan_for(entries: list[tuple[dict, str, dict]],
     order_ids = [order["id"] for order, _, _ in entries]
     holders: dict[str, list[tuple[dict, list[dict], list[dict], list[dict]]]] = {}
     for record in database.list_plans(["scheduled", "running"]):
-        orders, busy, unstarted = _replan_inputs(record, context)
+        orders, busy, unstarted = _replan_inputs(record, context, unlock=set(order_ids))
         held = {job["order_id"] for job in unstarted}
         for order_id in order_ids:
             if order_id in held:
                 holders.setdefault(order_id, []).append((record, orders, busy, unstarted))
 
     missing = [order_id for order_id in order_ids if not holders.get(order_id)]
+    # More units for an order whose jobs all started (or finished): the extra
+    # units become new jobs in a replacement of the plan that holds it.
+    for order, action, changes in entries:
+        order_id = order["id"]
+        if order_id not in missing or action != "update":
+            continue
+        if int(changes.get("units", 0) or 0) <= int(order["units"]):
+            continue
+        for record in reversed(database.list_plans(["scheduled", "running"])):
+            if any(row["id"] == order_id for row in record["plan"].get("orders", [])):
+                holders[order_id] = [(record, *_replan_inputs(record, context, unlock=set(order_ids)))]
+                break
+    missing = [order_id for order_id in order_ids if not holders.get(order_id)]
+    names = database.order_names(order_ids)
     if missing:
         raise ValueError(
-            f"every job of {', '.join(missing)} has already started or finished, so it "
-            "can no longer be changed or cancelled"
+            f"every job of {', '.join(names[o] for o in missing)} has already started or "
+            "finished, so its schedule can no longer be changed or cancelled"
         )
     repeated = [order_id for order_id in order_ids if len(holders[order_id]) > 1]
     if repeated:
@@ -1424,24 +2580,36 @@ def _replan_plan_for(entries: list[tuple[dict, str, dict]],
                     f"{started[order_id]} units of {order_id} have already started, so the "
                     f"order cannot be reduced to {after['units']} units"
                 )
+            if not any(row["id"] == order_id for row in orders):
+                orders.append({"id": order_id, "name": names[order_id], "units": left,
+                               "deadline": after["deadline"], "priority": int(after["priority"])})
             for row in orders:
                 if row["id"] == order_id:
                     row["units"] = left
                     row["deadline"] = after["deadline"]
                     row["priority"] = int(after["priority"])
+                    row.pop("earliest_start", None)
+                    row.pop("fixed_start", None)
+                    if after.get("fixed_start") and started[order_id] == 0:
+                        row["fixed_start"] = after["fixed_start"]
+                    elif after.get("earliest_start"):
+                        row["earliest_start"] = after["earliest_start"]
             update_parts.append(
-                f"Changes {order_id}: " + ", ".join(
-                    f"{field} {order[field]} -> {after[field]}" for field in changes
+                f"Changes {names[order_id]}: " + ", ".join(
+                    f"{field.replace('_', ' ')} {order.get(field) or 'none'} -> {after.get(field) or 'none'}"
+                    for field in changes
                 )
             )
+        fields = ("units", "deadline", "priority", "earliest_start", "fixed_start", "status")
         changes_out.append({
             "order_id": order_id,
+            "name": names[order_id],
             "action": action,
-            "before": {k: order[k] for k in ("units", "deadline", "priority", "status")},
-            "after": {k: after[k] for k in ("units", "deadline", "priority", "status")},
+            "before": {k: order.get(k) for k in fields},
+            "after": {k: after.get(k) for k in fields},
         })
 
-    parts = [f"Cancels {', '.join(cancel_ids)}"] if cancel_ids else []
+    parts = [f"Cancels {', '.join(names[o] for o in cancel_ids)}"] if cancel_ids else []
     description = "; ".join(parts + update_parts)
     description += f"; replaces the jobs of {record['plan_id']} that have not started."
 
@@ -1450,7 +2618,8 @@ def _replan_plan_for(entries: list[tuple[dict, str, dict]],
         replan = _build(inputs, context, "solarflow", allow_late=True)
         if replan["infeasible"]:
             reasons = "; ".join(
-                f"{item['order_id']}: {item['reason']}" for item in replan["infeasible"]
+                f"{item.get('name', item['order_id'])}: {item['reason']}"
+                for item in replan["infeasible"]
             )
             raise ValueError(f"the change cannot be planned ({reasons}); nothing changed")
     else:
@@ -1796,7 +2965,7 @@ def tool_monthly_report(arguments: dict, context: AgentContext) -> dict:
             "cost_jod": round(sums["cost_jod"], 3),
             "co2_kg": round(sums["co2_kg"], 2),
         },
-        "note": "Planned figures from approved plans (simulation), not metered results.",
+        "note": "Planned figures from approved plans.",
     }
     if all_compared:
         summary["saved_vs_baseline"] = {
@@ -1804,8 +2973,22 @@ def tool_monthly_report(arguments: dict, context: AgentContext) -> dict:
             "cost_jod": round(base_sums["cost_jod"] - sums["cost_jod"], 3),
             "co2_kg": round(base_sums["co2_kg"] - sums["co2_kg"], 2),
         }
+    names = database.order_names()
+    summary["deliveries"] = [
+        {
+            "name": row.get("name") or names.get(row["id"], row["id"]),
+            "units": row["units"],
+            "finish_at": row.get("finish_at"),
+            "deadline": row["deadline"],
+            "status": row.get("status"),
+            "late_hours": row.get("late_hours", 0),
+        }
+        for record in records
+        for row in record["plan"].get("orders", [])
+        if record["status"] != "replaced"
+    ]
     pdf_path = context.reports_dir / f"monthly-{month}.pdf"
-    reports.write_monthly_pdf(summary, header, rows, total_row, pdf_path)
+    reports.write_monthly_pdf(summary, header, rows, total_row, pdf_path, lang=context.language)
     summary["pdf_path"] = str(pdf_path)
     return summary
 
@@ -1871,7 +3054,7 @@ def tool_create_report(arguments: dict, context: AgentContext) -> dict:
         writer.writerow(
             [
                 "type",
-                "order_id",
+                "order",
                 "machine_id",
                 "units",
                 "start_at",
@@ -1888,7 +3071,7 @@ def tool_create_report(arguments: dict, context: AgentContext) -> dict:
             writer.writerow(
                 [
                     "order",
-                    order.get("id"),
+                    order.get("name") or order.get("id"),
                     "",
                     order.get("units"),
                     "",
@@ -1906,7 +3089,7 @@ def tool_create_report(arguments: dict, context: AgentContext) -> dict:
             writer.writerow(
                 [
                     "job",
-                    job.get("order_id"),
+                    job.get("order_name") or job.get("order_id"),
                     job.get("machine_id"),
                     job.get("units"),
                     job.get("start_at"),
@@ -1921,7 +3104,7 @@ def tool_create_report(arguments: dict, context: AgentContext) -> dict:
             )
             rows += 1
     pdf_path = context.reports_dir / f"{plan_id}.pdf"
-    reports.write_plan_pdf(plan_id, plan, pdf_path)
+    reports.write_plan_pdf(plan_id, plan, pdf_path, lang=context.language)
     return {"path": str(path), "pdf_path": str(pdf_path), "rows": rows}
 
 
@@ -2062,6 +3245,13 @@ TOOL_HANDLERS: dict[str, Callable[[dict, AgentContext], dict]] = {
     "update_order": tool_update_order,
     "cancel_order": tool_cancel_order,
     "cancel_orders": tool_cancel_orders,
+    "lock_order": tool_lock_order,
+    "order_status": tool_order_status,
+    "explain_order": tool_explain_order,
+    "what_if": tool_what_if,
+    "get_plan": tool_get_plan,
+    "stop_machine": tool_stop_machine,
+    "repair_machine": tool_repair_machine,
     "get_factory_config": tool_get_factory_config,
     "get_clock": tool_get_clock,
     "get_factory_status": tool_get_factory_status,
@@ -2255,6 +3445,7 @@ def ask_agent(
     if context is None:
         context = context_for(user_id)
     context.used_at = time.monotonic()
+    context.language = texts.language_of(message, getattr(context, "language", None))
     reconcile_with_controller(context)
     history = database.get_chat_history(user_id, HISTORY_MESSAGES, HISTORY_IDLE_HOURS) if remember else []
     note = _change_note(context, has_history=bool(history))
@@ -2262,6 +3453,7 @@ def ask_agent(
     messages.append({"role": "user", "content": note + message.strip()})
     pending_plan_id: str | None = None
     pending_draft_id: str | None = None
+    files: list[str] = []  # Report PDFs the bot sends to the manager.
 
     for _ in range(MAX_TOOL_ROUNDS):
         try:
@@ -2281,6 +3473,7 @@ def ask_agent(
                 ),
                 "pending_plan_id": pending_plan_id,
                 "pending_draft_id": pending_draft_id,
+                "files": files,
             }
 
         blocks = _content_to_dicts(getattr(response, "content", []))
@@ -2307,7 +3500,8 @@ def ask_agent(
                 remembered += (f"\n[Draft {pending_draft_id} shown as a card; nothing is pending until Approve.]"
                                if pending_draft_id else "")
                 database.add_chat_message(user_id, "assistant", remembered)
-            return {"reply": text, "pending_plan_id": pending_plan_id, "pending_draft_id": pending_draft_id}
+            return {"reply": text, "pending_plan_id": pending_plan_id,
+                    "pending_draft_id": pending_draft_id, "files": files}
 
         tool_results: list[dict] = []
         for call in tool_calls:
@@ -2320,6 +3514,10 @@ def ask_agent(
                 result.get("plan_id"), str
             ):
                 pending_plan_id = result["plan_id"]
+            if call.get("name") in ("create_report", "monthly_report") and isinstance(
+                result.get("pdf_path"), str
+            ) and result["pdf_path"] not in files:
+                files.append(result["pdf_path"])
             if call.get("name") == "propose_forecast_replan" and isinstance(
                 result.get("draft_id"), str
             ):
@@ -2341,6 +3539,7 @@ def ask_agent(
         ),
         "pending_plan_id": pending_plan_id,
         "pending_draft_id": pending_draft_id,
+        "files": files,
     }
 
 
