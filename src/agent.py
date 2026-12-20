@@ -260,6 +260,16 @@ Rules you must follow:
 - Keep replies short and clear, suitable for a chat window.
 - Write plain text only: no Markdown tables, no ** or # formatting. Use short
   lines and "-" bullets; the chat shows Markdown symbols as raw characters.
+- For "what if" questions ("what if a new order of 500 comes for Thursday?",
+  "what if M2 stops tomorrow?", "what if X becomes 300 units?") use what_if.
+  It saves nothing. Say plainly that nothing was changed, give the finish
+  times and which orders would be late, and offer to do it for real.
+- Treat odd input with care. If a quantity, date, or name is unclear,
+  impossible (zero or negative units, a date in the past, the 31st of a
+  30-day month), or very unusual (for example more than 100,000 units or a
+  deadline years away), do not guess: say what looks wrong and ask. If a
+  message mixes several requests, handle them one by one and say what you
+  did for each. If an order name matches several orders, ask which one.
 - Speak about the factory, its machines, orders, clock, and updates as the
   real factory you run. Never call them simulated, a simulation, a demo, or a
   test, and never say something happened "after a simulation"; a dashboard
@@ -469,6 +479,52 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {"order": {"type": "string", "description": "The order's name."}},
             "required": ["order"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "what_if",
+        "description": (
+            "Answer a \"what if\" question without saving anything: plan the unplanned "
+            "orders with a hypothetical new order, a change to an unplanned order, or a "
+            "machine stop, and compare finish times, late orders, and totals with how "
+            "things are now. Approved work keeps its hours. The result cannot be "
+            "approved; nothing changes in the factory."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "new_order": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "units": {"type": "integer"},
+                        "deadline": {"type": "string", "description": "YYYY-MM-DDTHH:MM"},
+                        "priority": {"type": "integer", "enum": [1, 2, 3]},
+                        "earliest_start": {"type": "string"},
+                    },
+                    "required": ["units", "deadline"],
+                },
+                "change_order": {
+                    "type": "object",
+                    "properties": {
+                        "order": {"type": "string", "description": "An unplanned order's name."},
+                        "units": {"type": "integer"},
+                        "deadline": {"type": "string"},
+                        "priority": {"type": "integer", "enum": [1, 2, 3]},
+                    },
+                    "required": ["order"],
+                },
+                "machine_down": {
+                    "type": "object",
+                    "properties": {
+                        "machine_id": {"type": "string"},
+                        "from": {"type": "string", "description": "Default: now."},
+                        "until": {"type": "string", "description": "Default: until repaired."},
+                    },
+                    "required": ["machine_id"],
+                },
+            },
             "additionalProperties": False,
         },
     },
@@ -743,11 +799,33 @@ class AgentContext:
         self.used_at = time.monotonic()
 
 
+# Guards against typing slips: an order this big or a deadline this far
+# away is almost always a mistake, so the agent asks instead of planning it.
+MAX_UNITS = 100_000
+MAX_DAYS_AHEAD = 365
+
+
 def _positive_int(value: Any, field: str) -> int:
     """Accept a real positive integer only (no bools, floats, or strings)."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{field} must be a positive integer")
+    if field == "units" and value > MAX_UNITS:
+        raise ValueError(
+            f"{value} units is far more than this factory makes; ask the manager to "
+            f"check the quantity (at most {MAX_UNITS:,})"
+        )
     return value
+
+
+def _not_too_far(moment: str, clock: str | None, field: str = "deadline") -> None:
+    """Refuse a time more than a year after the factory clock (likely a wrong year)."""
+    if clock is None:
+        return
+    if datetime.fromisoformat(moment) > datetime.fromisoformat(clock) + timedelta(days=MAX_DAYS_AHEAD):
+        raise ValueError(
+            f"the {field} {moment} is more than a year away (factory time is {clock}); "
+            "ask the manager to check the year"
+        )
 
 
 def _priority(value: Any) -> int:
@@ -953,6 +1031,12 @@ def tool_add_order(arguments: dict, context: AgentContext) -> dict:
         )
     if clock is not None and fixed is not None and fixed < clock:
         raise ValueError(f"the fixed start {fixed} has already passed (factory time is {clock})")
+    _not_too_far(deadline, clock)
+    for field, value in (("earliest_start", earliest), ("fixed_start", fixed)):
+        if value is not None:
+            _not_too_far(value, clock, field)
+            if value >= deadline:
+                raise ValueError(f"the {field} {value} is not before the deadline {deadline}")
     database.save_order(order_id, units, deadline, priority, name=name,
                         earliest_start=earliest, fixed_start=fixed)
     return {"saved": True, "order": _order_view(database.get_order(order_id))}
@@ -966,6 +1050,7 @@ def tool_update_order(arguments: dict, context: AgentContext) -> dict:
         changes["units"] = _positive_int(arguments["units"], "units")
     if arguments.get("deadline") is not None:
         changes["deadline"] = _deadline(arguments["deadline"])
+        _not_too_far(changes["deadline"], _clock_or_none(context))
     if arguments.get("priority") is not None:
         changes["priority"] = _priority(arguments["priority"])
     for field in ("earliest_start", "fixed_start"):
@@ -1567,6 +1652,148 @@ def _plan_holding(order_id: str) -> dict | None:
             if any(row["id"] == order_id for row in record["plan"].get("orders", [])):
                 return record
     return None
+
+
+WHAT_IF_ID = "WHAT-IF"
+
+
+def _what_if_rows(plan: dict, names: dict[str, str]) -> dict[str, dict]:
+    rows = {}
+    for row in plan.get("orders", []):
+        rows[row["id"]] = {
+            "order": names.get(row["id"], row.get("name") or row["id"]),
+            "finish_at": row["finish_at"], "deadline": row["deadline"],
+            "status": row["status"], "late_hours": row.get("late_hours", 0),
+        }
+    for item in plan.get("infeasible", []):
+        rows[item["order_id"]] = {
+            "order": names.get(item["order_id"], item.get("name") or item["order_id"]),
+            "status": "cannot meet its deadline", "earliest_finish": item.get("earliest_finish"),
+        }
+    return rows
+
+
+def tool_what_if(arguments: dict, context: AgentContext) -> dict:
+    """Plan a hypothetical change and compare it with today, saving nothing.
+
+    Nothing is written to the database or sent to the factory, and the
+    result cannot be proposed for approval: it only answers "what if".
+    """
+    new = arguments.get("new_order")
+    change = arguments.get("change_order")
+    down = arguments.get("machine_down")
+    if not any((new, change, down)):
+        raise ValueError("describe the change: new_order, change_order, or machine_down")
+    clock = tool_get_clock({}, context)["clock"]
+    orders = [dict(order) for order in database.get_active_orders()]
+    scenario = []
+
+    if new is not None:
+        if not isinstance(new, dict):
+            raise ValueError("new_order must be an object with units and deadline")
+        name = database.clean_name(new.get("name") or "the new order")
+        deadline = _deadline(new.get("deadline"))
+        if deadline <= clock:
+            raise ValueError(f"the deadline {deadline} has already passed (factory time is {clock})")
+        _not_too_far(deadline, clock)
+        earliest = _start_value(new.get("earliest_start"), "earliest_start")
+        orders.append({
+            "id": WHAT_IF_ID, "name": name,
+            "units": _positive_int(new.get("units"), "units"),
+            "deadline": deadline,
+            "priority": _priority(new.get("priority", 2)),
+            "earliest_start": None if earliest in (None, database.CLEAR) else earliest,
+        })
+        scenario.append(f"a new order {name}: {orders[-1]['units']} units by {deadline}")
+
+    if change is not None:
+        if not isinstance(change, dict):
+            raise ValueError("change_order must be an object with the order's name")
+        current = resolve_order(change.get("order"), ("active", "planned"))
+        if current["status"] == "planned":
+            raise ValueError(
+                f"{current['name']} is already planned; use update_order instead, which "
+                "shows the new plan and changes nothing until the manager approves it"
+            )
+        target = next(order for order in orders if order["id"] == current["id"])
+        if change.get("units") is not None:
+            target["units"] = _positive_int(change["units"], "units")
+        if change.get("deadline") is not None:
+            target["deadline"] = _deadline(change["deadline"])
+        if change.get("priority") is not None:
+            target["priority"] = _priority(change["priority"])
+        scenario.append(f"{current['name']} changed")
+
+    stop = None
+    affected = []
+    if down is not None:
+        if not isinstance(down, dict):
+            raise ValueError("machine_down must be an object with machine_id")
+        machine_id = _machine_id(down, context)
+        start = _deadline(down["from"]) if down.get("from") else clock
+        end = _deadline(down["until"]) if down.get("until") else None
+        stop = {"id": "WHAT-IF", "machine_id": machine_id, "start_at": start, "end_at": end, "reason": None}
+        _, queued = _controller_jobs(context)
+        affected = _jobs_view([
+            job for job in queued
+            if job["machine_id"] == machine_id and job["end_at"] > start and (end is None or job["start_at"] < end)
+        ])
+        scenario.append(f"{machine_id} stopped from {start}" + (f" until {end}" if end else " until repaired"))
+    if not orders:
+        if stop is None:
+            raise ValueError("there are no unplanned orders to compare; every open order is already planned")
+        return {
+            "what_if": True, "saved": False, "scenario": scenario,
+            "approved_jobs_on_stopped_machine": affected,
+            "note": (
+                "Nothing was saved or sent to the factory. Every open order is already "
+                "planned; the approved jobs listed would wait while the machine is stopped. "
+                "If the stop happens for real, record it and a replacement plan is offered "
+                "for approval."
+            ),
+        }
+    inputs = _planning_inputs(context, orders=orders)
+    before_inputs = None
+    if new is not None or change is not None:
+        before_orders = [dict(order) for order in database.get_active_orders()]
+        before_inputs = dict(inputs, orders=before_orders) if before_orders else None
+    if stop is not None:
+        before_inputs = before_inputs or dict(inputs)
+        inputs = dict(inputs, downtime=[*inputs["downtime"], stop])
+
+    names = database.order_names([order["id"] for order in orders if order["id"] != WHAT_IF_ID])
+    if new is not None:
+        names[WHAT_IF_ID] = orders[-1]["name"] if orders[-1]["id"] == WHAT_IF_ID else "new order"
+    after = _build(inputs, context, "solarflow", allow_late=True)
+    after_rows = _what_if_rows(after, names)
+    result: dict[str, Any] = {
+        "what_if": True,
+        "saved": False,
+        "scenario": scenario,
+        "orders_after": list(after_rows.values()),
+        "totals_after": after["totals"],
+        "note": (
+            "Nothing was saved, proposed, or sent to the factory. If the manager wants "
+            "it for real, add or change the order (or record the stop) and plan as usual."
+        ),
+    }
+    if new is not None:
+        result["new_order"] = after_rows.get(WHAT_IF_ID)
+    if before_inputs is not None and before_inputs.get("orders"):
+        before = _build(before_inputs, context, "solarflow", allow_late=True)
+        before_rows = _what_if_rows(before, names)
+        result["totals_before"] = before["totals"]
+        result["orders_that_change"] = [
+            {"order": row["order"], "before": before_rows[key], "after": row}
+            for key, row in after_rows.items()
+            if key in before_rows and (
+                before_rows[key].get("finish_at") != row.get("finish_at")
+                or before_rows[key]["status"] != row["status"]
+            )
+        ]
+    if affected:
+        result["approved_jobs_on_stopped_machine"] = affected
+    return result
 
 
 def tool_explain_order(arguments: dict, context: AgentContext) -> dict:
@@ -3021,6 +3248,7 @@ TOOL_HANDLERS: dict[str, Callable[[dict, AgentContext], dict]] = {
     "lock_order": tool_lock_order,
     "order_status": tool_order_status,
     "explain_order": tool_explain_order,
+    "what_if": tool_what_if,
     "get_plan": tool_get_plan,
     "stop_machine": tool_stop_machine,
     "repair_machine": tool_repair_machine,

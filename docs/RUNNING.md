@@ -14,7 +14,9 @@ Telegram setup, fixed-date runs, tests, the file map, and troubleshooting.
 | `MANAGER_KEY` | Shared secret between the bot and the controller |
 | `MANAGER_USER_ID` | Optional: your numeric Telegram user ID; only you can approve, and forecast alerts go to you |
 | `MONITOR_MINUTES` | Optional: minutes between re-checks of approved plans (default 60, `0` = off) |
-| `CHANGE_POLL_SECONDS` | Optional: seconds between checks for dashboard changes (default 30, `0` = off) |
+| `CHANGE_POLL_SECONDS` | Optional: seconds between checks for dashboard changes and automatic messages (order done, at risk, morning summary; default 30, `0` = off) |
+| `DASHBOARD_URL` | Optional: the dashboard link the bot sends in its first message (default `FACTORY_URL/dashboard`; use a public address so it opens on a phone) |
+| `BOT_LANGUAGE` | Optional: `ar` (default) or `en`, the language used before the manager writes |
 
 Generate `MANAGER_KEY` once with
 `python -c "import secrets; print(secrets.token_urlsafe(32))"`. The agent never
@@ -163,6 +165,7 @@ python src/test_telegram.py
 python src/test_cli.py
 python src/test_solar.py
 python src/test_forecast.py
+python src/test_features.py
 ```
 
 Other commands: `python src/agent.py "Plan all active orders."` (one live agent
@@ -182,7 +185,9 @@ run); `python src/fetch_weather.py` (stores 30 days of hourly weather in
 | `src/cli.py` | One-command terminal demo with yes/no approval |
 | `src/database.py`, `src/seed.py` | SQLite orders, plans, events; demo seeding |
 | `src/solar.py`, `src/fetch_weather.py` | Open-Meteo forecast → PV power; 30-day weather file |
-| `src/reports.py` | PDF reports (plan and monthly) |
+| `src/reports.py` | PDF reports (plan and monthly), Arabic or English, Tajawal font in `data/fonts/` (needs `uharfbuzz`) |
+| `src/texts.py` | Manager-facing wording in Arabic and English, 12-hour times, rejection reasons |
+| `src/notices.py` | Automatic messages: order done, order at risk, morning summary, dashboard machine stops |
 | `src/static/dashboard.html` | Factory dashboard (read-only solar meter, clock and weather-event controls) |
 | `data/` | Factory, tariff, 20 sample orders, 30-day weather |
 

@@ -400,6 +400,70 @@ def test_notices() -> None:
               not any(t.startswith("☀️") for t in notices.collect(context, state, "en")))
 
 
+def test_what_if() -> None:
+    with fresh_factory() as context:
+        run_tool("add_order", {"name": "أبو محمد", "units": 200, "deadline": "2026-12-17T18:00",
+                               "priority": 2}, context)
+        before_orders = database.get_orders(["active", "planned", "done", "cancelled"])
+        result = run_tool("what_if", {"new_order": {"name": "زبون جديد", "units": 300,
+                                                    "deadline": "2026-12-18T18:00"}}, context)
+        check("what_if answers without saving", result.get("saved") is False and result.get("new_order"), result)
+        check("the new order is shown by name", result["new_order"]["order"] == "زبون جديد", result)
+        check("nothing was added to the orders", database.get_orders(["active", "planned", "done", "cancelled"]) == before_orders)
+        check("no plan was stored", database.list_plans(["pending_approval", "scheduled", "rejected"]) == [])
+        check("the factory queue is untouched", queued_jobs() == [])
+        check("a what-if plan cannot be proposed",
+              "what_if" not in context.last_plans and "solarflow" not in context.last_plans, context.last_plans)
+        huge = run_tool("what_if", {"new_order": {"name": "ضخم", "units": 20000,
+                                              "deadline": "2026-12-17T10:00"}}, context)
+        check("a too-big order shows it cannot be met",
+              huge["new_order"]["status"] in ("late", "cannot meet its deadline"), huge)
+        plan_and_approve(context)
+        down = run_tool("what_if", {"machine_down": {"machine_id": queued_jobs()[0]["machine_id"]}}, context)
+        check("a machine what-if lists the approved work it would hit",
+              down.get("approved_jobs_on_stopped_machine"), down)
+        check("the machine was not really stopped",
+              not any(m["down"] for m in get_json(f"{BASE}/machines")["machines"]))
+        refused = run_tool("what_if", {"change_order": {"order": "أبو محمد", "units": 300}}, context)
+        check("a planned order is sent to update_order", "update_order" in refused.get("error", ""), refused)
+        empty = run_tool("what_if", {}, context)
+        check("an empty what-if asks for the change", "describe the change" in empty.get("error", ""), empty)
+
+
+def test_weird_inputs() -> None:
+    """Fifteen odd requests: each is refused with a clear reason, nothing is saved."""
+    with fresh_factory() as context:
+        run_tool("add_order", {"name": "أبو محمد", "units": 200, "deadline": "2026-12-17T18:00",
+                               "priority": 2}, context)
+        run_tool("add_order", {"name": "أبو محمد الصغير", "units": 50, "deadline": "2026-12-18T18:00",
+                               "priority": 2}, context)
+        good = {"units": 100, "deadline": "2026-12-18T18:00", "priority": 2}
+        cases = [
+            ("zero units", "add_order", {"name": "A", **good, "units": 0}, "positive integer"),
+            ("negative units", "add_order", {"name": "A", **good, "units": -5}, "positive integer"),
+            ("units as text", "add_order", {"name": "A", **good, "units": "مية"}, "positive integer"),
+            ("fractional units", "add_order", {"name": "A", **good, "units": 10.5}, "positive integer"),
+            ("absurd quantity", "add_order", {"name": "A", **good, "units": 5_000_000}, "check the quantity"),
+            ("deadline in the past", "add_order", {"name": "A", **good, "deadline": "2026-12-01T10:00"}, "already passed"),
+            ("impossible date", "add_order", {"name": "A", **good, "deadline": "2026-11-31T10:00"}, "deadline must look like"),
+            ("wrong year", "add_order", {"name": "A", **good, "deadline": "2036-12-18T10:00"}, "more than a year away"),
+            ("priority 7", "add_order", {"name": "A", **good, "priority": 7}, "priority must be"),
+            ("empty name", "add_order", {"name": "   ", **good}, "must not be empty"),
+            ("very long name", "add_order", {"name": "x" * 200, **good}, "at most 60"),
+            ("start after deadline", "add_order",
+             {"name": "A", **good, "earliest_start": "2026-12-19T08:00"}, "not before the deadline"),
+            ("ambiguous name", "update_order", {"order": "أبو", "units": 300}, "several"),
+            ("unknown order", "cancel_order", {"order": "شركة غير موجودة"}, "unknown order"),
+            ("unknown machine", "stop_machine", {"machine_id": "M99"}, "unknown machine"),
+        ]
+        before = database.get_orders(["active", "planned", "done", "cancelled"])
+        for label, tool, arguments, expected in cases:
+            result = run_tool(tool, arguments, context)
+            check(f"weird input: {label}", expected in result.get("error", ""), result)
+        check("no weird input changed the orders",
+              database.get_orders(["active", "planned", "done", "cancelled"]) == before)
+
+
 def main() -> None:
     test_names()
     test_start_times()
@@ -410,6 +474,8 @@ def main() -> None:
     test_status_explain_and_done()
     test_reject_reason_message()
     test_notices()
+    test_what_if()
+    test_weird_inputs()
     print("\nAll feature tests passed.")
 
 
