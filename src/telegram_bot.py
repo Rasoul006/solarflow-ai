@@ -51,7 +51,6 @@ from agent import (  # No fallback: a missing agent must fail loudly.
 )
 from approval import (  # Shared with the terminal chat (src/cli.py).
     PRIORITY_GUIDE,
-    SIMULATION_LABEL,
     approve_draft,
     approve_plan,
     format_draft_card,
@@ -75,7 +74,10 @@ NETWORK_TIMEOUT = 30.0
 SEND_ATTEMPTS = 3
 RETRY_DELAY = 2.0
 TYPING_INTERVAL = 4.0
-WORKING_TEXT = "⏳ Working on it… (planning can take up to a minute)"
+WORKING_TEXT = {
+    "ar": "⏳ عم اشتغل عليها… (الخطة ممكن تاخد لحد دقيقة)",
+    "en": "⏳ Working on it… (planning can take up to a minute)",
+}
 # How often approved plans are re-checked against the latest forecast
 # (proposal step 8). 0 turns the monitor off.
 MONITOR_MINUTES = float(os.getenv("MONITOR_MINUTES", "60") or 0)
@@ -140,31 +142,35 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
-def decision_keyboard(plan_id: str, draft: bool = False) -> InlineKeyboardMarkup:
+BUTTONS = {"ar": ("✅ موافقة", "❌ رفض"), "en": ("✅ Approve", "❌ Reject")}
+
+
+def decision_keyboard(plan_id: str, draft: bool = False, lang: str = "en") -> InlineKeyboardMarkup:
     # The approval ID does not exist yet; only the plan (or draft) ID goes in
     # the button. A draft becomes a plan only when Approve is pressed.
     suffix = "_draft" if draft else ""
+    approve, reject = BUTTONS["ar" if lang == "ar" else "en"]
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("✅ Approve", callback_data=f"approve{suffix}:{plan_id}"),
-                InlineKeyboardButton("❌ Reject", callback_data=f"reject{suffix}:{plan_id}"),
+                InlineKeyboardButton(approve, callback_data=f"approve{suffix}:{plan_id}"),
+                InlineKeyboardButton(reject, callback_data=f"reject{suffix}:{plan_id}"),
             ]
         ]
     )
 
 
-WELCOME_TEXT = (
-    "👋 Hi! I'm SolarFlow AI, the factory's solar-aware production planner.\n"
-    "Ask me in plain English or Arabic, for example:\n"
-    "• What orders are active?\n"
-    "• Add order ORD-21: 300 units by tomorrow 16:00, priority 2\n"
-    "• Plan all active orders\n\n"
-    + PRIORITY_GUIDE
-    + "\n\nI only propose plans. Nothing starts until you press Approve.\n"
-    + "I remember our last messages; /new starts a fresh conversation.\n"
-    + SIMULATION_LABEL
-)
+def welcome_text(lang: str) -> str:
+    """The first message: what the bot does, priorities, and the dashboard link."""
+    lang = "ar" if lang == "ar" else "en"
+    priorities = texts.PRIORITY_GUIDE.get(lang, PRIORITY_GUIDE)
+    return (
+        texts.WELCOME[lang].format(priorities=priorities)
+        + "\n\n" + texts.DASHBOARD_LINE[lang].format(url=texts.dashboard_url())
+    )
+
+
+WELCOME_TEXT = welcome_text("en")  # Kept for older imports and tests.
 
 # How often the bot looks for dashboard changes (weather events, reset).
 # A cheap HTTP call; the AI model is not used for it.
@@ -172,7 +178,8 @@ CHANGE_POLL_SECONDS = float(os.getenv("CHANGE_POLL_SECONDS", "30") or 0)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await send_with_retry(lambda: update.message.reply_text(WELCOME_TEXT))
+    lang = await asyncio.to_thread(texts.manager_language, update.effective_user.id)
+    await send_with_retry(lambda: update.message.reply_text(welcome_text(lang)))
 
 
 async def new_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -221,7 +228,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def answer_with_agent(update: Update, message, user_id: int, text: str) -> None:
     """Run the agent on ``text`` and reply under ``message``, with a card if it proposes."""
-    working = await send_with_retry(lambda: message.reply_text(WORKING_TEXT))
+    lang = texts.language_of(text)
+    if text.startswith("[Plan "):
+        lang = await asyncio.to_thread(texts.manager_language, user_id)
+    first = not await asyncio.to_thread(database.get_chat_history, user_id)
+    working = await send_with_retry(lambda: message.reply_text(WORKING_TEXT[lang]))
     stop_typing = asyncio.Event()
     typing = asyncio.create_task(keep_typing(update, stop_typing))
     try:
@@ -242,6 +253,9 @@ async def answer_with_agent(update: Update, message, user_id: int, text: str) ->
         return
 
     reply = short(plain_text(result.get("reply") or "(no reply)"))
+    if first:
+        # The first message of a conversation carries the dashboard link.
+        reply = short(reply + "\n\n" + texts.DASHBOARD_LINE[lang].format(url=texts.dashboard_url()))
     await send_with_retry(lambda: message.reply_text(reply))
     for path in result.get("files") or []:
         await send_report(message, path)
@@ -254,9 +268,9 @@ async def answer_with_agent(update: Update, message, user_id: int, text: str) ->
                 lambda: message.reply_text(f"⚠️ Draft {draft_id} could not be loaded. Nothing was scheduled.")
             )
             return
-        card = format_draft_card(draft)
+        card = format_draft_card(draft, lang=lang)
         await send_with_retry(
-            lambda: message.reply_text(card, reply_markup=decision_keyboard(draft_id, draft=True))
+            lambda: message.reply_text(card, reply_markup=decision_keyboard(draft_id, draft=True, lang=lang))
         )
         return
 
@@ -271,9 +285,9 @@ async def answer_with_agent(update: Update, message, user_id: int, text: str) ->
             )
         )
         return
-    card = format_plan_card(plan_id, plan)
+    card = format_plan_card(plan_id, plan, lang=lang)
     sent = await send_with_retry(
-        lambda: message.reply_text(card, reply_markup=decision_keyboard(plan_id))
+        lambda: message.reply_text(card, reply_markup=decision_keyboard(plan_id, lang=lang))
     )
     if sent is None:
         print(f"[network] plan card for {plan_id} was not delivered; it stays pending_approval.")
@@ -304,13 +318,13 @@ async def handle_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
+    lang = await asyncio.to_thread(texts.manager_language, update.effective_user.id)
     if action == "approve":
-        outcome = await asyncio.to_thread(approve_plan, plan_id)
+        outcome = await asyncio.to_thread(approve_plan, plan_id, lang=lang)
     elif action == "reject":
-        outcome = await asyncio.to_thread(reject_plan, plan_id)
+        outcome = await asyncio.to_thread(reject_plan, plan_id, lang)
         if outcome.startswith("❌"):
             await send_with_retry(lambda: query.edit_message_text(outcome))
-            lang = await asyncio.to_thread(texts.manager_language, update.effective_user.id)
             await send_with_retry(
                 lambda: query.message.reply_text(
                     texts.REASON_QUESTION[lang], reply_markup=reason_keyboard(plan_id, lang)
@@ -318,9 +332,9 @@ async def handle_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             return
     elif action == "approve_draft":
-        outcome = await asyncio.to_thread(approve_draft, plan_id)
+        outcome = await asyncio.to_thread(approve_draft, plan_id, lang=lang)
     else:
-        outcome = await asyncio.to_thread(reject_draft, plan_id)
+        outcome = await asyncio.to_thread(reject_draft, plan_id, lang)
     await send_with_retry(lambda: query.edit_message_text(outcome))
 
 

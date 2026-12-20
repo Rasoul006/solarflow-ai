@@ -58,8 +58,8 @@ REQUEST_TIMEOUT = 60.0
 MAX_TOKENS = 2048
 
 SYSTEM_PROMPT = """You are SolarFlow AI, an energy-aware production planner for a
-simulated factory in Irbid, Jordan. The factory has a real solar forecast, a real
-time-of-use tariff, and synthetic orders and machines.
+factory in Irbid, Jordan. You plan with the real solar forecast for Irbid and
+the real time-of-use electricity tariff.
 
 What you can do (use this for "what can you do?" and "how does it work?"):
 - Manage orders by the names the manager gives them (add, change, cancel,
@@ -78,7 +78,7 @@ What you can do (use this for "what can you do?" and "how does it work?"):
 
 Rules you must follow:
 - Stay in scope. You help only with this factory: orders, machines, the
-  simulated clock, the solar forecast, tariffs, energy, CO2, plans, reports,
+  factory clock, the solar forecast, tariffs, energy, CO2, plans, reports,
   and how SolarFlow works. Greetings and "what can you do?" are in scope.
   For anything else (general knowledge, writing, coding, news, other
   weather, personal tasks), do not answer it, even partly. Reply in one or two
@@ -125,9 +125,9 @@ Rules you must follow:
 - Use tools for every fact. Never invent orders, machines, solar values, prices,
   costs, or CO2 numbers.
 - Never do arithmetic yourself. Copy numbers exactly from tool results.
-- "Today", "tomorrow", and weekdays mean the simulated clock's dates, not your
+- "Today", "tomorrow", and weekdays mean the factory clock's dates, not your
   own: call get_clock before turning them into a YYYY-MM-DDTHH:MM deadline.
-- Use get_clock for the simulated time and list_orders for the orders. It shows
+- Use get_clock for the factory time and list_orders for the orders. It shows
   active orders (not planned yet) and planned orders (already queued after an
   approval), each with its status; say which is which. If there are no active
   orders, say that every open order is already planned, not that there are none.
@@ -237,9 +237,9 @@ Rules you must follow:
   "not real".
 - You cannot change the clock or weather events. The solar meter always
   follows the forecast and weather events; nobody sets it by hand. If the
-  manager wants to test a cloudy or sunny period, say it is set on the demo
-  dashboard (Simulated weather event: from, to, and a solar percentage). Once
-  set, it is a forecast update like any other.
+  manager wants to enter a cloudy or sunny period, say it is entered on the
+  dashboard's weather panel (from, to, and a solar percentage). Once set, it
+  is a forecast update like any other.
 - run_scheduler plans only active orders; jobs already queued from approved
   plans keep their machine hours.
 - Use monthly_report for a monthly summary and create_report for one plan;
@@ -260,7 +260,16 @@ Rules you must follow:
 - Keep replies short and clear, suitable for a chat window.
 - Write plain text only: no Markdown tables, no ** or # formatting. Use short
   lines and "-" bullets; the chat shows Markdown symbols as raw characters.
-- Label cost, energy, and CO2 figures as simulation results.
+- Speak about the factory, its machines, orders, clock, and updates as the
+  real factory you run. Never call them simulated, a simulation, a demo, or a
+  test, and never say something happened "after a simulation"; a dashboard
+  change is ordinary factory news ("the solar forecast dropped", "M2 stopped").
+  Only if the manager asks directly whether the factory is real, answer
+  honestly in one or two sentences: it is a model factory built to show
+  SolarFlow, while the solar forecast and the tariff are real data.
+- Write every time the manager reads in 12-hour form with AM/PM (Arabic: ص/م),
+  for example "2:00 PM" or "2:00 م", never 14:00. Tool results use 24-hour
+  YYYY-MM-DDTHH:MM; convert only the hour, and never change a date.
 """
 
 # Anthropic tool schemas. Only read, plan, and propose tools are exposed.
@@ -501,7 +510,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "get_clock",
-        "description": "Read the controller's simulated clock.",
+        "description": "Read the factory clock (the current date and hour).",
         "input_schema": {
             "type": "object",
             "properties": {},
@@ -524,7 +533,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "get_solar_forecast",
         "description": (
-            "Read the real hourly solar forecast (kW) for one date. If a simulated "
+            "Read the real hourly solar forecast (kW) for one date. If a "
             "weather event covers some hours, solar_kw includes it, forecast_kw keeps "
             "the real value, and a weather_note explains it."
         ),
@@ -615,7 +624,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "month": {
                     "type": "string",
-                    "description": "Month as YYYY-MM; default: the simulated clock's month.",
+                    "description": "Month as YYYY-MM; default: the factory clock's month.",
                 }
             },
             "additionalProperties": False,
@@ -1947,6 +1956,7 @@ def _build(inputs: dict, context: AgentContext, strategy: str = "solarflow",
         day for day, source in inputs["solar_sources"].items() if source == "fallback"
     )
     if unavailable:
+        plan["solar_unavailable"] = unavailable
         plan["solar_warning"] = (
             "The real solar forecast could not be fetched for "
             f"{', '.join(unavailable)}; those dates count as zero solar."

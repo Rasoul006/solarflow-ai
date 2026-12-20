@@ -375,7 +375,7 @@ def main() -> None:
         check("the draft is unchanged", database.get_draft(draft_id)["plan"] == stored["plan"])
         check("no pending plan exists before Approve", pending() == [] and result["pending_plan_id"] is None)
         card = approval.format_draft_card(database.get_draft(draft_id))
-        check("the card is a draft without a plan ID", draft_id in card and "PLAN-" not in card.split("\n")[0], card)
+        check("the card is a proposal without IDs", "Proposed replacement" in card and "PLAN-" not in card and draft_id not in card, card)
 
         expired = approval.approve_draft(draft_id, http=FakeHttp(factory), revision=lambda d: "other")
         check("a new forecast revision blocks the approval",

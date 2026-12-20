@@ -225,7 +225,7 @@ def ask_decision(plan_id: str, read: Callable[[str], str], write: Callable[[str]
     """The human approval point. Only an explicit yes approves."""
     while True:
         try:
-            answer = read(f"Approve plan {plan_id}? (yes/no): ").strip().lower()
+            answer = read("Approve this plan? (yes/no): ").strip().lower()
         except EOFError:
             return False
         if answer in YES:
@@ -322,18 +322,21 @@ def run_chat(
             write(f"⚠️ The agent could not run ({type(error).__name__}: {error}). Nothing was scheduled.")
             continue
 
+        lang = texts.language_of(text)
         write("\nSolarFlow> " + approval.plain_text(result.get("reply") or "(no reply)"))
+        for path in result.get("files") or []:
+            write(("📎 التقرير: " if lang == "ar" else "📎 Report: ") + str(path))
         draft_id = result.get("pending_draft_id")
         if draft_id:
             draft = database.get_draft(draft_id)
             if draft is None:
                 write(f"⚠️ Draft {draft_id} could not be loaded. Nothing was scheduled.")
                 continue
-            write("\n" + approval.format_draft_card(draft))
+            write("\n" + approval.format_draft_card(draft, lang=lang))
             if ask_decision(draft_id, read, write):
-                write(approval.approve_draft(draft_id, http=http))
+                write(approval.approve_draft(draft_id, http=http, lang=lang))
             else:
-                write(approval.reject_draft(draft_id))
+                write(approval.reject_draft(draft_id, lang))
             continue
         plan_id = result.get("pending_plan_id")
         if not plan_id:
@@ -343,12 +346,12 @@ def run_chat(
             write(f"⚠️ Plan {plan_id} could not be loaded. Nothing was scheduled.")
             continue
 
-        write("\n" + approval.format_plan_card(plan_id, plan))
+        write("\n" + approval.format_plan_card(plan_id, plan, lang=lang))
         if ask_decision(plan_id, read, write):
-            write(approval.approve_plan(plan_id, http=http))
+            write(approval.approve_plan(plan_id, http=http, lang=lang))
             write("Use /tick 3 to advance time, /schedule to see the queues.")
         else:
-            outcome = approval.reject_plan(plan_id)
+            outcome = approval.reject_plan(plan_id, lang)
             write(outcome)
             if outcome.startswith("❌"):
                 queued = ask_reason(plan_id, text, read, write)
@@ -406,8 +409,8 @@ def main(argv: list[str] | None = None) -> int:
         source = demo["solar"].get("source", "unknown")
 
         print("\n" + "=" * 64)
-        print("SolarFlow AI — terminal demo (simulation: synthetic factory,")
-        print("real Open-Meteo solar forecast, real EMRC tariff)")
+        print("SolarFlow AI — terminal chat")
+        print("(real Open-Meteo solar forecast, real EMRC tariff)")
         print("=" * 64)
         print(f"Clock: {start} | Orders loaded: {inserted} | Solar forecast: {source}")
         print(f"Model: {os.environ['ANTHROPIC_MODEL']} | Database: {os.environ['SOLARFLOW_DB']}")

@@ -240,7 +240,7 @@ def run_checks() -> None:
         check("yes calls /approve then /schedule", len(posts) == 2 and "/approve/APR-" in posts[0] and posts[1].endswith("/schedule"), posts)
         check("yes schedules the plan", status(plan_ids[0]) == "scheduled")
         check("the plan card is shown before the question", "Solar: 18.5 kWh" in script.text, script.text)
-        check("the approval question names the plan", any(plan_ids[0] in prompt for prompt in script.prompts), script.prompts)
+        check("the approval question asks about the plan", any("Approve this plan" in prompt for prompt in script.prompts), script.prompts)
         check("stray Markdown is stripped from replies", "SolarFlow> Here is the plan." in script.text, script.text)
 
     # 3. No rejects without calling the controller. Arabic answers work.

@@ -153,3 +153,65 @@ def reason_for_agent(plan_id: str, code: str, lang: str, free_text: str | None =
     return (
         f"[Plan {plan_id} was rejected. Reason: {reason['agent']}.{detail}] {said}"
     )
+
+
+# The planning options, as the Arabic plan card describes them.
+OPTION_TEXT = {
+    "solarflow": {"ar": "الخطة الأساسية: كل طلب على آلة وحدة والأولوية للشمس؛ اللي ما بيلحق موعده بيطلع من الخطة."},
+    "split_two_machines": {"ar": "الطلب ممكن ينقسم على آلتين بنفس الوقت، فبيخلص أبكر أو بياخد شمس أكتر."},
+    "priority_first": {"ar": "الطلبات الأهم بتاخد الوقت أول؛ الأقل أهمية بتتأخر إذا لزم."},
+    "extended_shift": {"ar": "الدوام بيتمدد لساعات المصنع الإضافية قبل وبعد الدوام العادي."},
+    "deliver_late": {"ar": "كل الطلبات التانية عالموعد؛ اللي ما بيلحق بيتسلّم بأقرب وقت بعد موعده."},
+    "baseline": {"ar": "الطريقة التقليدية: الأقرب موعداً أولاً، بدون مراعاة الشمس."},
+}
+
+# How priorities work, for the welcome message and the terminal help.
+PRIORITY_GUIDE = {
+    "ar": (
+        "أولوية الطلب (1 أو 2 أو 3؛ الرقم الأصغر أهم):\n"
+        "• 1 = مستعجل\n"
+        "• 2 = عادي\n"
+        "• 3 = بيستنى\n"
+        "الخطة بتمشي حسب المواعيد أولاً. الأولوية بتقرر مين أول إذا طلبين إلهم نفس الموعد."
+    ),
+}
+
+WELCOME = {
+    "ar": (
+        "👋 أهلاً! أنا SolarFlow AI، مخطط الإنتاج بالمصنع على حسب الطاقة الشمسية.\n"
+        "احكيلي بالعربي أو بالإنجليزي، مثلاً:\n"
+        "• شو الطلبات اللي عنا؟\n"
+        "• ضيف طلب أبو محمد: 300 وحدة لبكرة الساعة 4 العصر، أولوية 2\n"
+        "• اعمل خطة لكل الطلبات\n"
+        "• وين صار طلب أبو محمد؟\n\n"
+        "{priorities}\n\n"
+        "أنا بس بقترح خطط. ما بيشتغل شي لحد ما تكبس موافقة.\n"
+        "بتذكر آخر رسائلنا؛ /new بيبلش محادثة جديدة."
+    ),
+    "en": (
+        "👋 Hi! I'm SolarFlow AI, the factory's solar-aware production planner.\n"
+        "Ask me in plain English or Arabic, for example:\n"
+        "• What orders are active?\n"
+        "• Add an order for Abu Mohammad: 300 units by tomorrow 4 PM, priority 2\n"
+        "• Plan all active orders\n"
+        "• Where is Abu Mohammad's order?\n\n"
+        "{priorities}\n\n"
+        "I only propose plans. Nothing starts until you press Approve.\n"
+        "I remember our last messages; /new starts a fresh conversation."
+    ),
+}
+
+DASHBOARD_LINE = {
+    "ar": "📊 لوحة المصنع: {url}",
+    "en": "📊 Factory dashboard: {url}",
+}
+
+
+def dashboard_url() -> str:
+    """The dashboard link for the manager (DASHBOARD_URL, else the factory's /dashboard)."""
+    import os
+
+    url = os.getenv("DASHBOARD_URL", "").strip()
+    if url:
+        return url
+    return os.getenv("FACTORY_URL", "http://127.0.0.1:5000").rstrip("/") + "/dashboard"
