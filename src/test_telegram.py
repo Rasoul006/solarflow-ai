@@ -172,6 +172,11 @@ class FakeMessage:
         self.sent.append(record)
         return FakeSentMessage(record)
 
+    async def reply_document(self, document, filename=None):
+        record = {"document": filename, "size": len(document.read())}
+        self.sent.append(record)
+        return FakeSentMessage(record)
+
 
 class FakeQuery:
     def __init__(self, data: str):
@@ -473,6 +478,20 @@ def run_checks() -> None:
         check("the written reason reaches the agent",
               len(seen) == 2 and "the customer moved the date" in seen[1], seen)
 
+    # 11c. A report the agent wrote is sent as a file.
+    with temp_db(), tempfile.TemporaryDirectory() as folder:
+        pdf = Path(folder) / "monthly-2026-12.pdf"
+        pdf.write_bytes(b"%PDF-1.4 test")
+        original = telegram_bot.ask_agent
+        telegram_bot.ask_agent = lambda user_id, text: {"reply": "Report attached.", "files": [str(pdf)]}
+        try:
+            message = FakeMessage("monthly report")
+            asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=message), None))
+        finally:
+            telegram_bot.ask_agent = original
+        check("the report PDF is sent as a file",
+              any(m.get("document") == "monthly-2026-12.pdf" and m["size"] > 0 for m in message.sent), message.sent)
+
     # 12. An agent failure is reported honestly.
     def broken(user_id, text):
         raise RuntimeError("ANTHROPIC_API_KEY is missing")
@@ -662,6 +681,9 @@ def run_checks() -> None:
 
         original_context = telegram_bot.AgentContext
         original_react = telegram_bot.react_to_changes
+        original_notices = telegram_bot.notices.collect, telegram_bot.notices.prime
+        telegram_bot.notices.collect = lambda context, state, lang, changes=None: []
+        telegram_bot.notices.prime = lambda context, state: None
         reacted = []
         telegram_bot.AgentContext = FakeContext
         telegram_bot.react_to_changes = lambda changes, context, alerted: reacted.append(changes) or [
@@ -676,6 +698,7 @@ def run_checks() -> None:
         finally:
             telegram_bot.AgentContext = original_context
             telegram_bot.react_to_changes = original_react
+            telegram_bot.notices.collect, telegram_bot.notices.prime = original_notices
         check("changes from before the bot started are not reported", first == 0 and state["revision"] >= 3)
         check("a new dashboard change is reported", second == 1 and "EV-1" in bot.sent[0]["text"], bot.sent)
         check("nothing new, nothing sent", third == 0 and len(bot.sent) == 1 and len(reacted) == 1, bot.sent)

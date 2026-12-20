@@ -112,11 +112,15 @@ STATE = {
 MAX_CHANGES = 100
 
 
-def record_change(kind: str, detail: str) -> None:
-    """Note an operator change to the simulated world."""
+def record_change(kind: str, detail: str, **extra) -> None:
+    """Note an operator change to the simulated world.
+
+    ``extra`` carries structured fields (for machines: machine_id, action,
+    start, end, reason, source) so the bot can word its own notice.
+    """
     STATE["revision"] += 1
     STATE["changes"].append(
-        {"revision": STATE["revision"], "at": iso(STATE["clock"]), "kind": kind, "detail": detail}
+        {"revision": STATE["revision"], "at": iso(STATE["clock"]), "kind": kind, "detail": detail, **extra}
     )
     del STATE["changes"][:-MAX_CHANGES]
 
@@ -721,6 +725,7 @@ def stop_machine(machine_id):
         raise RequestError("that stop is already over")
     reason = data.get("reason")
     reason = reason.strip()[:120] if isinstance(reason, str) and reason.strip() else None
+    source = "chat" if data.get("source") == "chat" else "dashboard"
     if len(STATE["downtime"]) >= MAX_DOWNTIME:
         raise RequestError(f"at most {MAX_DOWNTIME} stops; remove some first")
     if downtime_overlaps(machine_id, start, end or start + timedelta(days=3650)):
@@ -739,6 +744,8 @@ def stop_machine(machine_id):
         f"{machine_id} stopped from {item['start']} "
         + (f"to {item['end']}" if item["end"] else "until repaired")
         + (f" ({reason})" if reason else ""),
+        machine_id=machine_id, action="stop", start=item["start"], end=item["end"],
+        reason=reason, source=source,
     )
     for machine in MACHINES.values():
         refresh_machine_view(machine)
@@ -753,11 +760,17 @@ def repair_machine(machine_id):
     stop = downtime_at(machine_id, STATE["clock"])
     if stop is None:
         raise RequestError(f"{machine_id} is not stopped now", 409)
+    data = request.get_json(silent=True) or {}
+    source = "chat" if data.get("source") == "chat" else "dashboard"
     if stop["start"] == iso(STATE["clock"]):
         STATE["downtime"].remove(stop)
     else:
         stop["end"] = iso(STATE["clock"])
-    record_change("machine", f"{machine_id} works again from {iso(STATE['clock'])}")
+    record_change(
+        "machine", f"{machine_id} works again from {iso(STATE['clock'])}",
+        machine_id=machine_id, action="repair", start=iso(STATE["clock"]), end=None,
+        reason=None, source=source,
+    )
     for machine in MACHINES.values():
         refresh_machine_view(machine)
     return jsonify({"repaired": machine_id, "downtime": STATE["downtime"]})

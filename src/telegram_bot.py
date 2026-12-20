@@ -63,6 +63,7 @@ from approval import (  # Shared with the terminal chat (src/cli.py).
     reject_plan,
     short,
 )
+import notices
 import texts
 from forecast_watch import prime as prime_forecast_notices, write_notice
 
@@ -182,6 +183,21 @@ async def new_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     )
 
 
+async def send_report(message, path: str) -> None:
+    """Send a report PDF as a file in the chat."""
+    file = Path(path)
+    if not file.is_file():
+        await send_with_retry(lambda: message.reply_text(f"⚠️ The report file {file.name} was not found."))
+        return
+
+    async def upload():
+        with file.open("rb") as handle:
+            return await message.reply_document(handle, filename=file.name)
+
+    if await send_with_retry(upload) is None:
+        print(f"[network] report {file.name} was not delivered")
+
+
 def reason_keyboard(plan_id: str, lang: str) -> InlineKeyboardMarkup:
     """Quick reasons after a rejection; the agent then proposes a better plan."""
     return InlineKeyboardMarkup(
@@ -227,6 +243,8 @@ async def answer_with_agent(update: Update, message, user_id: int, text: str) ->
 
     reply = short(plain_text(result.get("reply") or "(no reply)"))
     await send_with_retry(lambda: message.reply_text(reply))
+    for path in result.get("files") or []:
+        await send_report(message, path)
 
     draft_id = result.get("pending_draft_id")
     if draft_id:
@@ -386,13 +404,19 @@ async def check_changes_once(bot, chat_id: int, state: dict, alerted: set[str]) 
         context.get_json, f"{context.factory_url}/changes?since={since or 0}"
     )
     state["revision"] = int(data.get("revision", 0))
+    notice_state = state.setdefault("notices", {})
     if since is None:
+        await asyncio.to_thread(notices.prime, context, notice_state)
         return 0
     changes = data.get("changes") or []
-    if not changes:
-        return 0
-    alerts = await asyncio.to_thread(react_to_changes, changes, context, alerted)
-    return await send_alerts(bot, chat_id, alerts)
+    sent = 0
+    if changes:
+        alerts = await asyncio.to_thread(react_to_changes, changes, context, alerted)
+        sent += await send_alerts(bot, chat_id, alerts)
+    lang = texts.manager_language(chat_id)
+    messages = await asyncio.to_thread(notices.collect, context, notice_state, lang, changes)
+    sent += await send_alerts(bot, chat_id, [{"message": text} for text in messages])
+    return sent
 
 
 async def change_watch_loop(app: Application, alerted: set[str]) -> None:

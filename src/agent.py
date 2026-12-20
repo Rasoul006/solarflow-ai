@@ -43,6 +43,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import database
+import texts
 import reports
 import scheduler
 import solar
@@ -728,6 +729,8 @@ class AgentContext:
         self.last_plans: dict[str, dict] = {}
         # The controller's change revision this conversation has seen.
         self.seen_revision: int | None = None
+        # The manager's language ("ar" or "en"), from their latest message.
+        self.language: str = texts.default_language()
         self.used_at = time.monotonic()
 
 
@@ -1230,7 +1233,7 @@ def _replan_summary(replan: dict) -> dict:
 def tool_stop_machine(arguments: dict, context: AgentContext) -> dict:
     """Record a machine stop and work out what it means for approved plans."""
     machine_id = _machine_id(arguments, context)
-    body = {}
+    body = {"source": "chat"}
     for field, key in (("start", "start"), ("until", "end")):
         value = arguments.get(field)
         if value is not None:
@@ -1305,7 +1308,7 @@ def tool_stop_machine(arguments: dict, context: AgentContext) -> dict:
 def tool_repair_machine(arguments: dict, context: AgentContext) -> dict:
     """The machine works again: check whether a better plan exists now."""
     machine_id = _machine_id(arguments, context)
-    context.post_json(f"{context.factory_url}/machines/{machine_id}/repair", {})
+    context.post_json(f"{context.factory_url}/machines/{machine_id}/repair", {"source": "chat"})
     result: dict[str, Any] = {
         "machine_id": machine_id,
         "working_again": True,
@@ -2725,7 +2728,7 @@ def tool_monthly_report(arguments: dict, context: AgentContext) -> dict:
             "cost_jod": round(sums["cost_jod"], 3),
             "co2_kg": round(sums["co2_kg"], 2),
         },
-        "note": "Planned figures from approved plans (simulation), not metered results.",
+        "note": "Planned figures from approved plans.",
     }
     if all_compared:
         summary["saved_vs_baseline"] = {
@@ -2733,8 +2736,22 @@ def tool_monthly_report(arguments: dict, context: AgentContext) -> dict:
             "cost_jod": round(base_sums["cost_jod"] - sums["cost_jod"], 3),
             "co2_kg": round(base_sums["co2_kg"] - sums["co2_kg"], 2),
         }
+    names = database.order_names()
+    summary["deliveries"] = [
+        {
+            "name": row.get("name") or names.get(row["id"], row["id"]),
+            "units": row["units"],
+            "finish_at": row.get("finish_at"),
+            "deadline": row["deadline"],
+            "status": row.get("status"),
+            "late_hours": row.get("late_hours", 0),
+        }
+        for record in records
+        for row in record["plan"].get("orders", [])
+        if record["status"] != "replaced"
+    ]
     pdf_path = context.reports_dir / f"monthly-{month}.pdf"
-    reports.write_monthly_pdf(summary, header, rows, total_row, pdf_path)
+    reports.write_monthly_pdf(summary, header, rows, total_row, pdf_path, lang=context.language)
     summary["pdf_path"] = str(pdf_path)
     return summary
 
@@ -2800,7 +2817,7 @@ def tool_create_report(arguments: dict, context: AgentContext) -> dict:
         writer.writerow(
             [
                 "type",
-                "order_id",
+                "order",
                 "machine_id",
                 "units",
                 "start_at",
@@ -2817,7 +2834,7 @@ def tool_create_report(arguments: dict, context: AgentContext) -> dict:
             writer.writerow(
                 [
                     "order",
-                    order.get("id"),
+                    order.get("name") or order.get("id"),
                     "",
                     order.get("units"),
                     "",
@@ -2835,7 +2852,7 @@ def tool_create_report(arguments: dict, context: AgentContext) -> dict:
             writer.writerow(
                 [
                     "job",
-                    job.get("order_id"),
+                    job.get("order_name") or job.get("order_id"),
                     job.get("machine_id"),
                     job.get("units"),
                     job.get("start_at"),
@@ -2850,7 +2867,7 @@ def tool_create_report(arguments: dict, context: AgentContext) -> dict:
             )
             rows += 1
     pdf_path = context.reports_dir / f"{plan_id}.pdf"
-    reports.write_plan_pdf(plan_id, plan, pdf_path)
+    reports.write_plan_pdf(plan_id, plan, pdf_path, lang=context.language)
     return {"path": str(path), "pdf_path": str(pdf_path), "rows": rows}
 
 
@@ -3190,6 +3207,7 @@ def ask_agent(
     if context is None:
         context = context_for(user_id)
     context.used_at = time.monotonic()
+    context.language = texts.language_of(message, getattr(context, "language", None))
     reconcile_with_controller(context)
     history = database.get_chat_history(user_id, HISTORY_MESSAGES, HISTORY_IDLE_HOURS) if remember else []
     note = _change_note(context, has_history=bool(history))
@@ -3197,6 +3215,7 @@ def ask_agent(
     messages.append({"role": "user", "content": note + message.strip()})
     pending_plan_id: str | None = None
     pending_draft_id: str | None = None
+    files: list[str] = []  # Report PDFs the bot sends to the manager.
 
     for _ in range(MAX_TOOL_ROUNDS):
         try:
@@ -3216,6 +3235,7 @@ def ask_agent(
                 ),
                 "pending_plan_id": pending_plan_id,
                 "pending_draft_id": pending_draft_id,
+                "files": files,
             }
 
         blocks = _content_to_dicts(getattr(response, "content", []))
@@ -3242,7 +3262,8 @@ def ask_agent(
                 remembered += (f"\n[Draft {pending_draft_id} shown as a card; nothing is pending until Approve.]"
                                if pending_draft_id else "")
                 database.add_chat_message(user_id, "assistant", remembered)
-            return {"reply": text, "pending_plan_id": pending_plan_id, "pending_draft_id": pending_draft_id}
+            return {"reply": text, "pending_plan_id": pending_plan_id,
+                    "pending_draft_id": pending_draft_id, "files": files}
 
         tool_results: list[dict] = []
         for call in tool_calls:
@@ -3255,6 +3276,10 @@ def ask_agent(
                 result.get("plan_id"), str
             ):
                 pending_plan_id = result["plan_id"]
+            if call.get("name") in ("create_report", "monthly_report") and isinstance(
+                result.get("pdf_path"), str
+            ) and result["pdf_path"] not in files:
+                files.append(result["pdf_path"])
             if call.get("name") == "propose_forecast_replan" and isinstance(
                 result.get("draft_id"), str
             ):
@@ -3276,6 +3301,7 @@ def ask_agent(
         ),
         "pending_plan_id": pending_plan_id,
         "pending_draft_id": pending_draft_id,
+        "files": files,
     }
 
 

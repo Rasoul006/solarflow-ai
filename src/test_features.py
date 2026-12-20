@@ -354,6 +354,52 @@ def test_reject_reason_message() -> None:
           texts.when("2026-12-16T13:00", "ar"))
 
 
+def test_notices() -> None:
+    import notices
+
+    with fresh_factory() as context:
+        run_tool("add_order", {"name": "أبو محمد", "units": 200, "deadline": "2026-12-16T18:00",
+                               "priority": 1}, context)
+        plan_and_approve(context)
+        state: dict = {}
+        notices.prime(context, state)
+        check("startup sends nothing", notices.collect(context, state, "ar") == [])
+
+        first = min(queued_jobs(), key=lambda j: j["start_at"])
+        machine = first["machine_id"]
+        changes_before = get_json(f"{BASE}/changes?since=0")["revision"]
+        CLIENT.post(f"/machines/{machine}/stop", json={"reason": "عطل بالمحرك"})
+        changes = get_json(f"{BASE}/changes?since={changes_before}")["changes"]
+        check("a dashboard stop carries structured fields",
+              changes[-1].get("machine_id") == machine and changes[-1].get("action") == "stop"
+              and changes[-1].get("source") == "dashboard", changes)
+        told = notices.collect(context, state, "ar", changes)
+        check("a dashboard stop is told with the orders on it",
+              any(machine in t and "أبو محمد" in t and "عطل بالمحرك" in t for t in told), told)
+        check("the waiting order is reported at risk", any("⏸" in t for t in told), told)
+        check("a risk is told only once", not any("⏸" in t for t in notices.collect(context, state, "ar")))
+        check("no notice says simulation",
+              not any("محاكاة" in t or "simulat" in t.lower() for t in told), told)
+
+        before = get_json(f"{BASE}/changes?since=0")["revision"]
+        run_tool("repair_machine", {"machine_id": machine}, context)
+        chat = get_json(f"{BASE}/changes?since={before}")["changes"]
+        check("a repair from the chat is marked as chat", chat[-1].get("source") == "chat", chat)
+        check("the chat's own repair is not told again",
+              not any("🔧" in t for t in notices.collect(context, state, "ar", chat)))
+
+        CLIENT.post("/tick", json={"hours": 14})
+        told = notices.collect(context, state, "ar")
+        check("a finished order is told", any("✅" in t and "أبو محمد" in t for t in told), told)
+        check("times are AM/PM", any(" م" in t or " ص" in t for t in told), told)
+
+        CLIENT.post("/tick", json={"hours": 10})  # next day, after 6 AM
+        told = notices.collect(context, state, "en")
+        check("a morning summary is sent once a day", any(t.startswith("☀️") for t in told), told)
+        check("the summary is not repeated",
+              not any(t.startswith("☀️") for t in notices.collect(context, state, "en")))
+
+
 def main() -> None:
     test_names()
     test_start_times()
@@ -363,6 +409,7 @@ def main() -> None:
     test_paused_job_waits()
     test_status_explain_and_done()
     test_reject_reason_message()
+    test_notices()
     print("\nAll feature tests passed.")
 
 

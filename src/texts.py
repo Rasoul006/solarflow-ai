@@ -83,6 +83,23 @@ def when(value, lang: str = "en") -> str:
     return f"{EN_DAYS[moment.weekday()]} {moment.day} {EN_MONTHS[moment.month - 1]}, {clock(moment, lang)}"
 
 
+def short(value, lang: str = "en") -> str:
+    """A compact time for tables: "16/12 1:00 PM" (Arabic "16/12 1:00 م")."""
+    moment = _moment(value)
+    if moment is None:
+        return str(value) if value else "-"
+    return f"{moment.day}/{moment.month} {clock(moment, lang)}"
+
+
+def short_span(start, end, lang: str = "en") -> str:
+    first, last = _moment(start), _moment(end)
+    if first is None or last is None:
+        return f"{start}–{end}"
+    if first.date() == last.date():
+        return f"{first.day}/{first.month} {clock(first, lang)} – {clock(last, lang)}"
+    return f"{short(first, lang)} – {short(last, lang)}"
+
+
 def span(start, end, lang: str = "en") -> str:
     """A job's time: "Wed 16 Dec, 9:00 AM–1:00 PM"."""
     first, last = _moment(start), _moment(end)
