@@ -178,6 +178,7 @@ class FakeQuery:
         self.data = data
         self.answered = False
         self.edited: list[str] = []
+        self.message = FakeMessage()
 
     async def answer(self):
         self.answered = True
@@ -436,6 +437,41 @@ def run_checks() -> None:
         check("a plan card follows", plan_id in message.sent[2]["text"], message.sent)
         check("the card has Approve/Reject buttons", message.sent[2]["reply_markup"] is not None)
         check("showing the card does not approve anything", status(plan_id) == "pending_approval")
+
+
+    # 11b. Reject asks why, and the reason goes to the agent for a new plan.
+    with temp_db():
+        plan_id = new_plan()
+        query = FakeQuery(f"reject:{plan_id}")
+        asyncio.run(telegram_bot.handle_decision(FakeUpdate(1, query=query), None))
+        check("reject marks the plan rejected (button)", status(plan_id) == "rejected")
+        asked = query.message.sent[-1]
+        buttons = [b.callback_data for row in asked["reply_markup"].inline_keyboard for b in row]
+        check("the bot asks why with reason buttons",
+              buttons == [f"why:{plan_id}:{c}" for c in ("deadline", "start", "change", "other")], buttons)
+        seen = []
+        original = telegram_bot.ask_agent
+        telegram_bot.ask_agent = lambda user_id, text: seen.append(text) or {"reply": "New plan."}
+        try:
+            why = FakeQuery(f"why:{plan_id}:deadline")
+            asyncio.run(telegram_bot.handle_decision(FakeUpdate(1, query=why), None))
+
+            class Ctx:
+                user_data: dict = {}
+
+            ctx = Ctx()
+            other = FakeQuery(f"why:{plan_id}:other")
+            asyncio.run(telegram_bot.handle_decision(FakeUpdate(1, query=other), ctx))
+            typed = FakeMessage("the customer moved the date")
+            asyncio.run(telegram_bot.handle_message(FakeUpdate(1, message=typed), ctx))
+        finally:
+            telegram_bot.ask_agent = original
+        check("a reason button sends the reason to the agent",
+              seen and seen[0].startswith(f"[Plan {plan_id} was rejected. Reason: a delivery deadline"), seen)
+        check("the agent's answer is shown", any(m["text"] == "New plan." for m in why.message.sent), why.message.sent)
+        check("'another reason' asks the manager to write it", other.edited and "✍️" in other.edited[-1], other.edited)
+        check("the written reason reaches the agent",
+              len(seen) == 2 and "the customer moved the date" in seen[1], seen)
 
     # 12. An agent failure is reported honestly.
     def broken(user_id, text):

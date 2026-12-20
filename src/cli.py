@@ -40,6 +40,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import approval
+import texts
 import database
 import seed
 import forecast_watch
@@ -234,6 +235,37 @@ def ask_decision(plan_id: str, read: Callable[[str], str], write: Callable[[str]
         write("Please answer yes or no. Nothing runs until you approve.")
 
 
+def ask_reason(plan_id: str, last_text: str, read: Callable[[str], str],
+               write: Callable[[str], None]) -> str | None:
+    """Why was the plan rejected? Returns the message for the agent, or None to skip."""
+    lang = texts.language_of(last_text)
+    write(texts.REASON_QUESTION[lang])
+    codes = list(texts.REJECT_REASONS)
+    for number, code in enumerate(codes, 1):
+        write(f"  {number}) {texts.REJECT_REASONS[code][lang]}")
+    try:
+        answer = read("1-4 (Enter = skip): ").strip()
+    except EOFError:
+        return None
+    if not answer:
+        return None
+    if answer.startswith("/"):
+        return answer  # A chat command such as /quit runs next, as typed.
+    if answer.isdigit() and 1 <= int(answer) <= len(codes):
+        code, free = codes[int(answer) - 1], None
+        if code == "other":
+            try:
+                free = read(texts.REASON_ASK_TEXT[lang] + " ").strip()
+            except EOFError:
+                return None
+            if not free:
+                return None
+    else:
+        code, free = "other", answer  # They typed the reason directly.
+    approval.record_reject_reason(plan_id, code, free)
+    return texts.reason_for_agent(plan_id, code, lang, free)
+
+
 def run_chat(
     base: str,
     read: Callable[[str], str] = input,
@@ -245,12 +277,16 @@ def run_chat(
 ) -> None:
     """The chat loop. ``agent``, ``http``, ``monitor`` and ``notice`` are injectable for the tests."""
     alerted: set[str] = set()
+    queued: str | None = None  # A rejection reason the agent answers next.
     while True:
-        try:
-            text = read("\nyou> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            write("")
-            return
+        if queued is not None:
+            text, queued = queued, None
+        else:
+            try:
+                text = read("\nyou> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                write("")
+                return
         if not text:
             continue
         if text.lower() == "/new":
@@ -312,7 +348,10 @@ def run_chat(
             write(approval.approve_plan(plan_id, http=http))
             write("Use /tick 3 to advance time, /schedule to see the queues.")
         else:
-            write(approval.reject_plan(plan_id))
+            outcome = approval.reject_plan(plan_id)
+            write(outcome)
+            if outcome.startswith("❌"):
+                queued = ask_reason(plan_id, text, read, write)
 
 
 def _utf8_console() -> None:

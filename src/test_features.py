@@ -307,6 +307,53 @@ def test_paused_job_waits() -> None:
               not left or job["units"] - left[0]["remaining"] > made, left)
 
 
+def test_status_explain_and_done() -> None:
+    with fresh_factory() as context:
+        run_tool("add_order", {"name": "أبو محمد", "units": 200, "deadline": "2026-12-16T18:00",
+                               "priority": 1}, context)
+        status = run_tool("order_status", {"order": "ابو محمد"}, context)
+        check("an unplanned order says it is not planned yet", "not planned" in status["summary"], status)
+        plan_id = plan_and_approve(context)
+        status = run_tool("order_status", {"order": "أبو محمد"}, context)
+        check("a planned order shows an expected finish before the deadline",
+              status.get("on_time") is True and status.get("expected_finish"), status)
+        check("nothing is made before the job starts", status["units_made"] == 0, status)
+        why = run_tool("explain_order", {"order": "أبو محمد"}, context)
+        check("explain_order gives hour-by-hour facts", why["hours"] and why["reasons"], why)
+        check("explain_order shows the tariff period of each hour",
+              all(h["tariff_period"] for h in why["hours"]), why["hours"])
+        viewed = run_tool("get_plan", {}, context)
+        check("get_plan shows orders by name", viewed["orders"][0]["order"] == "أبو محمد", viewed)
+        check("get_plan returns the approved plan", viewed["plan_id"] == plan_id, viewed)
+
+        first = min(queued_jobs(), key=lambda j: j["start_at"])
+        CLIENT.post("/tick", json={"hours": int(first["start_at"][11:13]) - 8 + 1})
+        status = run_tool("order_status", {"order": "أبو محمد"}, context)
+        check("progress counts units made", 0 < status["units_made"] < 200, status)
+        CLIENT.post("/tick", json={"hours": 12})
+        done = agent.sync_finished_orders(context)
+        check("a finished order is marked done", done and done[0]["name"] == "أبو محمد", done)
+        status = run_tool("order_status", {"order": "أبو محمد"}, context)
+        check("a done order reports it finished on time",
+              status["percent_done"] == 100 and status.get("on_time") is True, status)
+
+
+def test_reject_reason_message() -> None:
+    import texts
+
+    message = texts.reason_for_agent("PLAN-1", "deadline", "ar")
+    check("the agent gets the rejected plan and the reason",
+          message.startswith("[Plan PLAN-1 was rejected. Reason: a delivery deadline is fixed"), message)
+    check("the manager's words stay in their language", "الموعد ثابت" in message, message)
+    free = texts.reason_for_agent("PLAN-1", "other", "ar", "العميل غيّر الكمية")
+    check("a written reason is passed on", "العميل غيّر الكمية" in free, free)
+    check("AM/PM in English", texts.clock("2026-12-16T13:00") == "1:00 PM")
+    check("AM/PM in Arabic", texts.clock("2026-12-16T09:00", "ar") == "9:00 ص")
+    check("midnight is 12 AM", texts.clock("2026-12-16T00:00") == "12:00 AM")
+    check("a whole time in Arabic", texts.when("2026-12-16T13:00", "ar") == "الأربعاء 16 كانون الأول، 1:00 م",
+          texts.when("2026-12-16T13:00", "ar"))
+
+
 def main() -> None:
     test_names()
     test_start_times()
@@ -314,6 +361,8 @@ def main() -> None:
     test_lock()
     test_machine_stop_and_repair()
     test_paused_job_waits()
+    test_status_explain_and_done()
+    test_reject_reason_message()
     print("\nAll feature tests passed.")
 
 

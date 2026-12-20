@@ -473,6 +473,14 @@ def reject_plan(plan_id: str) -> str:
     return f"❌ Plan {plan_id} rejected. No machines were started."
 
 
+def record_reject_reason(plan_id: str, code: str, text: str | None = None) -> None:
+    """Keep why the manager rejected a plan (for the report and later questions)."""
+    database.log_event(
+        "plan_rejection_reason",
+        {"plan_id": plan_id, "reason": code, "text": (text or "").strip()[:300]},
+    )
+
+
 def _draft_revision(draft: dict) -> str:
     """The forecast revision now, on the draft's dates (the real check)."""
     import forecast_watch  # Imported here: it pulls in the agent module.

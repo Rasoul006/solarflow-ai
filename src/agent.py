@@ -199,6 +199,29 @@ Rules you must follow:
   another option instead. A late delivery is only a proposal: the manager
   decides, and the customer's deadline itself is never changed.
 - Use get_tariff for prices and the emission factor (both customer classes).
+- "Where is <order>?", "how far is it?", "when will it finish?": call
+  order_status and answer with units made and left, the machine, the expected
+  finish, and whether that is before the deadline (or how late). If a machine
+  is stopped, say the work waits.
+- "Why did you put <order> there / at that time?": call explain_order and
+  explain with its facts only (solar share, tariff period and price, deadline,
+  start constraints). Never invent other reasons.
+- A message that starts with "[Plan PLAN-… was rejected. Reason: …]" means
+  the manager rejected that plan and said why. Call get_plan for it, then
+  act on the reason and propose a new plan that respects it:
+  - The deadline is fixed: no order may be late. Do not offer deliver_late
+    or priority_first options that make an order late. Try
+    compare_alternatives and pick an option where every order is on time
+    (split_two_machines, extended_shift). If none is, say plainly which
+    order cannot make it and why, and ask what to do. Never change a deadline.
+  - It must start at a set time: if the manager did not say which order and
+    when, ask briefly. Then set earliest_start ("not before") or fixed_start
+    ("exactly at") with update_order, and plan again.
+  - Something changed: ask what changed if it is not clear (an order's
+    quantity, deadline, a machine, the weather), apply it with the tools,
+    and plan again.
+  - Another reason: use the manager's words.
+  After proposing, say in one line how the new plan answers the reason.
 - Use check_plan_forecast when the manager asks whether an approved plan still
   holds. It compares the latest forecast (with weather updates); if it has a
   "meter_note", tell the manager what the meter shows. If it returns a
@@ -219,7 +242,8 @@ Rules you must follow:
 - run_scheduler plans only active orders; jobs already queued from approved
   plans keep their machine hours.
 - Use monthly_report for a monthly summary and create_report for one plan;
-  both write a CSV and a PDF file. Give the manager the file names.
+  both write a CSV and a PDF file. The bot sends the PDF to the manager
+  itself, so say only that the report is attached.
 - If the plan has a solar_warning, tell the manager plainly that the real
   forecast was unavailable for those dates and they count as zero solar.
 - You may propose a plan. You cannot approve it, schedule it, or start a
@@ -421,6 +445,47 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "machine_id": {"type": "string", "description": "The machine, e.g. M2."},
             },
             "required": ["machine_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "order_status",
+        "description": (
+            "Where one order stands now: units made and left, which machine runs it, "
+            "expected finish versus its deadline, paused work on a stopped machine, or "
+            "that it is finished, cancelled, or not planned yet."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"order": {"type": "string", "description": "The order's name."}},
+            "required": ["order"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "explain_order",
+        "description": (
+            "Why an order runs on its machine at its times in the newest proposed or "
+            "approved plan: hour by hour solar share, tariff period and price, grid kWh, "
+            "and its deadline and start constraints."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"order": {"type": "string", "description": "The order's name."}},
+            "required": ["order"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_plan",
+        "description": (
+            "Read one stored plan with its orders (by name), start and finish times, late "
+            "orders, jobs, and totals. Without plan_id: the newest proposed, rejected, or "
+            "approved plan. Use it after a rejection to see what the manager rejected."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {"plan_id": {"type": "string", "description": "Optional PLAN-…"}},
             "additionalProperties": False,
         },
     },
@@ -1280,6 +1345,310 @@ def tool_repair_machine(arguments: dict, context: AgentContext) -> dict:
     else:
         result["advice"] = "The approved plan is still the best one; nothing needs to change."
     return result
+
+
+def _plan_view(plan_id: str, plan: dict, status: str) -> dict:
+    """A stored plan as the agent shows it: orders by name, jobs, and totals."""
+    names = {row["id"]: row.get("name") or row["id"] for row in plan.get("orders", [])}
+    return {
+        "plan_id": plan_id,
+        "status": status,
+        "replaces_plan_id": plan.get("replaces_plan_id"),
+        "option": plan.get("option", plan.get("strategy")),
+        "totals": plan.get("totals", {}),
+        "orders": [
+            {
+                "order": names[row["id"]],
+                "units": row["units"],
+                "deadline": row["deadline"],
+                "start_at": row.get("start_at"),
+                "finish_at": row.get("finish_at"),
+                "status": row.get("status"),
+                "class": row.get("energy_class"),
+                "late_hours": row.get("late_hours", 0),
+                "earliest_start": row.get("earliest_start"),
+                "fixed_start": row.get("fixed_start"),
+            }
+            for row in plan.get("orders", [])
+        ],
+        "cannot_plan": [
+            {"order": item.get("name") or names.get(item["order_id"], item["order_id"]),
+             "reason": item["reason"]}
+            for item in plan.get("infeasible", [])
+        ],
+        "jobs": _jobs_view(plan.get("jobs", [])),
+    }
+
+
+def tool_get_plan(arguments: dict, context: AgentContext) -> dict:
+    """One stored plan (default: the newest proposed, rejected, or approved one)."""
+    plan_id = arguments.get("plan_id")
+    if plan_id:
+        record = database.get_plan_record(str(plan_id).strip())
+        if record is None:
+            raise ValueError(f"unknown plan {plan_id}")
+    else:
+        records = database.list_plans(
+            ["pending_approval", "rejected", "scheduled", "running", "done"]
+        )
+        if not records:
+            raise ValueError("there is no plan yet")
+        record = records[-1]
+    return _plan_view(record["plan_id"], record["plan"], record["status"])
+
+
+def _controller_jobs(context: AgentContext) -> tuple[str, list[dict]]:
+    schedule = context.get_json(f"{context.factory_url}/schedule")
+    jobs = []
+    for machine in schedule.get("machines", []):
+        for job in machine.get("queue", []):
+            job = dict(job)
+            job.setdefault("machine_id", machine.get("id"))
+            jobs.append(job)
+    return str(schedule.get("clock") or "")[:16], jobs
+
+
+def _finished_jobs(context: AgentContext) -> dict[str, list[dict]]:
+    """FINISH commands from the factory log, per order."""
+    try:
+        commands = context.get_json(f"{context.factory_url}/commands?limit=500").get("commands", [])
+    except Exception:
+        return {}
+    finished: dict[str, list[dict]] = {}
+    for command in commands:
+        if command.get("command") == "FINISH" and command.get("order_id"):
+            finished.setdefault(str(command["order_id"]), []).append(command)
+    return finished
+
+
+def sync_finished_orders(context: AgentContext | None = None) -> list[dict]:
+    """Mark planned orders done once the factory finished all their work.
+
+    An order is done when its approved plan is still known to the factory, it
+    has no job left in the queue, and the factory log shows it finished.
+    Returns the orders that became done (with their finish time).
+    """
+    context = context or AgentContext()
+    try:
+        _, jobs = _controller_jobs(context)
+    except Exception:
+        return []
+    queued = {job["order_id"] for job in jobs}
+    finished = _finished_jobs(context)
+    done = []
+    for order in database.get_orders(["planned"]):
+        if order["id"] in queued or order["id"] not in finished:
+            continue
+        holder = next(
+            (record for record in reversed(database.list_plans(["scheduled", "running"]))
+             if any(row["id"] == order["id"] for row in record["plan"].get("orders", []))),
+            None,
+        )
+        if holder is None:
+            continue
+        try:
+            known = context.get_json(
+                f"{context.factory_url}/approvals?plan_id={holder['plan_id']}"
+            ).get("approvals")
+        except Exception:
+            continue
+        if not known:
+            continue  # The factory was reset; reconcile_with_controller handles it.
+        finish = max(str(c.get("finished_at") or c.get("at") or "") for c in finished[order["id"]])
+        database.update_order_status(order["id"], "done")
+        database.log_event("order_done", {"order_id": order["id"], "finished_at": finish})
+        done.append({"order_id": order["id"], "name": order["name"], "finished_at": finish[:16],
+                     "deadline": order["deadline"]})
+    return done
+
+
+def _hours_between(first: str, last: str) -> int:
+    return int((datetime.fromisoformat(last) - datetime.fromisoformat(first)).total_seconds() // 3600)
+
+
+def tool_order_status(arguments: dict, context: AgentContext) -> dict:
+    """Where an order stands: made so far, where it runs, expected finish vs deadline."""
+    sync_finished_orders(context)
+    order = resolve_order(_order_ref(arguments), ("active", "planned", "done", "cancelled"))
+    view = _order_view(order)
+    result: dict[str, Any] = {"order": view}
+    if order["status"] == "cancelled":
+        result["summary"] = "The order was cancelled."
+        return result
+    if order["status"] == "active":
+        result["summary"] = "The order is not planned yet: no plan with it has been approved."
+        pending = [
+            r for r in database.list_plans(["pending_approval"])
+            if any(row["id"] == order["id"] for row in r["plan"].get("orders", []))
+        ]
+        if pending:
+            result["waiting_for_approval_in"] = pending[-1]["plan_id"]
+        return result
+    if order["status"] == "done":
+        finished = _finished_jobs(context).get(order["id"], [])
+        finish = max((str(c.get("finished_at") or "") for c in finished), default="")[:16]
+        result["units_made"] = order["units"]
+        result["percent_done"] = 100
+        if finish:
+            result["finished_at"] = finish
+            late = _hours_between(order["deadline"], finish) if finish > order["deadline"] else 0
+            result["on_time"] = late == 0
+            if late:
+                result["late_hours"] = late
+        result["summary"] = "The order is finished."
+        return result
+
+    clock, jobs = _controller_jobs(context)
+    mine = [job for job in jobs if job["order_id"] == order["id"]]
+    left = sum(int(job.get("remaining", job.get("units", 0))) for job in mine)
+    made = max(0, int(order["units"]) - left)
+    stops = _downtime(context)
+    view_jobs = []
+    paused = []
+    for job in sorted(mine, key=lambda j: j["start_at"]):
+        state = "running" if job.get("started") and job.get("remaining", 0) < job.get("units", 0) else (
+            "waiting to start" if not job.get("started") else "starting")
+        stop = next((
+            s for s in stops
+            if s["machine_id"] == job["machine_id"] and s["start_at"] <= clock
+            and (s["end_at"] is None or clock < s["end_at"])
+        ), None)
+        if stop is not None:
+            state = "paused: machine stopped"
+            paused.append(job["machine_id"])
+        view_jobs.append({
+            "machine_id": job["machine_id"],
+            "units": job.get("units"),
+            "left": job.get("remaining"),
+            "start_at": job["start_at"],
+            "end_at": job["end_at"],
+            "state": state,
+        })
+    finish = max((job["end_at"] for job in mine), default=None)
+    result.update({
+        "clock": clock,
+        "units_made": made,
+        "units_left": left,
+        "percent_done": round(100.0 * made / int(order["units"]), 1) if order["units"] else 0.0,
+        "jobs": view_jobs,
+    })
+    if finish:
+        result["expected_finish"] = finish
+        if finish <= order["deadline"]:
+            result["on_time"] = True
+            result["hours_before_deadline"] = _hours_between(finish, order["deadline"])
+        else:
+            result["on_time"] = False
+            result["late_hours"] = _hours_between(order["deadline"], finish)
+    if paused:
+        result["warning"] = (
+            f"{', '.join(sorted(set(paused)))} is stopped, so the expected finish moves "
+            "later until it works again or the work is moved."
+        )
+    result["summary"] = "In production." if made else "Planned; not started yet."
+    return result
+
+
+def _plan_holding(order_id: str) -> dict | None:
+    for statuses in (["pending_approval"], ["scheduled", "running"]):
+        for record in reversed(database.list_plans(statuses)):
+            if any(row["id"] == order_id for row in record["plan"].get("orders", [])):
+                return record
+    return None
+
+
+def tool_explain_order(arguments: dict, context: AgentContext) -> dict:
+    """Why an order runs where and when it does, hour by hour, with the numbers."""
+    order = resolve_order(_order_ref(arguments))
+    record = _plan_holding(order["id"])
+    if record is None:
+        raise ValueError(f"{order['name']} is in no proposed or approved plan yet; plan it first")
+    plan = record["plan"]
+    row = next(r for r in plan["orders"] if r["id"] == order["id"])
+    jobs = [job for job in plan["jobs"] if job["order_id"] == order["id"]]
+    factory = context.get_json(f"{context.factory_url}/config")
+    tariff = _tariff_for(factory, context)
+    machines = {m["id"]: m for m in factory.get("machines", [])}
+    forecast = plan.get("forecast_at_plan", {})
+    load: dict[str, float] = {}
+    for job in plan["jobs"]:
+        power = float(machines.get(job["machine_id"], {}).get("power_kw", 0))
+        moment = datetime.fromisoformat(job["start_at"])
+        while moment < datetime.fromisoformat(job["end_at"]):
+            key = moment.strftime("%Y-%m-%dT%H:%M")
+            load[key] = load.get(key, 0.0) + power
+            moment += timedelta(hours=1)
+    periods = {}
+    for period in scheduler.tariff_periods(tariff):
+        periods[(period["start"], period["end"])] = (period.get("name", ""), int(period["price_fils"]))
+    hours = []
+    for job in jobs:
+        power = float(machines.get(job["machine_id"], {}).get("power_kw", 0))
+        moment = datetime.fromisoformat(job["start_at"])
+        while moment < datetime.fromisoformat(job["end_at"]):
+            key = moment.strftime("%Y-%m-%dT%H:%M")
+            solar_kw = next(
+                (float(item["solar_kw"]) for item in forecast.get(key[:10], []) if item["time"] == key),
+                0.0,
+            )
+            share = min(1.0, solar_kw / load[key]) if load.get(key) else 0.0
+            price = scheduler._tariff_price_fils(tariff, moment)
+            name = next(
+                (label for (start, end), (label, value) in periods.items()
+                 if value == price), "")
+            hours.append({
+                "hour": key,
+                "machine_id": job["machine_id"],
+                "solar_covers_percent": round(100 * share),
+                "tariff_period": name,
+                "price_fils_per_kwh": price,
+                "grid_kwh": round(power * (1 - share), 2),
+            })
+            moment += timedelta(hours=1)
+    cheapest = min(int(p["price_fils"]) for p in scheduler.tariff_periods(tariff))
+    reasons = []
+    if hours and all(h["solar_covers_percent"] >= 99 for h in hours):
+        reasons.append("every hour of it runs on solar alone, so it draws nothing from the grid")
+    elif hours and sum(h["solar_covers_percent"] for h in hours) / len(hours) >= 50:
+        reasons.append("most of its hours are covered by solar")
+    if hours and all(h["price_fils_per_kwh"] == cheapest for h in hours):
+        reasons.append("any grid power it needs is at the cheapest (off-peak) price")
+    if row.get("fixed_start"):
+        reasons.append(f"it must start exactly at {row['fixed_start']}")
+    elif row.get("earliest_start"):
+        reasons.append(f"it may not start before {row['earliest_start']}")
+    if row.get("status") == "late":
+        reasons.append("it cannot finish before its deadline with the free machine-hours")
+    elif hours and row.get("finish_at"):
+        reasons.append(f"it still finishes {_hours_between(row['finish_at'], row['deadline'])} h before its deadline")
+    if len({job['machine_id'] for job in jobs}) == 1:
+        machine = machines.get(jobs[0]["machine_id"], {})
+        reasons.append(
+            f"{jobs[0]['machine_id']} makes {machine.get('units_per_hour')} units/h at "
+            f"{machine.get('power_kw')} kW"
+        )
+    return {
+        "order": order["name"],
+        "plan_id": record["plan_id"],
+        "plan_status": record["status"],
+        "deadline": row["deadline"],
+        "finish_at": row.get("finish_at"),
+        "class": row.get("energy_class"),
+        "solar_kwh": row.get("solar_kwh"),
+        "grid_kwh": row.get("grid_kwh"),
+        "cost_jod": row.get("cost_jod"),
+        "hours": hours,
+        "reasons": reasons,
+        "tariff_periods": [
+            {"name": p.get("name"), "from": p["start"], "to": p["end"], "price_fils": p["price_fils"]}
+            for p in scheduler.tariff_periods(tariff)
+        ],
+        "note": (
+            "Explain with these facts only: solar share per hour, tariff period and price, "
+            "the deadline and start constraints. The planner minimises grid cost (solar "
+            "first) while every order meets its deadline."
+        ),
+    }
 
 
 def _weather_events(context: AgentContext) -> list[dict]:
@@ -2623,6 +2992,9 @@ TOOL_HANDLERS: dict[str, Callable[[dict, AgentContext], dict]] = {
     "cancel_order": tool_cancel_order,
     "cancel_orders": tool_cancel_orders,
     "lock_order": tool_lock_order,
+    "order_status": tool_order_status,
+    "explain_order": tool_explain_order,
+    "get_plan": tool_get_plan,
     "stop_machine": tool_stop_machine,
     "repair_machine": tool_repair_machine,
     "get_factory_config": tool_get_factory_config,

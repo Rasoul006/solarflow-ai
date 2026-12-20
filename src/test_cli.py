@@ -254,6 +254,25 @@ def run_checks() -> None:
             check(f"answer '{answer}' rejects the plan", status(plan_ids[0]) == "rejected")
             check(f"answer '{answer}' never calls the controller", http.calls == [], http.calls)
 
+    # 3b. After a rejection the chat asks why and the agent gets the reason.
+    with temp_db():
+        database.save_order("ORD-1", 100, "2026-12-16T18:00", 1)
+        plan_ids = []
+        seen = []
+        propose = proposing_agent(plan_ids)
+
+        def recording(user_id, text):
+            seen.append(text)
+            return propose(user_id, text)
+
+        script = Script(["Plan all active orders", "no", "1", "no", "", "/quit"])
+        cli.run_chat(base, read=script.read, write=script.write, agent=recording, http=FakeHttp())
+        check("the chat asks why the plan was rejected", "Why did you reject" in script.text, script.text)
+        check("the reason goes to the agent with the rejected plan",
+              len(seen) == 2 and seen[1].startswith(f"[Plan {plan_ids[0]} was rejected. Reason: a delivery deadline"),
+              seen)
+        check("skipping the reason asks nothing more", len(seen) == 2, seen)
+
     # 4. Only an explicit yes approves; anything else asks again.
     with temp_db():
         database.save_order("ORD-1", 100, "2026-12-16T18:00", 1)
