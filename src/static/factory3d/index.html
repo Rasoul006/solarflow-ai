@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SolarFlow AI · لوحة المصنع</title>
-<meta name="claude:search" content="A 3D dashboard of a small solar-powered factory with four machines, a solar field, and a grid pylon. Scroll down and the camera flies through the factory while energy, machines, controls, and activity panels pass by. Hover a machine to see the orders scheduled on it. Arabic and English.">
+<meta name="claude:search" content="A 3D dashboard of a small solar-powered factory with four machines, a solar field, and a grid pylon. Scroll down and the camera flies through the factory while energy, machines, controls, and activity panels pass by. A machines view shows sun and grid power streams into each machine with its kW and mix. Hover a machine to see the orders scheduled on it. Arabic and English.">
 <style>
   @font-face { font-family: "Tajawal"; src: url("fonts/Tajawal-Regular.ttf") format("truetype"); font-weight: 400; }
   @font-face { font-family: "Tajawal"; src: url("fonts/Tajawal-Bold.ttf") format("truetype"); font-weight: 700; }
@@ -57,6 +57,26 @@
   section { min-height: 100vh; max-width: 1400px; margin: 0 auto; padding: 90px clamp(12px, 2vw, 24px) 40px; display: flex; align-items: center; }
   section.end { justify-content: flex-end; }
   section.center { justify-content: center; }
+  section.bottom { align-items: flex-end; justify-content: center; }
+  section.bottom { padding-bottom: 16px; }
+  .panel.power-strip { flex-direction: row; align-items: center; justify-content: space-between; gap: 24px; padding: 12px 20px; }
+  .power-strip h2 { margin: 0; font-size: 1.3rem; }
+  .power-strip .kicker { margin: 0 0 2px; }
+  .power-side { display: flex; flex-direction: column; gap: 6px; max-width: 420px; }
+  .power-side p { margin: 0; font-size: .85rem; color: var(--muted); }
+  .tag .power { display: none; }
+  body.power-view .tag { flex-direction: column; align-items: stretch; gap: 6px; padding: 8px 12px; border-radius: 14px; min-width: 150px; }
+  body.power-view .tag .power { display: flex; flex-direction: column; gap: 5px; }
+  .tag .head { display: inline-flex; align-items: center; gap: 6px; }
+  .tag .kw { font-size: 1.05rem; font-weight: 700; direction: ltr; text-align: center; }
+  .tag .split, .tag .nums { direction: ltr; }
+  .tag .split { display: flex; height: 6px; border-radius: 999px; overflow: hidden; background: rgba(255,255,255,.1); }
+  .tag .split b { display: block; height: 100%; transition: width .4s; }
+  .tag .split .s { background: var(--sun); }
+  .tag .split .g { background: var(--red); }
+  .tag .nums { display: flex; justify-content: space-between; gap: 10px; font-size: .75rem; color: var(--muted); }
+  .tag .nums .sv { color: var(--sun); }
+  .tag .nums .gv { color: #ff8a8e; }
   .panel { width: min(440px, 100%); padding: 22px; display: flex; flex-direction: column; gap: 14px; }
   .panel.wide { width: min(980px, 100%); }
   .kicker { color: var(--sun); font-weight: 700; font-size: .85rem; margin: 0; }
@@ -173,6 +193,7 @@
     .hero .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     section, section.end { justify-content: center; }
     .cols, .two { grid-template-columns: minmax(0, 1fr); }
+    .panel.power-strip { flex-direction: column; align-items: stretch; gap: 8px; }
     .clock { order: 3; flex-basis: 100%; }
   }
   @media (max-width: 600px) {
@@ -180,6 +201,9 @@
     .brand p { display: none; }
     section { padding-top: 24px; }
     section.hero { padding-top: 200px; }
+    body.power-view .tag { min-width: 72px; padding: 5px 8px; gap: 4px; }
+    .tag .nums { display: none !important; }
+    .tag .kw { font-size: .85rem; }
     .card { left: 8px !important; right: 8px; top: auto !important; bottom: 8px; width: auto; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -256,6 +280,22 @@
   </section>
 
   <!-- 3. Machines: the camera comes close to the floor -->
+  <section class="bottom" data-shot="power">
+    <div class="panel wide glass power-strip">
+      <div>
+        <p class="kicker" data-t="powerKicker">الآلات والكهربا</p>
+        <h2 data-t="powerTitle">من وين عم تاخد كل آلة كهرباءها</h2>
+      </div>
+      <div class="power-side">
+        <div class="legend">
+          <span><i style="background:var(--sun)"></i> <span data-t="powerSun">شمس</span></span>
+          <span><i style="background:var(--red)"></i> <span data-t="powerGrid">شبكة</span></span>
+        </div>
+        <p class="muted" id="powerNote"></p>
+      </div>
+    </div>
+  </section>
+
   <section class="end" data-shot="machines">
     <div class="panel glass">
       <p class="kicker" data-t="machinesKicker">الآلات</p>

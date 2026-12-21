@@ -93,6 +93,7 @@ camera.position.set(-46, 40, 58);
 const SHOTS = {
   hero: { pos: [-46, 40, 58], target: [2, -3, 0] },
   energy: { pos: [22, 17, 2], target: [-4, 0, -13] },
+  power: { pos: [0, 30, 38], target: [0, -4, 3] },
   machines: { pos: [-20, 11, 27], target: [5, 2, 5] },
   controls: { pos: [-6, 66, 24], target: [0, 0, 0] },
   activity: { pos: [44, 24, -34], target: [0, 0, 3] },
@@ -120,6 +121,11 @@ function scrollGoal() {
   const to = SHOTS[b.dataset.shot];
   camGoal.fromArray(from.pos).lerp(new THREE.Vector3().fromArray(to.pos), f);
   goalLook.fromArray(from.target).lerp(new THREE.Vector3().fromArray(to.target), f);
+  // Narrow screens (phones) step back so the whole line of machines fits.
+  const aspect = window.innerWidth / window.innerHeight;
+  if (aspect < 1.3) camGoal.sub(goalLook).multiplyScalar(Math.min(2.2, (1.3 / aspect) ** 0.8)).add(goalLook);
+  const nearest = f < 0.5 ? a : b;
+  document.body.classList.toggle("power-view", nearest.dataset.shot === "power");
 }
 window.addEventListener("scroll", scrollGoal, { passive: true });
 window.addEventListener("mousemove", (event) => {
@@ -424,7 +430,7 @@ function flowCurve(from, to, lift) {
   return new THREE.QuadraticBezierCurve3(from, mid, to);
 }
 const flows = [];
-function addFlow(curve, color, count) {
+function addFlow(curve, color, count, radius = 0.05) {
   const sprites = [];
   for (let i = 0; i < count; i += 1) {
     const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(color), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0 }));
@@ -434,7 +440,7 @@ function addFlow(curve, color, count) {
     sprites.push(s);
   }
   const line = new THREE.Mesh(
-    new THREE.TubeGeometry(curve, 40, 0.05, 6, false),
+    new THREE.TubeGeometry(curve, 40, radius, 6, false),
     new THREE.MeshBasicMaterial({ color: `rgb(${color})`, transparent: true, opacity: 0.12 }),
   );
   island.add(line);
@@ -444,7 +450,26 @@ function addFlow(curve, color, count) {
 }
 const solarFlow = addFlow(flowCurve(new THREE.Vector3(0, 2.5, -9), new THREE.Vector3(0, 3.5, -3.5), 3), "255,206,107", 10);
 const gridFlow = addFlow(flowCurve(new THREE.Vector3(27, 12.5, 10), new THREE.Vector3(1.6, 3.4, -3.5), 6), "255,90,95", 14);
-const machineFlows = MACHINE_X.map((x) => addFlow(flowCurve(new THREE.Vector3(0, 3.4, -2.5), new THREE.Vector3(x, 2, 3.8), 3), "255,226,160", 6));
+// Each machine gets two streams from the inverter: sun (yellow) and grid (red).
+// Their size follows the kW that machine draws from each source.
+const machineFlows = MACHINE_X.map((x) => ({
+  sun: addFlow(flowCurve(new THREE.Vector3(-0.6, 3.4, -2.5), new THREE.Vector3(x - 0.5, 5.2, 5.4), 7.5), "255,206,107", 10, 0.12),
+  grid: addFlow(flowCurve(new THREE.Vector3(0.6, 3.4, -2.5), new THREE.Vector3(x + 0.5, 5.2, 5.4), 5.5), "255,90,95", 10, 0.12),
+}));
+
+// The factory's mix: all machines share one supply line, so every running
+// machine uses the same share of sun and grid.
+function powerMix() {
+  const load = Number(state.meter.load_kw) || 0;
+  const solar = Number(state.meter.solar_kw) || 0;
+  const sun = load > 0 ? Math.min(1, solar / load) : 0;
+  return { load, sun, grid: load > 0 ? 1 - sun : 0 };
+}
+function machinePower(m) {
+  const mix = powerMix();
+  const kw = m.status === "running" ? Number(m.power_kw) || 0 : 0;
+  return { kw, sunKw: kw * mix.sun, gridKw: kw * mix.grid, sun: mix.sun, grid: mix.grid };
+}
 
 // ---- clouds (shown while a weather event dims the sun)
 const clouds = new THREE.Group();
@@ -516,8 +541,13 @@ function applyToScene() {
   const load = Number(state.meter.load_kw) || 0;
   solarFlow.strength = Math.min(1, Math.min(load, solarKw) / 20);
   gridFlow.strength = Math.min(1, (Number(state.meter.grid_kw) || 0) / 20);
-  machineFlows.forEach((flow, i) => {
-    flow.strength = state.machines[i]?.status === "running" ? 1 : 0;
+  machineFlows.forEach((pair, i) => {
+    const m = state.machines[i];
+    const p = m ? machinePower(m) : { sunKw: 0, gridKw: 0 };
+    for (const [flow, kw] of [[pair.sun, p.sunKw], [pair.grid, p.gridKw]]) {
+      flow.strength = kw > 0.05 ? Math.min(1, 0.35 + kw / 15) : 0;
+      flow.size = 0.6 + Math.min(1, kw / 15) * 1.3;
+    }
   });
 }
 
@@ -568,11 +598,12 @@ function animate() {
   gridBeacon.material.color.set(gridFlow.strength > 0 ? (Math.sin(t * 6) > 0 ? 0xff5a5f : 0x5a1416) : 0x3a4658);
 
   for (const flow of flows) {
-    flow.line.material.opacity = 0.05 + flow.strength * 0.22;
+    flow.line.material.opacity = 0.05 + flow.strength * (flow.size ? 0.45 : 0.22);
     for (const s of flow.sprites) {
       s.userData.t = (s.userData.t + dt * (0.25 + flow.strength * 0.35)) % 1;
       s.position.copy(flow.curve.getPoint(s.userData.t));
       s.material.opacity = flow.strength * (0.35 + 0.65 * Math.sin(Math.PI * s.userData.t));
+      if (flow.size) s.scale.setScalar(flow.size);
     }
   }
 
@@ -632,18 +663,54 @@ function ensureTag(id) {
   if (tags.has(id)) return tags.get(id);
   const node = el("div", "tag");
   const dot = el("i");
-  node.append(dot, el("span", "", id));
+  const head = el("span", "head");
+  head.append(dot, el("span", "", id));
+  const power = el("div", "power");
+  const kw = el("div", "kw");
+  const split = el("div", "split");
+  const sunBar = el("b", "s");
+  const gridBar = el("b", "g");
+  split.append(sunBar, gridBar);
+  const nums = el("div", "nums");
+  const sunText = el("span", "sv");
+  const gridText = el("span", "gv");
+  nums.append(sunText, gridText);
+  power.append(kw, split, nums);
+  node.append(head, power);
   tagBox.append(node);
-  const tag = { node, dot };
+  const tag = { node, dot, kw, sunBar, gridBar, sunText, gridText };
   tags.set(id, tag);
   return tag;
 }
 
 function updateTags() {
-  for (const m of state.machines) ensureTag(m.id).dot.style.background = statusColor(m.status);
+  for (const m of state.machines) {
+    const tag = ensureTag(m.id);
+    tag.dot.style.background = statusColor(m.status);
+    const p = machinePower(m);
+    const pct = (v) => Math.round(v * 100);
+    tag.kw.textContent = p.kw ? `${p.kw.toFixed(0)} kW` : statusLabel(m.status);
+    tag.sunBar.style.width = `${p.kw ? pct(p.sun) : 0}%`;
+    tag.gridBar.style.width = `${p.kw ? 100 - pct(p.sun) : 0}%`;
+    tag.sunText.textContent = p.kw ? `☀ ${pct(p.sun)}% · ${p.sunKw.toFixed(1)} kW` : "";
+    tag.gridText.textContent = p.kw ? `⚡ ${100 - pct(p.sun)}% · ${p.gridKw.toFixed(1)} kW` : "";
+  }
+  const mix = powerMix();
+  setText("powerNote", mix.load > 0
+    ? t("powerNote", { s: Math.round(mix.sun * 100), g: 100 - Math.round(mix.sun * 100) })
+    : t("powerIdle"));
 }
 
 const projected = new THREE.Vector3();
+function screenAt(id, height, dz) {
+  const obj = machineObjects.get(id);
+  if (!obj) return null;
+  projected.set(obj.group.position.x, height, obj.group.position.z + dz);
+  projected.project(camera);
+  if (projected.z > 1) return null;
+  return { x: (projected.x * 0.5 + 0.5) * window.innerWidth, y: (-projected.y * 0.5 + 0.5) * window.innerHeight };
+}
+
 function screenOf(id, height = 7.6) {
   const obj = machineObjects.get(id);
   if (!obj) return null;
@@ -657,8 +724,12 @@ function screenOf(id, height = 7.6) {
 }
 
 function placeTags() {
+  // In the power view the tags sit in front of the machines, so the power
+  // streams above them stay visible.
+  const below = document.body.classList.contains("power-view");
   for (const [id, tag] of tags) {
-    const p = screenOf(id);
+    const p = below ? screenAt(id, 0.4, 4.2) : screenOf(id);
+    tag.node.style.transform = below ? "translate(-50%, 0)" : "";
     if (!p) { tag.node.style.opacity = 0; continue; }
     tag.node.style.opacity = state.hover === id || state.pinned === id ? 0 : 1;
     tag.node.style.left = `${p.x}px`;
