@@ -86,6 +86,22 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.Fog(0x0a1426, 60, 140);
+// A soft studio environment so metal parts have something to reflect.
+{
+  const envScene = new THREE.Scene();
+  const room = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshBasicMaterial({ color: 0x6a7a92, side: THREE.BackSide }));
+  const top = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+  top.position.y = 4.9;
+  top.rotation.x = Math.PI / 2;
+  const floorPlate = new THREE.Mesh(new THREE.PlaneGeometry(10, 10), new THREE.MeshBasicMaterial({ color: 0x1b2433 }));
+  floorPlate.position.y = -4.9;
+  floorPlate.rotation.x = -Math.PI / 2;
+  envScene.add(room, top, floorPlate);
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(envScene, 0.04).texture;
+  scene.environmentIntensity = 0.55;
+  pmrem.dispose();
+}
 
 const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 400);
 camera.position.set(-46, 40, 58);
@@ -94,7 +110,7 @@ const SHOTS = {
   hero: { pos: [-46, 40, 58], target: [2, -3, 0] },
   energy: { pos: [22, 17, 2], target: [-4, 0, -13] },
   power: { pos: [0, 30, 38], target: [0, -4, 3] },
-  machines: { pos: [-20, 11, 27], target: [5, 2, 5] },
+  machines: { pos: [-30, 17, 36], target: [4, 2, 4] },
   controls: { pos: [-6, 66, 24], target: [0, 0, 0] },
   activity: { pos: [44, 24, -34], target: [0, 0, 3] },
 };
@@ -250,6 +266,49 @@ const hallEdge = new THREE.Mesh(
 hallEdge.position.set(0, 0.42, 6);
 island.add(hallEdge);
 
+// ---- factory building: a steel frame with glass on the back and sides, open at
+// the front and over the machines so they stay fully in view. Solar panels sit
+// on the back roof strip.
+const frameSteel = new THREE.MeshStandardMaterial({ color: 0x8e9bb0, roughness: 0.35, metalness: 0.85 });
+const wallGlass = new THREE.MeshStandardMaterial({ color: 0x9fd4ff, roughness: 0.05, metalness: 0.2, transparent: true, opacity: 0.1, depthWrite: false, side: THREE.DoubleSide });
+const building = new THREE.Group();
+island.add(building);
+const ROOF_Y = 10;
+function steelBox(w, h, d, x, y, z) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), frameSteel);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  building.add(m);
+  return m;
+}
+for (let x = -20; x <= 20; x += 8) steelBox(0.45, ROOF_Y, 0.45, x, ROOF_Y / 2 + 0.4, -2);
+for (const x of [-20, 20]) {
+  steelBox(0.45, ROOF_Y, 0.45, x, ROOF_Y / 2 + 0.4, 14);
+  steelBox(0.35, 0.35, 16, x, ROOF_Y + 0.4, 6);
+  steelBox(0.25, 0.25, 16, x, 3.4, 6);
+  const side = new THREE.Mesh(new THREE.PlaneGeometry(16, ROOF_Y), wallGlass);
+  side.rotation.y = Math.PI / 2;
+  side.position.set(x, ROOF_Y / 2 + 0.4, 6);
+  building.add(side);
+}
+steelBox(40.4, 0.4, 0.4, 0, ROOF_Y + 0.4, -2);
+steelBox(40.4, 0.3, 0.3, 0, 3.4, -2);
+steelBox(40.4, 0.35, 0.35, 0, ROOF_Y + 0.4, 2.6);
+for (let x = -20; x <= 20; x += 8) steelBox(0.3, 0.3, 4.6, x, ROOF_Y + 0.4, 0.3);
+const backGlass = new THREE.Mesh(new THREE.PlaneGeometry(40, ROOF_Y), wallGlass);
+backGlass.position.set(0, ROOF_Y / 2 + 0.4, -2);
+building.add(backGlass);
+// Light strips under the roof beam: they glow at night.
+const stripMat = new THREE.MeshBasicMaterial({ color: 0x3a4658 });
+for (const x of [-14, -4.7, 4.7, 14]) {
+  const strip = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.08, 0.3), stripMat);
+  strip.position.set(x, ROOF_Y + 0.15, 2.6);
+  building.add(strip);
+}
+const hallLight = new THREE.PointLight(0xffc98a, 0, 34, 1.4);
+hallLight.position.set(0, 8, 6);
+building.add(hallLight);
+
 // ---- solar field (behind the machines, facing the sun)
 const panels = [];
 const panelMaterial = new THREE.MeshStandardMaterial({
@@ -280,6 +339,20 @@ for (let row = 0; row < 3; row += 1) {
     solarField.add(g);
     panels.push(panel);
   }
+}
+
+// Rooftop panels over the back strip of the hall (not over the machines).
+for (let col = 0; col < 9; col += 1) {
+  const panel = new THREE.Mesh(new THREE.BoxGeometry(4.1, 0.12, 4.0), panelMaterial);
+  panel.castShadow = true;
+  panel.add(new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(4.1, 0.13, 4.0)),
+    new THREE.LineBasicMaterial({ color: 0x6f87ad, transparent: true, opacity: 0.6 }),
+  ));
+  panel.rotation.x = -0.18;
+  panel.position.set(-18 + col * 4.5, ROOF_Y + 0.95, 0.3);
+  island.add(panel);
+  panels.push(panel);
 }
 
 // ---- safety lines on the hall floor and low-poly trees around the island
@@ -338,97 +411,242 @@ inverter.add(invBody, invScreen);
 inverter.position.set(0, 0.4, -3.5);
 island.add(inverter);
 
-// ---- machines
+// ---- machines: four generic industrial machines, each with its own shape and
+// motion (welding robot, hydraulic press, CNC mill, packing line). They share a
+// base, a status light, a control screen, a warning ring and a hover halo.
 const MACHINE_X = [-14, -4.7, 4.7, 14];
+const MACHINE_KINDS = ["robot", "press", "cnc", "packer"];
 const machineObjects = new Map();
+const tmpV = new THREE.Vector3();
+
+function box(w, h, d, mat, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z);
+  return m;
+}
+function cyl(rt, rb, h, mat, x = 0, y = 0, z = 0, seg = 16) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, seg), mat);
+  m.position.set(x, y, z);
+  return m;
+}
+
+// Small glowing particles: sparks for welding, chips for milling.
+function makeSparks(parent, rgb, count, size) {
+  const list = [];
+  for (let i = 0; i < count; i += 1) {
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(rgb), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0 }));
+    s.scale.setScalar(size);
+    s.userData.v = new THREE.Vector3();
+    s.userData.life = Math.random();
+    parent.add(s);
+    list.push(s);
+  }
+  return {
+    update(dt, origin, on, spread = 3) {
+      for (const s of list) {
+        s.userData.life -= dt * 1.8;
+        if (s.userData.life <= 0) {
+          if (!on) { s.material.opacity = 0; continue; }
+          s.userData.life = 0.4 + Math.random() * 0.6;
+          s.position.copy(origin);
+          s.userData.v.set((Math.random() - 0.5) * spread, Math.random() * spread * 0.8, (Math.random() - 0.5) * spread);
+        }
+        s.userData.v.y -= 9 * dt;
+        s.position.addScaledVector(s.userData.v, dt);
+        s.material.opacity = on ? Math.min(1, s.userData.life * 2) : s.material.opacity * 0.9;
+      }
+    },
+  };
+}
+
+const metal = new THREE.MeshStandardMaterial({ color: 0xb9c3d0, roughness: 0.3, metalness: 0.85 });
+const darkMetal = new THREE.MeshStandardMaterial({ color: 0x2a3547, roughness: 0.45, metalness: 0.6 });
+const rubber = new THREE.MeshStandardMaterial({ color: 0x10151f, roughness: 0.9 });
+const glass = new THREE.MeshStandardMaterial({ color: 0x9fd4ff, roughness: 0.05, metalness: 0.1, transparent: true, opacity: 0.18, depthWrite: false });
+const hazard = new THREE.MeshStandardMaterial({ color: 0xffc247, roughness: 0.6 });
 
 function buildMachine(id, index) {
+  const kind = MACHINE_KINDS[index % MACHINE_KINDS.length];
   const g = new THREE.Group();
   g.position.set(MACHINE_X[index], 0.4, 6);
   g.userData.machineId = id;
 
   const accent = new THREE.MeshStandardMaterial({ color: 0x7b8ba6, emissive: 0x7b8ba6, emissiveIntensity: 0.8 });
-  const bodyMat = new THREE.MeshStandardMaterial({ color: 0xdfe6ee, roughness: 0.45, metalness: 0.25 });
-  const darkMat = new THREE.MeshStandardMaterial({ color: 0x27354a, roughness: 0.5, metalness: 0.5 });
+  const paint = new THREE.MeshStandardMaterial({
+    color: { robot: 0xf08a2c, press: 0x3f74b8, cnc: 0xe4e9ef, packer: 0x2fa58a }[kind], roughness: 0.4, metalness: 0.35,
+  });
 
-  const base = new THREE.Mesh(new THREE.BoxGeometry(6.4, 0.6, 5.2), darkMat);
-  base.position.y = 0.3;
-  const body = new THREE.Mesh(new THREE.BoxGeometry(5, 3.6, 3.6), bodyMat);
-  body.position.set(0, 2.4, -0.4);
-  const hood = new THREE.Mesh(new THREE.CylinderGeometry(1.8, 1.8, 5, 24, 1, false, 0, Math.PI), bodyMat);
-  hood.rotation.z = Math.PI / 2;
-  hood.position.set(0, 4.2, -0.4);
-  const stripe = new THREE.Mesh(new THREE.BoxGeometry(5.05, 0.25, 3.65), accent);
-  stripe.position.set(0, 1.4, -0.4);
-  const panel = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.2, 0.2), darkMat);
-  panel.position.set(1.6, 2.8, 1.45);
-  const screen = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 0.8), new THREE.MeshBasicMaterial({ color: 0x39e08a }));
-  screen.position.set(1.6, 2.85, 1.56);
-
-  // Spinning flywheel on the side.
-  const wheel = new THREE.Mesh(new THREE.TorusGeometry(0.9, 0.22, 10, 24), darkMat);
-  wheel.position.set(-2.6, 2.6, -0.4);
-  wheel.rotation.y = Math.PI / 2;
-  const spokes = new THREE.Mesh(new THREE.BoxGeometry(0.15, 1.7, 0.15), accent);
-  wheel.add(spokes);
-
-  // Stack with a light on top.
-  const stack = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.38, 2.2, 12), darkMat);
-  stack.position.set(-1.6, 5.4, -1.2);
-  const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.5, 16, 12), new THREE.MeshBasicMaterial({ color: 0x7b8ba6 }));
-  beacon.position.set(-1.6, 6.7, -1.2);
+  // Shared base with a status rim, hazard corners, a control screen and a light mast.
+  const base = box(6.4, 0.6, 5.2, darkMetal, 0, 0.3, 0);
+  const rim = box(6.6, 0.14, 5.4, accent, 0, 0.12, 0);
+  g.add(base, rim);
+  for (const [x, z] of [[-3, -2.4], [3, -2.4], [-3, 2.4], [3, 2.4]]) g.add(box(0.4, 0.04, 0.4, hazard, x, 0.69, z));
+  const hmiPost = box(0.22, 1.3, 0.22, darkMetal, 2.65, 1.3, 2.05);
+  const hmi = box(1.2, 0.85, 0.14, darkMetal, 2.65, 2.25, 2.05);
+  hmi.rotation.x = -0.35;
+  const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 0.62), new THREE.MeshBasicMaterial({ color: 0x39e08a }));
+  screen.position.set(0, 0, 0.08);
+  hmi.add(screen);
+  const mast = cyl(0.09, 0.09, 4.9, metal, -2.75, 3.1, -2.1, 8);
+  const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.42, 16, 12), new THREE.MeshBasicMaterial({ color: 0x7b8ba6 }));
+  beacon.position.set(-2.75, 5.8, -2.1);
   const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture("255,255,255"), color: 0x7b8ba6, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
   glow.scale.set(4, 4, 1);
   beacon.add(glow);
+  g.add(hmiPost, hmi, mast, beacon);
 
-  // Conveyor in front with crates.
-  const belt = new THREE.Mesh(new THREE.BoxGeometry(6.2, 0.25, 1.2), new THREE.MeshStandardMaterial({ color: 0x0f1724, roughness: 0.8 }));
-  belt.position.set(0, 1.1, 2.3);
+  // Output conveyor with crates (the packing line has its own).
   const crates = [];
-  const crateMat = new THREE.MeshStandardMaterial({ color: 0xc98a3d, roughness: 0.7 });
-  for (let i = 0; i < 4; i += 1) {
-    const crate = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.6, 0.7), crateMat);
-    crate.position.set(-3 + i * 1.6, 1.55, 2.3);
-    crate.castShadow = true;
-    crates.push(crate);
+  if (kind !== "packer") {
+    g.add(box(4.2, 0.18, 0.9, rubber, -0.9, 0.85, 1.95));
+    const crateMat = new THREE.MeshStandardMaterial({ color: 0xc98a3d, roughness: 0.7 });
+    for (let i = 0; i < 3; i += 1) {
+      const crate = box(0.6, 0.5, 0.6, crateMat, -2.8 + i * 1.4, 1.2, 1.95);
+      crates.push(crate);
+      g.add(crate);
+    }
   }
 
-  // Warning ring shown when the machine is stopped.
-  const ring = new THREE.Mesh(
-    new THREE.RingGeometry(4.2, 4.6, 48),
-    new THREE.MeshBasicMaterial({ color: 0xff5a5f, transparent: true, opacity: 0, side: THREE.DoubleSide }),
-  );
+  let tick = () => {};
+  if (kind === "robot") {
+    // Welding robot over a fixture.
+    g.add(box(2.4, 0.5, 1.4, darkMetal, 0.7, 0.95, 0.6), box(1.6, 0.12, 1.0, metal, 0.7, 1.26, 0.6));
+    const work = box(0.9, 0.35, 0.6, metal, 0.7, 1.5, 0.6);
+    g.add(work);
+    g.add(cyl(0.95, 1.1, 0.7, darkMetal, -1.3, 1.0, -0.9, 20));
+    const turret = new THREE.Group();
+    turret.position.set(-1.3, 1.35, -0.9);
+    turret.scale.setScalar(1.3);
+    turret.add(cyl(0.6, 0.6, 0.5, paint, 0, 0.25, 0, 20));
+    const shoulder = new THREE.Group();
+    shoulder.position.y = 0.6;
+    shoulder.add(box(0.45, 2.6, 0.45, paint, 0, 1.3, 0));
+    shoulder.add(cyl(0.32, 0.32, 0.7, darkMetal, 0, 0, 0, 12).rotateZ(Math.PI / 2));
+    const elbow = new THREE.Group();
+    elbow.position.y = 2.6;
+    elbow.add(cyl(0.28, 0.28, 0.6, darkMetal, 0, 0, 0, 12).rotateZ(Math.PI / 2));
+    elbow.add(box(0.36, 2.1, 0.36, paint, 0, 1.05, 0));
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.5, 10), darkMetal);
+    tip.position.y = 2.3;
+    tip.rotation.x = Math.PI;
+    elbow.add(tip);
+    shoulder.add(elbow);
+    turret.add(shoulder);
+    g.add(turret);
+    const sparks = makeSparks(g, "255,190,90", 14, 0.35);
+    tick = (dt, t, speed, running) => {
+      const k = running ? 1 : 0.15;
+      const phase = t * (0.8 + speed * 0.6);
+      turret.rotation.y += ((running ? -0.75 + Math.sin(phase * 0.7) * 0.25 : -0.4) - turret.rotation.y) * Math.min(1, dt * 3);
+      shoulder.rotation.x = 0.55 + Math.sin(phase * 1.3) * 0.12 * k;
+      elbow.rotation.x = 1.75 + Math.sin(phase * 1.3 + 0.8) * 0.18 * k;
+      g.worldToLocal(tip.getWorldPosition(tmpV));
+      sparks.update(dt, tmpV, running, 3.2);
+    };
+  } else if (kind === "press") {
+    // Hydraulic press: frame, a ram that strikes, and a puff of steam.
+    for (const x of [-1.5, 1.5]) g.add(box(0.55, 4.6, 0.7, paint, x, 2.9, -0.5));
+    g.add(box(3.8, 0.95, 1.5, paint, 0, 5.35, -0.5), box(3.2, 0.7, 1.7, darkMetal, 0, 0.95, -0.5));
+    g.add(box(2.6, 0.1, 1.3, metal, 0, 1.35, -0.5));
+    const rod = cyl(0.22, 0.22, 1, metal, 0, 0, -0.5, 12);
+    const ram = box(2.3, 0.8, 1.25, darkMetal, 0, 4.4, -0.5);
+    ram.add(box(2.32, 0.12, 1.27, hazard, 0, -0.34, 0));
+    g.add(rod, ram, box(1.1, 1.6, 1.2, paint, 2.45, 1.4, -1.3), cyl(0.12, 0.12, 2.6, metal, 2.2, 2.9, -1.3, 8));
+    const steam = [];
+    for (let i = 0; i < 6; i += 1) {
+      const puff = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture("225,232,245"), transparent: true, opacity: 0, depthWrite: false }));
+      puff.userData.phase = i / 6;
+      g.add(puff);
+      steam.push(puff);
+    }
+    tick = (dt, t, speed, running) => {
+      const p = running ? (t * (0.45 + speed * 0.25)) % 1 : 0;
+      const stroke = p < 0.25 ? p / 0.25 : p < 0.35 ? 1 : 1 - (p - 0.35) / 0.65;
+      const y = 4.4 - 2.55 * stroke * stroke;
+      ram.position.y = y;
+      rod.scale.y = 5.0 - y;
+      rod.position.y = (y + 4.9) / 2 + 0.2;
+      steam.forEach((puff) => {
+        const q = (t * 0.3 + puff.userData.phase) % 1;
+        puff.position.set(-1.9 + Math.sin(q * 6 + puff.userData.phase * 9) * 0.25, 5.9 + q * 3, -0.5 - q * 0.6);
+        puff.scale.setScalar(0.7 + q * 2);
+        puff.material.opacity = running ? 0.32 * (1 - q) : 0;
+      });
+    };
+  } else if (kind === "cnc") {
+    // CNC mill: an open cabinet with a glass front, a moving spindle and chips.
+    g.add(box(4.8, 0.3, 3.2, paint, 0, 0.75, -0.6), box(4.8, 0.35, 3.2, paint, 0, 4.25, -0.6));
+    g.add(box(0.3, 3.4, 3.2, paint, -2.25, 2.5, -0.6), box(0.3, 3.4, 3.2, paint, 2.25, 2.5, -0.6), box(4.8, 3.4, 0.2, darkMetal, 0, 2.5, -2.1));
+    const pane = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 3.2), glass);
+    pane.position.set(0, 2.5, 1.0);
+    g.add(pane, box(4.2, 0.1, 0.1, hazard, 0, 4.0, 1.02));
+    const lamp = box(3.8, 0.06, 0.2, new THREE.MeshBasicMaterial({ color: 0xcfe8ff }), 0, 4.0, -0.6);
+    g.add(lamp, box(3.4, 0.4, 2.0, darkMetal, 0, 1.1, -0.6));
+    const part = box(1.4, 0.5, 0.9, metal, 0, 1.55, -0.4);
+    g.add(part);
+    const head = new THREE.Group();
+    head.position.set(0, 3.2, -0.4);
+    head.add(box(0.9, 1.0, 0.9, darkMetal, 0, 0.3, 0));
+    const spindle = cyl(0.12, 0.08, 0.9, metal, 0, -0.55, 0, 10);
+    head.add(spindle);
+    g.add(head, box(4.0, 0.25, 0.3, metal, 0, 3.75, -0.4));
+    const magazine = cyl(0.8, 0.8, 0.3, darkMetal, 2.6, 3.4, -0.8, 18);
+    magazine.rotation.z = Math.PI / 2;
+    g.add(magazine);
+    const chips = makeSparks(g, "190,230,255", 10, 0.22);
+    tick = (dt, t, speed, running) => {
+      const phase = t * (0.5 + speed * 0.4);
+      head.position.x = running ? Math.sin(phase) * 0.6 : head.position.x * 0.95;
+      head.position.z = -0.4 + (running ? Math.sin(phase * 1.7) * 0.25 : 0);
+      spindle.rotation.y += running ? dt * 40 : 0;
+      magazine.rotation.x += running ? dt * 0.4 : 0;
+      lamp.material.color.set(running ? 0xcfe8ff : 0x4a5568);
+      tmpV.set(head.position.x, 2.05, head.position.z);
+      chips.update(dt, tmpV, running, 2.2);
+    };
+  } else {
+    // Packing line: bottles ride a belt under a filling head, boxes stack at the end.
+    for (const x of [-2.4, 2.4]) for (const z of [-0.3, 0.9]) g.add(box(0.15, 0.6, 0.15, metal, x, 0.95, z));
+    g.add(box(5.6, 0.28, 1.4, rubber, 0, 1.35, 0.3), box(5.7, 0.12, 1.5, paint, 0, 1.2, 0.3));
+    for (const x of [-0.6, 0.6]) g.add(box(0.25, 2.8, 0.25, paint, x, 2.6, -0.5), box(0.25, 2.8, 0.25, paint, x, 2.6, 1.1));
+    g.add(box(1.6, 0.35, 1.9, paint, 0, 4.1, 0.3));
+    const nozzle = new THREE.Group();
+    nozzle.position.set(0, 3.5, 0.3);
+    nozzle.add(box(0.9, 0.45, 0.7, darkMetal), cyl(0.08, 0.05, 0.5, metal, 0, -0.45, 0, 8));
+    g.add(nozzle, cyl(0.7, 0.7, 2.6, metal, -2.2, 2.7, -1.5, 18), cyl(0.72, 0.72, 0.15, paint, -2.2, 4.05, -1.5, 18));
+    const bottleMat = new THREE.MeshStandardMaterial({ color: 0x8fd3ff, roughness: 0.15, metalness: 0.1, transparent: true, opacity: 0.85 });
+    for (let i = 0; i < 6; i += 1) {
+      const bottle = cyl(0.17, 0.17, 0.55, bottleMat, -2.6 + i * 1.0, 1.77, 0.3, 10);
+      bottle.add(cyl(0.08, 0.08, 0.18, paint, 0, 0.36, 0, 8));
+      crates.push(bottle);
+      g.add(bottle);
+    }
+    const cartonMat = new THREE.MeshStandardMaterial({ color: 0xc98a3d, roughness: 0.7 });
+    for (const [x, y, z] of [[2.4, 0.95, -1.6], [1.6, 0.95, -1.6], [2.0, 1.55, -1.6]]) g.add(box(0.75, 0.6, 0.75, cartonMat, x, y, z));
+    tick = (dt, t, speed, running) => {
+      nozzle.position.y = 3.5 - (running ? Math.max(0, Math.sin(t * (2 + speed * 1.5))) * 0.35 : 0);
+    };
+  }
+
+  // Warning ring when stopped, and a halo when pointed at.
+  const ring = new THREE.Mesh(new THREE.RingGeometry(4.2, 4.6, 48), new THREE.MeshBasicMaterial({ color: 0xff5a5f, transparent: true, opacity: 0, side: THREE.DoubleSide }));
   ring.rotation.x = -Math.PI / 2;
   ring.position.y = 0.05;
-
-  // Selection halo under the machine.
-  const halo = new THREE.Mesh(
-    new THREE.RingGeometry(3.6, 4.0, 48),
-    new THREE.MeshBasicMaterial({ color: 0xffb547, transparent: true, opacity: 0, side: THREE.DoubleSide }),
-  );
+  const halo = new THREE.Mesh(new THREE.RingGeometry(3.6, 4.0, 48), new THREE.MeshBasicMaterial({ color: 0xffb547, transparent: true, opacity: 0, side: THREE.DoubleSide }));
   halo.rotation.x = -Math.PI / 2;
   halo.position.y = 0.06;
+  g.add(ring, halo);
 
-  g.add(base, body, hood, stripe, panel, screen, wheel, stack, beacon, belt, ...crates, ring, halo);
   g.traverse((o) => {
     if (o.isMesh) {
-      o.castShadow = o !== ring && o !== halo;
+      const flat = o === ring || o === halo || o.material === glass;
+      o.castShadow = !flat;
       o.receiveShadow = true;
       if (o !== ring && o !== halo) o.userData.machineId = id;
     }
   });
   island.add(g);
-
-  const smoke = [];
-  for (let i = 0; i < 6; i += 1) {
-    const puff = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture("220,230,245"), transparent: true, opacity: 0, depthWrite: false }));
-    puff.position.set(-1.6, 7, -1.2);
-    puff.userData.phase = i / 6;
-    g.add(puff);
-    smoke.push(puff);
-  }
-
-  return { group: g, accent, beacon, glow, wheel, crates, ring, halo, screen, smoke, status: "idle", speed: 0 };
+  return { group: g, accent, beacon, glow, crates, ring, halo, screen, kind, tick, status: "idle", speed: 0 };
 }
 
 // ---- energy flows: glowing particles from the panels / the grid to the machines
@@ -588,6 +806,10 @@ function animate() {
   scene.fog.color.copy(bottom).multiplyScalar(0.45);
   stars.material.opacity = day ? Math.max(0, 0.6 - elevation * 3) : 0.85;
 
+  const night = !(day && elevation > 0.15);
+  hallLight.intensity = night ? 160 : 0;
+  stripMat.color.set(night ? 0xffe2b0 : 0x3a4658);
+  scene.environmentIntensity = night ? 0.12 : 0.55 * dim;
   for (const lamp of lamps) {
     lamp.light.intensity = day && elevation > 0.15 ? 0 : 90;
     lamp.bulb.material.color.set(day && elevation > 0.15 ? 0x334155 : 0xffd08a);
@@ -616,13 +838,15 @@ function animate() {
   }
 
   for (const [id, obj] of machineObjects) {
-    obj.wheel.rotation.x += obj.speed * dt * 4;
+    const running = obj.status === "running";
+    obj.tick(dt, t, obj.speed, running);
     for (const crate of obj.crates) {
       if (obj.speed > 0) {
-        crate.position.x += obj.speed * dt * 1.4;
-        if (crate.position.x > 3) crate.position.x = -3;
+        crate.position.x += obj.speed * dt * 1.2;
+        const [from, to] = obj.kind === "packer" ? [-2.7, 2.7] : [-2.9, 1.1];
+        if (crate.position.x > to) crate.position.x = from;
       }
-      crate.visible = obj.status === "running" || obj.status === "scheduled";
+      crate.visible = running || obj.status === "scheduled";
     }
     const isDown = obj.status === "down";
     obj.ring.material.opacity = isDown ? 0.45 + 0.4 * Math.sin(t * 5) : 0;
@@ -632,12 +856,6 @@ function animate() {
     const focus = state.hover === id || state.pinned === id;
     obj.halo.material.opacity += ((focus ? 0.8 : 0) - obj.halo.material.opacity) * Math.min(1, dt * 8);
     obj.group.position.y += ((focus ? 0.35 : 0.4) - obj.group.position.y) * Math.min(1, dt * 6);
-    obj.smoke.forEach((puff) => {
-      const p = (t * 0.25 + puff.userData.phase) % 1;
-      puff.position.set(-1.6 + Math.sin(p * 6 + puff.userData.phase * 9) * 0.3, 7.1 + p * 4, -1.2 - p * 0.8);
-      puff.scale.setScalar(0.8 + p * 2.4);
-      puff.material.opacity = obj.status === "running" ? 0.35 * (1 - p) : 0;
-    });
   }
 
   // Glide toward the scroll view, with a slow drift and a little mouse parallax.
