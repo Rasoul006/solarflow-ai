@@ -2,13 +2,14 @@
 //
 // Same functions as the classic dashboard (clock, meters, load split,
 // machines, approvals, finished jobs, time and weather controls), shown as a
-// live 3D factory. Hovering a machine shows the orders scheduled on it.
+// live 3D factory behind a page that scrolls: the camera flies to a new view
+// for each section. Hovering a machine shows the orders scheduled on it.
 // Orders and plans are managed only through the agent; this page never
 // creates, changes, or approves them.
 
 import * as THREE from "three";
-import { OrbitControls } from "./vendor/OrbitControls.js";
 import { SampleFactory, LiveFactory, addHours } from "./data.js";
+import { t, lang, setLang, applyStatic } from "./i18n.js";
 
 // Not wired to the factory yet: the page runs on sample data with the same
 // shapes as the controller. To wire it up, use `new LiveFactory("")`.
@@ -19,16 +20,11 @@ const $ = (id) => document.getElementById(id);
 
 // ---------------------------------------------------------------- wording
 
-const AR_DAYS = ["الأحد", "الإثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
-const AR_MONTHS = ["كانون الثاني", "شباط", "آذار", "نيسان", "أيار", "حزيران", "تموز", "آب", "أيلول",
-  "تشرين الأول", "تشرين الثاني", "كانون الأول"];
-const STATUS = {
-  running: { label: "شغالة", color: "#39e08a" },
-  scheduled: { label: "مجدولة", color: "#5aa7ff" },
-  idle: { label: "فاضية", color: "#7b8ba6" },
-  done: { label: "خلصت شغلها", color: "#7b8ba6" },
-  down: { label: "متوقفة", color: "#ff5a5f" },
+const STATUS_COLOR = {
+  running: "#39e08a", scheduled: "#5aa7ff", idle: "#7b8ba6", done: "#7b8ba6", down: "#ff5a5f",
 };
+const statusLabel = (status) => t(`st_${status}`);
+const statusColor = (status) => STATUS_COLOR[status] || STATUS_COLOR.idle;
 
 function parse(value) {
   return value ? new Date(value) : null;
@@ -38,13 +34,13 @@ function clock12(value) {
   const d = parse(value);
   if (!d) return "—";
   const h = d.getHours() % 12 || 12;
-  return `${h}:${String(d.getMinutes()).padStart(2, "0")} ${d.getHours() < 12 ? "ص" : "م"}`;
+  return `${h}:${String(d.getMinutes()).padStart(2, "0")} ${d.getHours() < 12 ? t("am") : t("pm")}`;
 }
 
 function dayLabel(value) {
   const d = parse(value);
   if (!d) return "—";
-  return `${AR_DAYS[d.getDay()]} ${d.getDate()} ${AR_MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+  return `${t("days")[d.getDay()]} ${d.getDate()} ${t("months")[d.getMonth()]} ${d.getFullYear()}`;
 }
 
 function when(value) {
@@ -93,15 +89,43 @@ scene.fog = new THREE.Fog(0x0a1426, 60, 140);
 
 const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 400);
 camera.position.set(-46, 40, 58);
-const controls = new OrbitControls(camera, canvas);
-controls.target.set(2, -3, 0);
-controls.enableDamping = true;
-controls.dampingFactor = 0.08;
-controls.minDistance = 22;
-controls.maxDistance = 95;
-controls.maxPolarAngle = Math.PI * 0.47;
-controls.autoRotate = true;
-controls.autoRotateSpeed = 0.25;
+// One camera view per page section; scrolling blends between them.
+const SHOTS = {
+  hero: { pos: [-46, 40, 58], target: [2, -3, 0] },
+  energy: { pos: [22, 17, 2], target: [-4, 0, -13] },
+  machines: { pos: [-20, 11, 27], target: [5, 2, 5] },
+  controls: { pos: [-6, 66, 24], target: [0, 0, 0] },
+  activity: { pos: [44, 24, -34], target: [0, 0, 3] },
+};
+const camTarget = new THREE.Vector3(2, -3, 0);
+const camLook = camTarget.clone();
+const camGoal = camera.position.clone();
+const goalLook = camTarget.clone();
+const mouse = { x: 0, y: 0 };
+const smooth = (x) => x * x * (3 - 2 * x);
+
+function scrollGoal() {
+  const sections = [...document.querySelectorAll("section[data-shot]")];
+  const mid = window.scrollY + window.innerHeight * 0.5;
+  let index = 0;
+  for (let i = 0; i < sections.length; i += 1) {
+    if (sections[i].offsetTop + sections[i].offsetHeight * 0.5 <= mid) index = i;
+  }
+  const a = sections[index];
+  const b = sections[Math.min(index + 1, sections.length - 1)];
+  const aMid = a.offsetTop + a.offsetHeight * 0.5;
+  const bMid = b.offsetTop + b.offsetHeight * 0.5;
+  const f = b === a ? 0 : smooth(Math.min(1, Math.max(0, (mid - aMid) / (bMid - aMid))));
+  const from = SHOTS[a.dataset.shot];
+  const to = SHOTS[b.dataset.shot];
+  camGoal.fromArray(from.pos).lerp(new THREE.Vector3().fromArray(to.pos), f);
+  goalLook.fromArray(from.target).lerp(new THREE.Vector3().fromArray(to.target), f);
+}
+window.addEventListener("scroll", scrollGoal, { passive: true });
+window.addEventListener("mousemove", (event) => {
+  mouse.x = event.clientX / window.innerWidth - 0.5;
+  mouse.y = event.clientY / window.innerHeight - 0.5;
+});
 
 // Sky dome with a vertical gradient that follows the time of day.
 const skyUniforms = {
@@ -376,7 +400,7 @@ function buildMachine(id, index) {
     if (o.isMesh) {
       o.castShadow = o !== ring && o !== halo;
       o.receiveShadow = true;
-      o.userData.machineId = id;
+      if (o !== ring && o !== halo) o.userData.machineId = id;
     }
   });
   island.add(g);
@@ -481,7 +505,7 @@ function applyToScene() {
     const obj = machineObjects.get(m.id);
     if (!obj) continue;
     obj.status = m.status;
-    const color = new THREE.Color(STATUS[m.status]?.color || STATUS.idle.color);
+    const color = new THREE.Color(statusColor(m.status));
     obj.accent.color.copy(color);
     obj.accent.emissive.copy(color);
     obj.beacon.material.color.copy(color);
@@ -577,7 +601,12 @@ function animate() {
     });
   }
 
-  controls.update();
+  // Glide toward the scroll view, with a slow drift and a little mouse parallax.
+  const k = Math.min(1, dt * 2.6);
+  const drift = new THREE.Vector3(Math.sin(t * 0.12) * 2.5 + mouse.x * 4, -mouse.y * 2, Math.cos(t * 0.1) * 2);
+  camera.position.lerp(camGoal.clone().add(drift), k);
+  camLook.lerp(goalLook, k);
+  camera.lookAt(camLook);
   renderer.render(scene, camera);
   placeTags();
   placeCard();
@@ -602,31 +631,20 @@ const tags = new Map();
 function ensureTag(id) {
   if (tags.has(id)) return tags.get(id);
   const node = el("div", "tag");
-  const pill = el("div", "pill");
   const dot = el("i");
-  const name = el("span", "", id);
-  pill.append(dot, name);
-  const job = el("div", "job");
-  node.append(pill, job);
+  node.append(dot, el("span", "", id));
   tagBox.append(node);
-  const tag = { node, dot, job };
+  const tag = { node, dot };
   tags.set(id, tag);
   return tag;
 }
 
 function updateTags() {
-  for (const m of state.machines) {
-    const tag = ensureTag(m.id);
-    tag.dot.style.background = STATUS[m.status]?.color || STATUS.idle.color;
-    if (m.status === "down") tag.job.textContent = "متوقفة" + (m.down_reason ? ` · ${m.down_reason}` : "");
-    else if (m.status === "running") tag.job.textContent = `${m.job_name || "—"} · ضل ${m.remaining}`;
-    else if (m.status === "scheduled") tag.job.textContent = `${m.job_name || "—"} · ${clock12(m.start_at)}`;
-    else tag.job.textContent = STATUS[m.status]?.label || "";
-  }
+  for (const m of state.machines) ensureTag(m.id).dot.style.background = statusColor(m.status);
 }
 
 const projected = new THREE.Vector3();
-function screenOf(id, height = 8.2) {
+function screenOf(id, height = 7.6) {
   const obj = machineObjects.get(id);
   if (!obj) return null;
   projected.set(obj.group.position.x, height, obj.group.position.z);
@@ -657,22 +675,21 @@ function renderCard(id) {
   if (!m) return;
   const queue = state.schedule[id] || [];
   card.replaceChildren();
-  const close = el("button", "ghost icon-btn close", "✕");
+  const close = el("button", "close", "✕");
   close.type = "button";
-  close.addEventListener("click", () => { state.pinned = null; refreshCard(); });
-  const title = el("h3");
-  const name = el("span", "", `آلة ${m.id}`);
-  const badge = el("span", "state", STATUS[m.status]?.label || m.status);
-  badge.style.color = STATUS[m.status]?.color;
-  title.append(name, badge);
-  card.append(close, title, el("div", "specs", `${m.power_kw} kW · ${m.units_per_hour} وحدة بالساعة`));
+  close.addEventListener("click", () => { state.pinned = null; refreshCard(); renderMachineList(); });
+  const head = el("div", "head");
+  const badge = el("span", "state", statusLabel(m.status));
+  badge.style.color = statusColor(m.status);
+  head.append(el("b", "", t("machine", { id: m.id })), badge);
+  card.append(close, head, el("div", "specs", t("specs", { kw: m.power_kw, rate: m.units_per_hour })));
 
   if (m.down) {
     const box = el("div", "down");
-    box.append(el("b", "", "⚠️ الآلة متوقفة"));
+    box.append(el("b", "", t("isDown")));
     const parts = [];
     if (m.down_reason) parts.push(m.down_reason);
-    parts.push(m.down_until ? `لحد ${when(m.down_until)}` : "لحد ما تتصلّح");
+    parts.push(m.down_until ? t("until", { when: when(m.down_until) }) : t("untilRepaired"));
     box.append(el("div", "", parts.join(" · ")));
     card.append(box);
   }
@@ -681,7 +698,7 @@ function renderCard(id) {
   if (current) {
     const started = current.start_at <= state.clock;
     const box = el("div", started && !m.down ? "now-job" : "now-job waiting");
-    box.append(el("div", "specs", started ? "شغّالة هلأ على" : "الطلب الجاي"));
+    box.append(el("div", "specs", started ? t("workingOn") : t("nextOrder")));
     box.append(el("b", "", current.order_name || "—"));
     const done = current.units - current.remaining;
     const progress = el("div", "progress");
@@ -689,24 +706,52 @@ function renderCard(id) {
     fill.style.width = `${Math.round((done / current.units) * 100)}%`;
     progress.append(fill);
     const meta = el("div", "meta");
-    meta.append(el("span", "", `${done} من ${current.units} وحدة`), el("span", "", span(current.start_at, current.end_at)));
+    meta.append(el("span", "", t("progress", { done, units: current.units })), el("span", "", span(current.start_at, current.end_at)));
     box.append(progress, meta);
     card.append(box);
   } else if (!m.down) {
-    card.append(el("div", "queue-title", "ما في طلبات مجدولة على هالآلة."));
+    card.append(el("div", "queue-title", t("noQueue")));
   }
 
   const rest = queue.slice(1);
   if (rest.length) {
-    card.append(el("div", "queue-title", `بعدها بالدور (${rest.length})`));
+    card.append(el("div", "queue-title", t("queued", { n: rest.length })));
     const list = el("ol");
     for (const job of rest.slice(0, 5)) {
       const li = el("li");
-      li.append(el("span", "", job.order_name || "—"), el("span", "", `${job.units} وحدة`), el("small", "", span(job.start_at, job.end_at)));
+      li.append(el("span", "", job.order_name || "—"), el("span", "", t("units", { n: job.units })), el("small", "", span(job.start_at, job.end_at)));
       list.append(li);
     }
-    if (rest.length > 5) list.append(el("li", "", `… و${rest.length - 5} كمان`));
+    if (rest.length > 5) list.append(el("li", "", t("more", { n: rest.length - 5 })));
     card.append(list);
+  }
+}
+
+// The machine buttons in the machines section: hover or click shows the same card.
+function renderMachineList() {
+  const box = $("machineList");
+  box.replaceChildren();
+  for (const m of state.machines) {
+    const button = el("button", `mcard${state.pinned === m.id ? " active" : ""}`);
+    button.type = "button";
+    const top = el("div", "top");
+    const st = el("span", "state");
+    const dot = el("i");
+    dot.style.background = statusColor(m.status);
+    st.append(dot, el("span", "", statusLabel(m.status)));
+    top.append(el("span", "", m.id), st);
+    let job = "—";
+    if (m.status === "down") job = m.down_reason || statusLabel("down");
+    else if (m.job_name) job = m.job_name;
+    button.append(top, el("div", "job", job));
+    button.addEventListener("mouseenter", () => { state.hover = m.id; refreshCard(); });
+    button.addEventListener("mouseleave", () => { state.hover = null; refreshCard(); });
+    button.addEventListener("click", () => {
+      state.pinned = state.pinned === m.id ? null : m.id;
+      refreshCard();
+      renderMachineList();
+    });
+    box.append(button);
   }
 }
 
@@ -723,6 +768,15 @@ function refreshCard() {
   card.classList.add("show");
 }
 
+function panelRects() {
+  const out = [];
+  for (const node of document.querySelectorAll("section .glass")) {
+    const r = node.getBoundingClientRect();
+    if (r.bottom > 0 && r.top < window.innerHeight) out.push(r);
+  }
+  return out;
+}
+
 function placeCard() {
   if (!cardFor) return;
   let x;
@@ -736,8 +790,23 @@ function placeCard() {
     x = pointer.x + 22;
     y = pointer.y - 30;
   }
-  x = Math.max(12, Math.min(window.innerWidth - card.offsetWidth - 12, x));
-  y = Math.max(12, Math.min(window.innerHeight - card.offsetHeight - 12, y));
+  const w = card.offsetWidth;
+  const h = card.offsetHeight;
+  const clampX = (v) => Math.max(12, Math.min(window.innerWidth - w - 12, v));
+  x = clampX(x);
+  y = Math.max(96, Math.min(window.innerHeight - h - 12, y));
+  // Never cover the panel of the section on screen: try the other side of the
+  // machine, then the free side of the panel.
+  const hits = (left) => panelRects().some((r) => left < r.right && left + w > r.left && y < r.bottom && y + h > r.top);
+  if (hits(x)) {
+    const anchor = state.pinned ? screenOf(cardFor, 4)?.x ?? pointer.x : pointer.x;
+    const flipped = clampX(anchor - 40 - w);
+    if (!hits(flipped)) x = flipped;
+    else {
+      const r = panelRects()[0];
+      x = r.left > window.innerWidth / 2 ? clampX(r.left - w - 16) : clampX(r.right + 16);
+    }
+  }
   card.style.left = `${x}px`;
   card.style.top = `${y}px`;
 }
@@ -746,6 +815,7 @@ const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
 function machineAt(clientX, clientY) {
   ndc.set((clientX / window.innerWidth) * 2 - 1, -(clientY / window.innerHeight) * 2 + 1);
+  camera.updateMatrixWorld();
   raycaster.setFromCamera(ndc, camera);
   const hits = raycaster.intersectObjects([...machineObjects.values()].map((o) => o.group), true);
   for (const hit of hits) {
@@ -755,26 +825,28 @@ function machineAt(clientX, clientY) {
 }
 
 let downAt = null;
+let sceneReady = false;
 canvas.addEventListener("pointermove", (event) => {
+  if (event.pointerType !== "mouse" || !sceneReady) return;
   pointer.x = event.clientX;
   pointer.y = event.clientY;
   const id = machineAt(event.clientX, event.clientY);
   if (id !== state.hover) {
     state.hover = id;
-    canvas.style.cursor = id ? "pointer" : "grab";
+    canvas.style.cursor = id ? "pointer" : "default";
     refreshCard();
   }
 });
 canvas.addEventListener("pointerleave", () => { state.hover = null; refreshCard(); });
 canvas.addEventListener("pointerdown", (event) => {
   downAt = { x: event.clientX, y: event.clientY };
-  controls.autoRotate = false;
 });
 canvas.addEventListener("pointerup", (event) => {
   if (!downAt || Math.hypot(event.clientX - downAt.x, event.clientY - downAt.y) > 5) return;
   const id = machineAt(event.clientX, event.clientY);
   state.pinned = id && state.pinned !== id ? id : null;
   refreshCard();
+  renderMachineList();
 });
 
 // ---------------------------------------------------------------- data → panels
@@ -803,22 +875,22 @@ function renderList(id, items, formatter, emptyText) {
 }
 
 function renderEvents(events) {
-  setText("eventCount", events.length ? `${events.length} فعّال` : "ما في");
+  setText("eventCount", events.length ? t("activeEvents", { n: events.length }) : t("none"));
   const list = $("eventList");
   list.replaceChildren();
   for (const event of events) {
     const li = el("li");
     const text = el("span", "", `${when(event.start)} ← ${when(event.end)}`);
     const pct = el("span", "pct", `${event.percent}%`);
-    const remove = el("button", "ghost icon-btn", "شيل");
+    const remove = el("button", "ghost icon-btn", t("remove"));
     remove.type = "button";
     remove.addEventListener("click", async () => {
       try {
         await factory.send("DELETE", `/weather/events/${encodeURIComponent(event.id)}`);
         await factory.send("POST", "/solar/sync");
-        setMessage("انشال حدث الطقس.");
+        setMessage(t("msgRemoved"));
       } catch (error) {
-        setMessage(`ما قدرت أشيله: ${error.message}`);
+        setMessage(t("msgRemoveFail", { e: error.message }));
       } finally {
         refresh();
       }
@@ -838,15 +910,11 @@ function renderTimeline() {
   const width = to - from;
   box.style.height = `${state.machines.length * 20 + 18}px`;
   state.machines.forEach((m, row) => {
-    const lane = el("div", "track");
+    const lane = el("div", "lane");
     lane.style.top = `${row * 20 + 4}px`;
-    lane.style.bottom = "auto";
-    lane.style.height = "14px";
-    box.append(lane);
-    const label = el("div", "");
-    Object.assign(label.style, { position: "absolute", top: `${row * 20 + 3}px`, left: "-26px", fontSize: ".66rem", color: "var(--muted)" });
-    label.textContent = m.id;
-    box.append(label);
+    const label = el("div", "lane-label", m.id);
+    label.style.top = `${row * 20 + 3}px`;
+    box.append(lane, label);
     for (const job of state.schedule[m.id] || []) {
       if (job.start_at.slice(0, 10) !== day && job.end_at.slice(0, 10) !== day) continue;
       const start = Math.max(from, job.start_at.slice(0, 10) < day ? from : new Date(job.start_at).getHours());
@@ -870,7 +938,6 @@ function renderTimeline() {
     box.append(now);
   }
   const ticks = el("div", "ticks");
-  ticks.style.bottom = "-14px";
   for (const h of [6, 9, 12, 15, 18]) ticks.append(el("span", "", clock12(`${day}T${String(h).padStart(2, "0")}:00`)));
   box.append(ticks);
 }
@@ -898,7 +965,7 @@ async function refresh() {
 
     setText("clockTime", clock12(clock.clock));
     setText("clockDate", dayLabel(clock.clock));
-    if (clock.start) setText("startValue", `البداية ${when(clock.start)}`);
+    if (clock.start) setText("startValue", t("start", { when: when(clock.start) }));
     const gotoInput = $("gotoInput");
     if (document.activeElement !== gotoInput) {
       gotoInput.min = clock.clock;
@@ -914,17 +981,22 @@ async function refresh() {
     const solar = Number(meter.solar_kw) || 0;
     const grid = Number(meter.grid_kw) || 0;
     setText("load", load.toFixed(0));
+    setText("heroLoad", load.toFixed(0));
+    setText("heroSolar", solar.toFixed(0));
+    setText("heroGrid", grid.toFixed(0));
+    $("heroGridValue").classList.toggle("hot", grid > 0);
+    $("heroGridValue").classList.toggle("clean", grid === 0);
     setText("solar", solar.toFixed(0));
     setText("grid", grid.toFixed(0));
     const running = state.machines.filter((m) => m.status === "running").length;
     const scheduled = state.machines.filter((m) => m.status === "scheduled").length;
-    setText("loadSub", running ? `${running} آلات شغالة` : "ولا آلة شغالة");
+    setText("loadSub", running ? t("running", { n: running }) : t("noneRunning"));
     setText("runningCount", `${running} / ${state.machines.length}`);
     $("gridValue").classList.toggle("hot", grid > 0);
     $("gridValue").classList.toggle("clean", grid === 0);
-    setText("gridSub", grid > 0 ? "عم نسحب من الشبكة" : "ما في سحب من الشبكة");
+    setText("gridSub", grid > 0 ? t("drawingGrid") : t("noGrid"));
     const active = state.events.filter((e) => e.start <= clock.clock && clock.clock < e.end);
-    setText("solarSub", active.length ? `حسب التوقعات × ${active[active.length - 1].percent}% (تحديث طقس)` : "حسب التوقعات");
+    setText("solarSub", active.length ? t("forecastEvent", { p: active[active.length - 1].percent }) : t("forecast"));
 
     const solarUsed = Math.min(load, solar);
     const gridUsed = Math.max(0, load - solarUsed);
@@ -932,18 +1004,17 @@ async function refresh() {
     const bar = $("bar");
     bar.children[0].style.width = `${(solarUsed / scale) * 100}%`;
     bar.children[1].style.width = `${(gridUsed / scale) * 100}%`;
-    setText("splitText", "");
 
     setText("approvalCount", approvals.approvals.length);
     renderList("approvals", approvals.approvals.slice(-3).reverse(),
-      (a) => ["✅ خطة موافق عليها", when(a.approved_at)], "ما في موافقات لسا.");
+      (a) => [t("approvedPlan"), when(a.approved_at)], t("noApprovals"));
     renderList("history", history.history.slice(-4).reverse(),
-      (h) => [`${h.order_name || "طلب"} · ${h.machine_id}`, when(h.finished_at)], "ما خلص شغل لسا.");
+      (h) => [`${h.order_name || t("order")} · ${h.machine_id}`, when(h.finished_at)], t("noFinished"));
 
     const dot = $("statusDot");
-    if (running) { dot.className = "dot running"; setText("statusText", "المصنع شغّال"); }
-    else if (scheduled) { dot.className = "dot scheduled"; setText("statusText", "في شغل مجدول"); }
-    else { dot.className = "dot"; setText("statusText", "المصنع هادي"); }
+    if (running) { dot.className = "dot running"; setText("statusText", t("factoryRunning")); }
+    else if (scheduled) { dot.className = "dot scheduled"; setText("statusText", t("factoryScheduled")); }
+    else { dot.className = "dot"; setText("statusText", t("factoryQuiet")); }
 
     renderEvents(state.events);
     const startInput = $("eventStart");
@@ -952,13 +1023,14 @@ async function refresh() {
     if (!endInput.value && document.activeElement !== endInput) endInput.value = addHours(clock.clock, 48);
 
     updateTags();
+    renderMachineList();
     renderTimeline();
     applyToScene();
     if (cardFor) renderCard(cardFor);
     $("offline").classList.remove("show");
   } catch (error) {
     $("statusDot").className = "dot offline";
-    setText("statusText", "ما في اتصال");
+    setText("statusText", t("offlineShort"));
     $("offline").classList.add("show");
     setControlsEnabled(false);
     console.error(error);
@@ -978,13 +1050,13 @@ async function tick(hours, message) {
     await factory.send("POST", "/solar/sync");
     setMessage(message);
   } catch (error) {
-    setMessage("ما قدرت أقدّم الوقت.");
+    setMessage(t("msgTickFail"));
   } finally {
     refresh();
   }
 }
 
-$("nextHour").addEventListener("click", () => tick(1, "تقدّم الوقت ساعة."));
+$("nextHour").addEventListener("click", () => tick(1, t("msgHour")));
 
 const timeSlider = $("timeSlider");
 timeSlider.addEventListener("pointerdown", () => { timeDragging = true; });
@@ -998,11 +1070,11 @@ timeSlider.addEventListener("change", async () => {
   const delta = Number(timeSlider.value) - new Date(state.clock).getHours();
   timeDragging = false;
   if (delta <= 0) {
-    setMessage("الوقت ما بيرجع لورا. استعمل إعادة الضبط.");
+    setMessage(t("msgBackward"));
     refresh();
     return;
   }
-  await tick(delta, `تقدّم الوقت ${delta} ساعة.`);
+  await tick(delta, t("msgHours", { n: delta }));
 });
 timeSlider.addEventListener("blur", () => { timeDragging = false; });
 
@@ -1011,10 +1083,10 @@ $("gotoBtn").addEventListener("click", async () => {
   if (!target || !state.clock) return;
   const delta = Math.round((new Date(target) - new Date(state.clock)) / 3600000);
   if (delta <= 0) {
-    setMessage("اختار وقت بعد الوقت الحالي، أو استعمل إعادة الضبط.");
+    setMessage(t("msgLater"));
     return;
   }
-  await tick(delta, `تقدّم الوقت ${delta} ساعة.`);
+  await tick(delta, t("msgHours", { n: delta }));
 });
 
 $("eventPercent").addEventListener("input", () => setText("percentBadge", `${$("eventPercent").value}%`));
@@ -1024,15 +1096,15 @@ $("eventApply").addEventListener("click", async () => {
   const end = $("eventEnd").value;
   const percent = Number($("eventPercent").value);
   if (!start || !end || end <= start) {
-    setMessage("اختار بداية ونهاية بعدها لحدث الطقس.");
+    setMessage(t("msgEventRange"));
     return;
   }
   try {
     const result = await factory.send("POST", "/weather/events", { start, end, percent });
     await factory.send("POST", "/solar/sync");
-    setMessage(`الشمس ${percent}% من التوقعات من ${when(result.event.start)} لحد ${when(result.event.end)}.`);
+    setMessage(t("msgEvent", { p: percent, from: when(result.event.start), to: when(result.event.end) }));
   } catch (error) {
-    setMessage(`ما قدرت أضيف الحدث: ${error.message}`);
+    setMessage(t("msgEventFail", { e: error.message }));
   } finally {
     refresh();
   }
@@ -1042,9 +1114,9 @@ $("eventClear").addEventListener("click", async () => {
   try {
     await factory.send("DELETE", "/weather/events");
     await factory.send("POST", "/solar/sync");
-    setMessage("انمسحت أحداث الطقس؛ الشمس رجعت حسب التوقعات.");
+    setMessage(t("msgCleared"));
   } catch (error) {
-    setMessage(`ما قدرت أمسحها: ${error.message}`);
+    setMessage(t("msgClearFail", { e: error.message }));
   } finally {
     refresh();
   }
@@ -1054,18 +1126,33 @@ $("resetBtn").addEventListener("click", async () => {
   try {
     const result = await factory.send("POST", "/reset", {});
     await factory.send("POST", "/solar/sync");
-    setMessage(`رجع المصنع لـ ${when(result.clock)}.`);
+    setMessage(t("msgReset", { when: when(result.clock) }));
   } catch (error) {
-    setMessage("ما قدرت أعمل إعادة ضبط.");
+    setMessage(t("msgResetFail"));
   } finally {
     refresh();
   }
 });
 
-// Test hooks for screenshots: ?hover=M1 pins a machine card, ?at=HH moves the clock.
+// Arabic / English.
+function applyLanguage() {
+  applyStatic();
+  setText("langBtn", t("langButton"));
+  refresh();
+  if (cardFor) renderCard(cardFor);
+}
+$("langBtn").addEventListener("click", () => {
+  setLang(lang === "ar" ? "en" : "ar");
+  applyLanguage();
+});
+
+// Test hooks for screenshots: ?at=HH moves the clock, ?cloud=P adds a weather
+// event, ?hover=M1 pins a machine card, ?section=machines scrolls there.
 const params = new URLSearchParams(location.search);
 
 (async () => {
+  applyStatic();
+  setText("langBtn", t("langButton"));
   await factory.send("POST", "/solar/sync");
   await refresh();
   if (params.get("at")) {
@@ -1076,11 +1163,18 @@ const params = new URLSearchParams(location.search);
     await factory.send("POST", "/weather/events", { start: state.clock, end: addHours(state.clock, 24), percent: Number(params.get("cloud")) });
     await refresh();
   }
+  if (params.get("section")) {
+    document.querySelector(`section[data-shot="${params.get("section")}"]`)?.scrollIntoView({ behavior: "instant" });
+  }
   if (params.get("hover")) {
-    controls.autoRotate = false;
     state.pinned = params.get("hover");
     refreshCard();
+    renderMachineList();
   }
+  scrollGoal();
+  camera.position.copy(camGoal);
+  camLook.copy(goalLook);
+  sceneReady = true;
   requestAnimationFrame(animate);
 })();
 setInterval(refresh, 2000);
