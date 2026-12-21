@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SolarFlow AI · لوحة المصنع</title>
-<meta name="claude:search" content="A 3D dashboard of a small solar-powered factory with four machines, a solar field, and a grid pylon. Scroll down and the camera flies through the factory while energy, machines, controls, and activity panels pass by. A machines view shows sun and grid power streams into each machine with its kW and mix. Hover a machine to see the orders scheduled on it. Arabic and English.">
+<meta name="claude:search" content="A 3D dashboard of a small solar-powered factory with four machines, a solar field, and a grid pylon. Scroll down and the camera flies through the factory while energy, machines, controls, and activity panels pass by. A machines view shows sun and grid power streams into each machine with its kW and mix. Point at a machine in that view to see its orders in a window under the machines. Arabic and English.">
 <style>
   @font-face { font-family: "Tajawal"; src: url("fonts/Tajawal-Regular.ttf") format("truetype"); font-weight: 400; }
   @font-face { font-family: "Tajawal"; src: url("fonts/Tajawal-Bold.ttf") format("truetype"); font-weight: 700; }
@@ -113,7 +113,7 @@
 
   /* Machines */
   .machine-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-  .mcard { padding: 12px; border-radius: 14px; background: rgba(255,255,255,.04); border: 1px solid var(--line); cursor: pointer; text-align: start; color: inherit; font: inherit; min-height: 0; }
+  .mcard { padding: 12px; border-radius: 14px; background: rgba(255,255,255,.04); border: 1px solid var(--line); cursor: default; text-align: start; color: inherit; font: inherit; min-height: 0; }
   .mcard:hover, .mcard.active { border-color: rgba(255,181,71,.6); filter: none; }
   .mcard .top { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 700; }
   .mcard .state { font-size: .78rem; font-weight: 400; display: inline-flex; align-items: center; gap: 6px; }
@@ -166,8 +166,12 @@
   .tag i { width: 8px; height: 8px; border-radius: 50%; }
 
   /* Hover card */
-  .card { position: fixed; z-index: 5; width: min(310px, calc(100vw - 24px)); padding: 14px 16px; pointer-events: none; opacity: 0; transform: translateY(6px); transition: opacity .15s, transform .15s; }
-  .card.show { opacity: 1; transform: none; }
+  .card { position: fixed; z-index: 5; left: 50%; bottom: 16px; width: min(1000px, calc(100vw - 24px)); padding: 14px 18px; pointer-events: none; opacity: 0; transform: translate(-50%, 8px); transition: opacity .15s, transform .15s;
+    display: grid; grid-template-columns: 1fr 1.2fr 1.2fr; gap: 16px; align-items: start; }
+  .card.show { opacity: 1; transform: translate(-50%, 0); }
+  .card .col > :first-child { margin-top: 0; }
+  body.card-open .power-strip { opacity: 0; }
+  .power-strip { transition: opacity .15s; }
   .card.pinned { pointer-events: auto; border-color: rgba(255,181,71,.6); }
   .card .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .card .head b { font-size: 1.05rem; }
@@ -204,7 +208,7 @@
     body.power-view .tag { min-width: 72px; padding: 5px 8px; gap: 4px; }
     .tag .nums { display: none !important; }
     .tag .kw { font-size: .85rem; }
-    .card { left: 8px !important; right: 8px; top: auto !important; bottom: 8px; width: auto; }
+    .card { grid-template-columns: 1fr; gap: 8px; bottom: 8px; max-height: 50vh; overflow: hidden; }
   }
   @media (prefers-reduced-motion: reduce) {
     html { scroll-behavior: auto; }
@@ -284,7 +288,7 @@
     <div class="panel wide glass power-strip">
       <div>
         <p class="kicker" data-t="powerKicker">الآلات والكهربا</p>
-        <h2 data-t="powerTitle">من وين عم تاخد كل آلة كهرباءها</h2>
+        <h2 data-t="powerTitle">قرّب الماوس على أي آلة لتشوف طلباتها</h2>
       </div>
       <div class="power-side">
         <div class="legend">
@@ -299,7 +303,7 @@
   <section class="end" data-shot="machines">
     <div class="panel glass">
       <p class="kicker" data-t="machinesKicker">الآلات</p>
-      <h2 data-t="machinesTitle">مرّر الماوس على أي آلة لتشوف طلباتها</h2>
+      <h2 data-t="machinesTitle">جدول الآلات اليوم</h2>
       <div class="machine-list" id="machineList"></div>
       <div class="legend">
         <span><i style="background:var(--green)"></i> <span data-t="st_running">شغالة</span></span>

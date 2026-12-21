@@ -105,6 +105,8 @@ const goalLook = camTarget.clone();
 const mouse = { x: 0, y: 0 };
 const smooth = (x) => x * x * (3 - 2 * x);
 
+const powerView = () => document.body.classList.contains("power-view");
+
 function scrollGoal() {
   const sections = [...document.querySelectorAll("section[data-shot]")];
   const mid = window.scrollY + window.innerHeight * 0.5;
@@ -125,7 +127,13 @@ function scrollGoal() {
   const aspect = window.innerWidth / window.innerHeight;
   if (aspect < 1.3) camGoal.sub(goalLook).multiplyScalar(Math.min(2.2, (1.3 / aspect) ** 0.8)).add(goalLook);
   const nearest = f < 0.5 ? a : b;
-  document.body.classList.toggle("power-view", nearest.dataset.shot === "power");
+  const inPower = nearest.dataset.shot === "power";
+  if (!inPower && powerView() && (state.hover || state.pinned)) {
+    state.hover = null;
+    state.pinned = null;
+    refreshCard();
+  }
+  document.body.classList.toggle("power-view", inPower);
 }
 window.addEventListener("scroll", scrollGoal, { passive: true });
 window.addEventListener("mousemove", (event) => {
@@ -731,7 +739,7 @@ function placeTags() {
     const p = below ? screenAt(id, 0.4, 4.2) : screenOf(id);
     tag.node.style.transform = below ? "translate(-50%, 0)" : "";
     if (!p) { tag.node.style.opacity = 0; continue; }
-    tag.node.style.opacity = state.hover === id || state.pinned === id ? 0 : 1;
+    tag.node.style.opacity = below || (state.hover !== id && state.pinned !== id) ? 1 : 0;
     tag.node.style.left = `${p.x}px`;
     tag.node.style.top = `${p.y}px`;
   }
@@ -753,7 +761,12 @@ function renderCard(id) {
   const badge = el("span", "state", statusLabel(m.status));
   badge.style.color = statusColor(m.status);
   head.append(el("b", "", t("machine", { id: m.id })), badge);
-  card.append(close, head, el("div", "specs", t("specs", { kw: m.power_kw, rate: m.units_per_hour })));
+  // Three columns: the machine, what it does now, what comes next.
+  const colA = el("div", "col");
+  const colB = el("div", "col");
+  const colC = el("div", "col");
+  card.append(close, colA, colB, colC);
+  colA.append(head, el("div", "specs", t("specs", { kw: m.power_kw, rate: m.units_per_hour })));
 
   if (m.down) {
     const box = el("div", "down");
@@ -762,7 +775,7 @@ function renderCard(id) {
     if (m.down_reason) parts.push(m.down_reason);
     parts.push(m.down_until ? t("until", { when: when(m.down_until) }) : t("untilRepaired"));
     box.append(el("div", "", parts.join(" · ")));
-    card.append(box);
+    colA.append(box);
   }
 
   const current = queue[0];
@@ -779,32 +792,31 @@ function renderCard(id) {
     const meta = el("div", "meta");
     meta.append(el("span", "", t("progress", { done, units: current.units })), el("span", "", span(current.start_at, current.end_at)));
     box.append(progress, meta);
-    card.append(box);
+    colB.append(box);
   } else if (!m.down) {
-    card.append(el("div", "queue-title", t("noQueue")));
+    colB.append(el("div", "queue-title", t("noQueue")));
   }
 
   const rest = queue.slice(1);
   if (rest.length) {
-    card.append(el("div", "queue-title", t("queued", { n: rest.length })));
+    colC.append(el("div", "queue-title", t("queued", { n: rest.length })));
     const list = el("ol");
-    for (const job of rest.slice(0, 5)) {
+    for (const job of rest.slice(0, 2)) {
       const li = el("li");
       li.append(el("span", "", job.order_name || "—"), el("span", "", t("units", { n: job.units })), el("small", "", span(job.start_at, job.end_at)));
       list.append(li);
     }
-    if (rest.length > 5) list.append(el("li", "", t("more", { n: rest.length - 5 })));
-    card.append(list);
+    if (rest.length > 2) list.append(el("li", "", t("more", { n: rest.length - 2 })));
+    colC.append(list);
   }
 }
 
-// The machine buttons in the machines section: hover or click shows the same card.
+// The machine summary in the schedule section (information only).
 function renderMachineList() {
   const box = $("machineList");
   box.replaceChildren();
   for (const m of state.machines) {
-    const button = el("button", `mcard${state.pinned === m.id ? " active" : ""}`);
-    button.type = "button";
+    const button = el("div", "mcard");
     const top = el("div", "top");
     const st = el("span", "state");
     const dot = el("i");
@@ -815,13 +827,6 @@ function renderMachineList() {
     if (m.status === "down") job = m.down_reason || statusLabel("down");
     else if (m.job_name) job = m.job_name;
     button.append(top, el("div", "job", job));
-    button.addEventListener("mouseenter", () => { state.hover = m.id; refreshCard(); });
-    button.addEventListener("mouseleave", () => { state.hover = null; refreshCard(); });
-    button.addEventListener("click", () => {
-      state.pinned = state.pinned === m.id ? null : m.id;
-      refreshCard();
-      renderMachineList();
-    });
     box.append(button);
   }
 }
@@ -829,6 +834,7 @@ function renderMachineList() {
 function refreshCard() {
   const id = state.pinned || state.hover;
   card.classList.toggle("pinned", Boolean(state.pinned));
+  document.body.classList.toggle("card-open", Boolean(id));
   if (!id) {
     card.classList.remove("show");
     cardFor = null;
@@ -839,48 +845,10 @@ function refreshCard() {
   card.classList.add("show");
 }
 
-function panelRects() {
-  const out = [];
-  for (const node of document.querySelectorAll("section .glass")) {
-    const r = node.getBoundingClientRect();
-    if (r.bottom > 0 && r.top < window.innerHeight) out.push(r);
-  }
-  return out;
-}
 
-function placeCard() {
-  if (!cardFor) return;
-  let x;
-  let y;
-  if (state.pinned) {
-    const p = screenOf(cardFor, 4);
-    if (!p) return;
-    x = p.x + 40;
-    y = p.y - card.offsetHeight / 2;
-  } else {
-    x = pointer.x + 22;
-    y = pointer.y - 30;
-  }
-  const w = card.offsetWidth;
-  const h = card.offsetHeight;
-  const clampX = (v) => Math.max(12, Math.min(window.innerWidth - w - 12, v));
-  x = clampX(x);
-  y = Math.max(96, Math.min(window.innerHeight - h - 12, y));
-  // Never cover the panel of the section on screen: try the other side of the
-  // machine, then the free side of the panel.
-  const hits = (left) => panelRects().some((r) => left < r.right && left + w > r.left && y < r.bottom && y + h > r.top);
-  if (hits(x)) {
-    const anchor = state.pinned ? screenOf(cardFor, 4)?.x ?? pointer.x : pointer.x;
-    const flipped = clampX(anchor - 40 - w);
-    if (!hits(flipped)) x = flipped;
-    else {
-      const r = panelRects()[0];
-      x = r.left > window.innerWidth / 2 ? clampX(r.left - w - 16) : clampX(r.right + 16);
-    }
-  }
-  card.style.left = `${x}px`;
-  card.style.top = `${y}px`;
-}
+// The card docks at the bottom of the machines view, under the machines, so it
+// never covers them.
+function placeCard() {}
 
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
@@ -901,7 +869,7 @@ canvas.addEventListener("pointermove", (event) => {
   if (event.pointerType !== "mouse" || !sceneReady) return;
   pointer.x = event.clientX;
   pointer.y = event.clientY;
-  const id = machineAt(event.clientX, event.clientY);
+  const id = powerView() ? machineAt(event.clientX, event.clientY) : null;
   if (id !== state.hover) {
     state.hover = id;
     canvas.style.cursor = id ? "pointer" : "default";
@@ -914,7 +882,7 @@ canvas.addEventListener("pointerdown", (event) => {
 });
 canvas.addEventListener("pointerup", (event) => {
   if (!downAt || Math.hypot(event.clientX - downAt.x, event.clientY - downAt.y) > 5) return;
-  const id = machineAt(event.clientX, event.clientY);
+  const id = powerView() ? machineAt(event.clientX, event.clientY) : null;
   state.pinned = id && state.pinned !== id ? id : null;
   refreshCard();
   renderMachineList();
@@ -1237,12 +1205,11 @@ const params = new URLSearchParams(location.search);
   if (params.get("section")) {
     document.querySelector(`section[data-shot="${params.get("section")}"]`)?.scrollIntoView({ behavior: "instant" });
   }
-  if (params.get("hover")) {
+  scrollGoal();
+  if (params.get("hover") && powerView()) {
     state.pinned = params.get("hover");
     refreshCard();
-    renderMachineList();
   }
-  scrollGoal();
   camera.position.copy(camGoal);
   camLook.copy(goalLook);
   sceneReady = true;
