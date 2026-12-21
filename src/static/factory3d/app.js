@@ -372,6 +372,7 @@ for (let i = 0; i < 16; i += 1) {
   const x = Math.cos(angle) * r;
   const z = Math.sin(angle) * r;
   if (x > 22 && z > 4 && z < 16) continue; // leave room for the pylon
+  if (Math.abs(z - 21.5) < 4) continue; // the road
   const tree = new THREE.Group();
   const t = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.25, 1.4, 6), trunk);
   t.position.y = 0.7;
@@ -649,6 +650,150 @@ function buildMachine(id, index) {
   return { group: g, accent, beacon, glow, crates, ring, halo, screen, kind, tick, status: "idle", speed: 0 };
 }
 
+
+// ---- around the factory: a road with traffic, a parking lot, workers walking,
+// and a few low buildings. Kept light: no shadows from the small moving parts.
+const asphalt = new THREE.MeshStandardMaterial({ color: 0x1a2230, roughness: 0.95 });
+const curbMat = new THREE.MeshStandardMaterial({ color: 0x5d6a7e, roughness: 0.8 });
+const lineMat = new THREE.MeshBasicMaterial({ color: 0xe9eef5 });
+const ROAD_Z = 21.5;
+const road = new THREE.Mesh(new THREE.BoxGeometry(56, 0.08, 4.6), asphalt);
+road.position.set(0, 0.1, ROAD_Z);
+road.receiveShadow = true;
+island.add(road);
+for (const z of [ROAD_Z - 2.55, ROAD_Z + 2.55]) {
+  const curb = new THREE.Mesh(new THREE.BoxGeometry(56, 0.16, 0.5), curbMat);
+  curb.position.set(0, 0.12, z);
+  island.add(curb);
+}
+for (let x = -26; x < 27; x += 3) {
+  const dash = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.02, 0.14), lineMat);
+  dash.position.set(x, 0.15, ROAD_Z);
+  island.add(dash);
+}
+// Driveway from the road to the hall, and a parking lot beside it.
+const drive = new THREE.Mesh(new THREE.BoxGeometry(5, 0.07, 5.2), asphalt);
+drive.position.set(0, 0.09, 16.6);
+island.add(drive);
+const lot = new THREE.Mesh(new THREE.BoxGeometry(14, 0.07, 4.2), asphalt);
+lot.position.set(-15, 0.09, 16.6);
+island.add(lot);
+for (let i = 0; i <= 5; i += 1) {
+  const bay = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.02, 3.4), lineMat);
+  bay.position.set(-21.5 + i * 2.6, 0.14, 16.6);
+  island.add(bay);
+}
+
+const CAR_COLORS = [0xe8eef5, 0xd64545, 0x2f6fd6, 0xf2c14e, 0x2a2f38, 0x3aa58f, 0x9aa7b8];
+const tyre = new THREE.MeshStandardMaterial({ color: 0x0c0f14, roughness: 0.9 });
+const carGlass = new THREE.MeshStandardMaterial({ color: 0x1c2a3d, roughness: 0.1, metalness: 0.6 });
+const headMat = new THREE.MeshBasicMaterial({ color: 0xfff2c4 });
+const tailMat = new THREE.MeshBasicMaterial({ color: 0xff4040 });
+function makeCar(color, truck = false) {
+  const car = new THREE.Group();
+  const paintMat = new THREE.MeshStandardMaterial({ color, roughness: 0.35, metalness: 0.5 });
+  const len = truck ? 4.6 : 3.2;
+  car.add(box(len, 0.6, 1.5, paintMat, 0, 0.55, 0));
+  if (truck) {
+    car.add(box(1.2, 0.9, 1.5, paintMat, len / 2 - 0.6, 1.25, 0));
+    car.add(box(len - 1.4, 1.5, 1.6, new THREE.MeshStandardMaterial({ color: 0xdfe4ea, roughness: 0.6 }), -0.7, 1.55, 0));
+  } else {
+    car.add(box(1.7, 0.55, 1.3, carGlass, -0.1, 1.1, 0));
+  }
+  for (const x of [len / 2 - 0.6, -len / 2 + 0.6]) for (const z of [-0.72, 0.72]) {
+    const w = cyl(0.3, 0.3, 0.22, tyre, x, 0.3, z, 10);
+    w.rotation.x = Math.PI / 2;
+    car.add(w);
+  }
+  car.add(box(0.05, 0.16, 1.1, headMat, len / 2 + 0.01, 0.6, 0), box(0.05, 0.14, 1.1, tailMat, -len / 2 - 0.01, 0.6, 0));
+  return car;
+}
+const traffic = [];
+for (let i = 0; i < 6; i += 1) {
+  const dir = i % 2 === 0 ? 1 : -1;
+  const car = makeCar(CAR_COLORS[i % CAR_COLORS.length], i === 3);
+  car.position.set(-26 + i * 9, 0.14, ROAD_Z + (dir > 0 ? 1.1 : -1.1));
+  car.rotation.y = dir > 0 ? 0 : Math.PI;
+  car.userData.dir = dir;
+  car.userData.speed = 3.2 + (i % 3) * 0.9;
+  island.add(car);
+  traffic.push(car);
+}
+for (let i = 0; i < 4; i += 1) {
+  const car = makeCar(CAR_COLORS[(i + 2) % CAR_COLORS.length]);
+  car.rotation.y = Math.PI / 2;
+  car.position.set(-20.2 + i * 2.6 + (i > 1 ? 2.6 : 0), 0.13, 16.6);
+  island.add(car);
+}
+
+// Workers in hard hats walking between the parking lot and the hall.
+const workers = [];
+const skin = new THREE.MeshStandardMaterial({ color: 0xc89b7b, roughness: 0.8 });
+const vest = new THREE.MeshStandardMaterial({ color: 0xff8a1f, roughness: 0.7, emissive: 0x331400 });
+const trousers = new THREE.MeshStandardMaterial({ color: 0x27354a, roughness: 0.8 });
+const helmet = new THREE.MeshStandardMaterial({ color: 0xffd23f, roughness: 0.4 });
+const PATHS = [
+  [[-18, 15.2], [-2, 15.2]], [[2, 15.2], [18, 15.2]], [[-22, 18.9], [-8, 18.9]],
+  [[22.5, 2], [22.5, 13]], [[-22.5, 13], [-22.5, 1]], [[6, 18.9], [20, 18.9]],
+];
+PATHS.forEach((path, i) => {
+  const p = new THREE.Group();
+  const legL = box(0.18, 0.7, 0.18, trousers, -0.11, 0.35, 0);
+  const legR = box(0.18, 0.7, 0.18, trousers, 0.11, 0.35, 0);
+  p.add(legL, legR, box(0.5, 0.65, 0.3, vest, 0, 1.02, 0), cyl(0.17, 0.17, 0.3, skin, 0, 1.5, 0, 10));
+  const hat = new THREE.Mesh(new THREE.SphereGeometry(0.21, 10, 6, 0, Math.PI * 2, 0, Math.PI / 2), helmet);
+  hat.position.y = 1.63;
+  p.add(hat);
+  p.scale.setScalar(1.15);
+  p.userData = { path, t: i / PATHS.length, speed: 0.05 + (i % 3) * 0.015, legL, legR };
+  island.add(p);
+  workers.push(p);
+});
+
+// A few low buildings at the edge of the site: a warehouse, an office and a store.
+function lowBuilding(w, h, d, x, z, color, roof) {
+  const b = new THREE.Group();
+  const wall = box(w, h, d, new THREE.MeshStandardMaterial({ color, roughness: 0.8 }), 0, h / 2, 0);
+  wall.castShadow = true;
+  wall.receiveShadow = true;
+  b.add(wall, box(w + 0.3, 0.25, d + 0.3, new THREE.MeshStandardMaterial({ color: roof, roughness: 0.6 }), 0, h + 0.12, 0));
+  const winMat = new THREE.MeshBasicMaterial({ color: 0x29405f });
+  for (let i = 0; i < Math.floor(w / 1.8); i += 1) {
+    const win = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.7), winMat);
+    win.position.set(-w / 2 + 1.1 + i * 1.8, h * 0.6, d / 2 + 0.01);
+    b.add(win);
+    windowMats.add(winMat);
+  }
+  b.position.set(x, 0.1, z);
+  island.add(b);
+}
+const windowMats = new Set();
+lowBuilding(7, 3.6, 5, -27, 4, 0x8d97a6, 0x55606f);
+lowBuilding(5, 2.6, 4, 26.5, -3, 0xd8d2c4, 0x7a6f5c);
+lowBuilding(4, 2.2, 3.5, 25.5, 2.4, 0xa8b3c2, 0x4f5a6a);
+
+function animateTown(dt, night) {
+  for (const car of traffic) {
+    car.position.x += car.userData.dir * car.userData.speed * dt;
+    if (car.position.x > 27) car.position.x = -27;
+    if (car.position.x < -27) car.position.x = 27;
+    car.visible = Math.abs(car.position.x) < 26.5;
+  }
+  for (const p of workers) {
+    const d = p.userData;
+    d.t = (d.t + d.speed * dt) % 2;
+    const f = d.t < 1 ? d.t : 2 - d.t;
+    const [[x1, z1], [x2, z2]] = d.path;
+    p.position.set(x1 + (x2 - x1) * f, 0.15, z1 + (z2 - z1) * f);
+    p.rotation.y = Math.atan2((x2 - x1) * (d.t < 1 ? 1 : -1), (z2 - z1) * (d.t < 1 ? 1 : -1));
+    const swing = Math.sin(d.t * 60) * 0.5;
+    d.legL.rotation.x = swing;
+    d.legR.rotation.x = -swing;
+  }
+  headMat.color.set(night ? 0xfff2c4 : 0xb9b39a);
+  for (const m of windowMats) m.color.set(night ? 0xffd28a : 0x29405f);
+}
+
 // ---- energy flows: glowing particles from the panels / the grid to the machines
 function flowCurve(from, to, lift) {
   const mid = from.clone().lerp(to, 0.5);
@@ -810,6 +955,7 @@ function animate() {
   hallLight.intensity = night ? 160 : 0;
   stripMat.color.set(night ? 0xffe2b0 : 0x3a4658);
   scene.environmentIntensity = night ? 0.12 : 0.55 * dim;
+  animateTown(dt, night);
   for (const lamp of lamps) {
     lamp.light.intensity = day && elevation > 0.15 ? 0 : 90;
     lamp.bulb.material.color.set(day && elevation > 0.15 ? 0x334155 : 0xffd08a);
