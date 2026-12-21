@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SolarFlow AI · لوحة المصنع</title>
+<meta name="claude:search" content="A 3D dashboard of a small solar-powered factory with four machines, a solar field, and a grid pylon. Hover a machine to see the orders scheduled on it, advance the clock, and add weather events that dim the sun. Arabic, dark glass panels over a low-poly island.">
+<style>
+  @font-face { font-family: "Tajawal"; src: url("fonts/Tajawal-Regular.ttf") format("truetype"); font-weight: 400; }
+  @font-face { font-family: "Tajawal"; src: url("fonts/Tajawal-Bold.ttf") format("truetype"); font-weight: 700; }
+  :root {
+    --ink: #eaf1fb;
+    --muted: #93a6c4;
+    --glass: rgba(10, 18, 34, .62);
+    --glass-strong: rgba(9, 16, 30, .82);
+    --line: rgba(148, 178, 222, .18);
+    --amber: #ffb547;
+    --sun: #ffd36b;
+    --green: #39e08a;
+    --blue: #5aa7ff;
+    --red: #ff5a5f;
+    --grey: #7b8ba6;
+    --radius: 18px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #050a14; color: var(--ink);
+    font-family: "Tajawal", system-ui, sans-serif; }
+  #scene { position: fixed; inset: 0; display: block; }
+  .hud { position: fixed; inset: 0; pointer-events: none; display: grid;
+    grid-template-columns: 330px 1fr 340px; grid-template-rows: auto 1fr auto; gap: 16px; padding: 18px; }
+  .hud > * { pointer-events: auto; }
+  .glass { background: var(--glass); border: 1px solid var(--line); border-radius: var(--radius);
+    backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%);
+    box-shadow: 0 18px 50px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.05); }
+
+  /* Top bar */
+  .top { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 20px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center;
+    background: radial-gradient(circle at 35% 30%, #fff3c4, var(--amber) 45%, #c2560c 100%);
+    box-shadow: 0 0 24px rgba(255,181,71,.55); font-size: 20px; }
+  .brand h1 { margin: 0; font-size: 1.25rem; letter-spacing: .3px; direction: ltr; }
+  .brand p { margin: 2px 0 0; color: var(--muted); font-size: .86rem; }
+  .clock { text-align: center; }
+  .clock .time { font-size: 2rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1; }
+  .clock .date { color: var(--muted); font-size: .9rem; margin-top: 4px; }
+  .status { display: inline-flex; align-items: center; gap: 10px; padding: 8px 14px; border-radius: 999px;
+    background: rgba(255,255,255,.05); border: 1px solid var(--line); font-weight: 700; font-size: .9rem; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--grey); box-shadow: 0 0 0 4px rgba(123,139,166,.18); }
+  .dot.running { background: var(--green); box-shadow: 0 0 0 4px rgba(57,224,138,.2), 0 0 14px var(--green); }
+  .dot.scheduled { background: var(--blue); box-shadow: 0 0 0 4px rgba(90,167,255,.2); }
+  .dot.offline { background: var(--red); box-shadow: 0 0 0 4px rgba(255,90,95,.2); }
+
+  /* Energy (right in RTL) */
+  .energy { grid-column: 1; grid-row: 2; align-self: start; padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+  .section-title { color: var(--muted); font-size: .8rem; letter-spacing: .04em; margin: 0 0 2px; }
+  .meter { display: grid; grid-template-columns: 42px 1fr auto; align-items: center; gap: 12px; }
+  .meter .icon { width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; font-size: 20px; background: rgba(255,255,255,.05); }
+  .meter .name { font-size: .92rem; color: var(--muted); }
+  .meter .sub { font-size: .76rem; color: var(--muted); margin-top: 2px; }
+  .meter .value { font-size: 1.7rem; font-weight: 700; font-variant-numeric: tabular-nums; direction: ltr; }
+  .meter .value small { font-size: .8rem; color: var(--muted); font-weight: 400; margin-inline-start: 4px; }
+  .meter.solar .icon { background: rgba(255,211,107,.12); }
+  .meter.solar .value { color: var(--sun); }
+  .meter.grid .value.hot { color: var(--red); }
+  .meter.grid .value.clean { color: var(--green); }
+  .split { margin-top: 2px; }
+  .split .labels { display: flex; justify-content: space-between; font-size: .78rem; color: var(--muted); margin-bottom: 6px; }
+  .bar { display: flex; height: 12px; border-radius: 999px; overflow: hidden; background: rgba(255,255,255,.06); }
+  .bar .s { background: linear-gradient(90deg, #f59e0b, var(--sun)); transition: width .6s ease; }
+  .bar .g { background: linear-gradient(90deg, #e11d48, var(--red)); transition: width .6s ease; }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip { flex: 1; min-width: 120px; padding: 10px 12px; border-radius: 12px; background: rgba(255,255,255,.04); border: 1px solid var(--line); }
+  .chip b { display: block; font-size: 1.3rem; font-variant-numeric: tabular-nums; }
+  .chip span { font-size: .76rem; color: var(--muted); }
+
+  /* Machines legend */
+  .legend { display: flex; flex-wrap: wrap; gap: 10px 14px; font-size: .78rem; color: var(--muted); }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-inline-end: 6px; vertical-align: 0; }
+
+  /* Controls (left in RTL) */
+  .controls { grid-column: 3; grid-row: 2; align-self: start; padding: 18px; display: flex; flex-direction: column; gap: 14px; max-height: 100%; overflow: auto; }
+  .controls header { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+  .controls header .row button { flex: 1; }
+  .controls h2 { margin: 0; font-size: 1rem; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  button { font: inherit; font-weight: 700; font-size: .86rem; color: #1a1205; background: linear-gradient(180deg, #ffd27a, var(--amber));
+    border: 0; border-radius: 10px; padding: 9px 14px; cursor: pointer; box-shadow: 0 6px 16px rgba(255,181,71,.25); }
+  button:hover { filter: brightness(1.07); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost { background: rgba(255,255,255,.06); color: var(--ink); border: 1px solid var(--line); box-shadow: none; }
+  button.icon-btn { padding: 6px 10px; }
+  .field { display: flex; flex-direction: column; gap: 6px; font-size: .8rem; color: var(--muted); }
+  .field .top-line { display: flex; justify-content: space-between; }
+  .field .top-line b { color: var(--sun); font-weight: 700; }
+  input { font: inherit; font-size: .85rem; color: var(--ink); background: rgba(3,8,18,.7); border: 1px solid var(--line);
+    border-radius: 10px; padding: 8px 10px; color-scheme: dark; min-width: 0; }
+  input[type="range"] { padding: 0; accent-color: var(--amber); background: transparent; border: 0; width: 100%; cursor: pointer; }
+  .hint { font-size: .74rem; color: var(--muted); line-height: 1.5; }
+  .divider { height: 1px; background: var(--line); margin: 2px 0; }
+  .weather-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+  .weather-grid .wide { grid-column: 1 / -1; }
+  .percent-row { display: flex; align-items: center; gap: 10px; }
+  .percent-row input[type="range"] { flex: 1; }
+  .percent-badge { min-width: 62px; text-align: center; padding: 6px 8px; border-radius: 10px; background: rgba(255,211,107,.12); color: var(--sun); font-weight: 700; direction: ltr; }
+  .events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .events li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; background: rgba(255,255,255,.04); font-size: .8rem; }
+  .events li .pct { color: var(--sun); font-weight: 700; direction: ltr; }
+  .message { min-height: 1.2em; font-size: .8rem; color: var(--amber); }
+
+  /* Bottom activity strip */
+  .activity { grid-column: 1 / -1; grid-row: 3; display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 0; padding: 0; overflow: hidden; }
+  .activity > div { padding: 12px 18px; border-inline-start: 1px solid var(--line); min-height: 0; }
+  .activity > div:first-child { border-inline-start: 0; }
+  .activity ul { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: .84rem; }
+  .activity li { display: flex; justify-content: space-between; gap: 10px; }
+  .activity li span:last-child { color: var(--muted); }
+  .empty { color: var(--muted); font-size: .82rem; }
+  .timeline { position: relative; height: 48px; margin: 8px 0 14px; direction: ltr; padding-left: 0; margin-left: 28px; }
+  .timeline .track { position: absolute; inset: 18px 0 18px 0; border-radius: 999px; background: rgba(255,255,255,.05); }
+  .timeline .seg { position: absolute; top: 14px; height: 20px; border-radius: 6px; background: linear-gradient(180deg, rgba(90,167,255,.85), rgba(90,167,255,.55)); font-size: .66rem; color: #04101f; font-weight: 700; padding: 3px 6px; overflow: hidden; white-space: nowrap; }
+  .timeline .now { position: absolute; top: 4px; bottom: 4px; width: 2px; background: var(--sun); box-shadow: 0 0 10px var(--sun); }
+  .timeline .ticks { position: absolute; inset: auto 0 -2px 0; display: flex; justify-content: space-between; font-size: .64rem; color: var(--muted); direction: ltr; }
+
+  /* Floating labels over the machines */
+  .tag { position: fixed; transform: translate(-50%, -100%); pointer-events: none; text-align: center; white-space: nowrap; transition: opacity .2s; }
+  .tag .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: var(--glass-strong); border: 1px solid var(--line); font-size: .78rem; font-weight: 700; }
+  .tag .pill i { width: 8px; height: 8px; border-radius: 50%; }
+  .tag .job { margin-top: 4px; font-size: .74rem; color: var(--muted); }
+
+  /* Hover card */
+  .card { position: fixed; width: 300px; padding: 14px 16px; pointer-events: none; opacity: 0; transform: translateY(6px); transition: opacity .15s, transform .15s; z-index: 5; }
+  .card.show { opacity: 1; transform: none; }
+  .card.pinned { pointer-events: auto; border-color: rgba(255,181,71,.55); }
+  .card h3 { margin: 0; font-size: 1.05rem; display: flex; justify-content: space-between; align-items: center; }
+  .card .state { font-size: .74rem; padding: 3px 9px; border-radius: 999px; background: rgba(255,255,255,.07); }
+  .card .specs { color: var(--muted); font-size: .76rem; margin-top: 4px; }
+  .card .now-job { margin-top: 10px; padding: 10px; border-radius: 12px; background: rgba(57,224,138,.08); border: 1px solid rgba(57,224,138,.25); }
+  .card .now-job.waiting { background: rgba(90,167,255,.08); border-color: rgba(90,167,255,.25); }
+  .card .now-job b { font-size: .95rem; }
+  .card .progress { height: 6px; border-radius: 999px; background: rgba(255,255,255,.08); margin-top: 8px; overflow: hidden; }
+  .card .progress div { height: 100%; background: linear-gradient(90deg, #16a34a, var(--green)); }
+  .card .meta { font-size: .76rem; color: var(--muted); margin-top: 6px; display: flex; justify-content: space-between; }
+  .card .down { margin-top: 10px; padding: 10px; border-radius: 12px; background: rgba(255,90,95,.1); border: 1px solid rgba(255,90,95,.35); font-size: .82rem; }
+  .card .queue-title { margin: 12px 0 6px; font-size: .78rem; color: var(--muted); }
+  .card ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .card ol li { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; font-size: .82rem; padding: 7px 9px; border-radius: 10px; background: rgba(255,255,255,.04); }
+  .card ol li small { grid-column: 1 / -1; color: var(--muted); font-size: .72rem; }
+  .card .close { position: absolute; top: -12px; left: -12px; display: none; border-radius: 50%; width: 30px; height: 30px; padding: 0; background: var(--glass-strong); }
+  .card.pinned .close { display: inline-block; }
+
+  .offline { position: fixed; top: 92px; left: 50%; transform: translateX(-50%); padding: 10px 16px; border-radius: 12px; background: rgba(255,90,95,.15); border: 1px solid rgba(255,90,95,.45); color: #ffd1d3; display: none; z-index: 6; }
+  .offline.show { display: block; }
+  .help { position: fixed; top: 108px; left: 50%; transform: translateX(-50%); font-size: .76rem; color: var(--muted); pointer-events: none; text-shadow: 0 1px 4px #000; }
+
+  @media (max-width: 1100px) {
+    .hud { grid-template-columns: 1fr; grid-template-rows: auto auto 1fr auto auto; overflow: auto; }
+    .energy, .controls, .activity { grid-column: 1; grid-row: auto; }
+    .activity { grid-template-columns: 1fr; }
+    .help { display: none; }
+  }
+</style>
+<script type="importmap">
+  { "imports": { "three": "./vendor/three.module.min.js" } }
+</script>
+</head>
+<body>
+<canvas id="scene"></canvas>
+
+<div class="hud">
+  <div class="top glass">
+    <div class="brand">
+      <div class="logo">☀️</div>
+      <div>
+        <h1>SolarFlow AI</h1>
+        <p>مصنع إربد · لوحة المصنع</p>
+      </div>
+    </div>
+    <div class="clock">
+      <div class="time" id="clockTime">—</div>
+      <div class="date" id="clockDate">—</div>
+    </div>
+    <div class="status"><span class="dot" id="statusDot"></span><span id="statusText">جاري الاتصال…</span></div>
+  </div>
+
+  <aside class="energy glass">
+    <p class="section-title">الطاقة الآن</p>
+    <div class="meter">
+      <div class="icon">⚙️</div>
+      <div><div class="name">الحمل</div><div class="sub" id="loadSub">ولا آلة شغالة</div></div>
+      <div class="value"><span id="load">0</span><small>kW</small></div>
+    </div>
+    <div class="meter solar">
+      <div class="icon">☀️</div>
+      <div><div class="name">الطاقة الشمسية</div><div class="sub" id="solarSub">حسب التوقعات</div></div>
+      <div class="value"><span id="solar">0</span><small>kW</small></div>
+    </div>
+    <div class="meter grid">
+      <div class="icon">🔌</div>
+      <div><div class="name">الشبكة</div><div class="sub" id="gridSub">ما في سحب من الشبكة</div></div>
+      <div class="value" id="gridValue"><span id="grid">0</span><small>kW</small></div>
+    </div>
+    <div class="split">
+      <div class="labels"><span>توزيع الحمل: الشمس أولاً ثم الشبكة</span><span id="splitText" hidden></span></div>
+      <div class="bar" id="bar"><div class="s" style="width:0%"></div><div class="g" style="width:0%"></div></div>
+    </div>
+    <div class="chips">
+      <div class="chip"><b id="approvalCount">0</b><span id="approvalSub">خطط موافق عليها</span></div>
+      <div class="chip"><b id="runningCount">0 / 4</b><span>آلات شغالة</span></div>
+    </div>
+    <div class="divider"></div>
+    <div class="legend">
+      <span><i style="background:var(--green)"></i>شغالة</span>
+      <span><i style="background:var(--blue)"></i>مجدولة</span>
+      <span><i style="background:var(--grey)"></i>فاضية</span>
+      <span><i style="background:var(--red)"></i>متوقفة</span>
+    </div>
+  </aside>
+
+  <aside class="controls glass">
+    <header>
+      <h2>لوحة التحكم</h2>
+      <div class="row">
+        <button id="nextHour" type="button">الساعة الجاية ⏭</button>
+        <button id="resetBtn" type="button" class="ghost">إعادة ضبط</button>
+      </div>
+    </header>
+    <div class="field">
+      <div class="top-line"><span>وقت اليوم</span><b id="timeValue">—</b></div>
+      <input id="timeSlider" type="range" min="0" max="23" step="1" value="8" aria-label="وقت اليوم">
+      <div class="hint">اسحب لقدّام لتقدّم الوقت. الوقت ما بيرجع لورا؛ استعمل إعادة الضبط.</div>
+    </div>
+    <div class="field">
+      <div class="top-line"><span>روح لتاريخ ووقت</span><b id="startValue">—</b></div>
+      <div class="row">
+        <input id="gotoInput" type="datetime-local" step="3600" style="flex:1" aria-label="التاريخ والوقت">
+        <button id="gotoBtn" type="button">روح</button>
+      </div>
+    </div>
+    <div class="divider"></div>
+    <div class="field">
+      <div class="top-line"><span>حدث طقس (ساعات أو أيام)</span><b id="eventCount">ما في</b></div>
+      <div class="hint">بيغيّر كمية الشمس المتوقعة بين وقتين، مثلاً 30% ليومين غيم أو 150% لسما صافية.</div>
+      <div class="weather-grid">
+        <label class="field">من<input id="eventStart" type="datetime-local" step="3600"></label>
+        <label class="field">لحد<input id="eventEnd" type="datetime-local" step="3600"></label>
+        <div class="field wide">
+          <span>نسبة الشمس من التوقعات</span>
+          <div class="percent-row">
+            <input id="eventPercent" type="range" min="0" max="300" step="5" value="30" aria-label="نسبة الشمس">
+            <span class="percent-badge" id="percentBadge">30%</span>
+          </div>
+        </div>
+      </div>
+      <div class="row">
+        <button id="eventApply" type="button" style="flex:1">طبّق حدث الطقس</button>
+        <button id="eventClear" type="button" class="ghost">امسح الكل</button>
+      </div>
+      <ul class="events" id="eventList"></ul>
+    </div>
+    <div class="message" id="controlMessage" role="status"></div>
+  </aside>
+
+  <div class="activity glass">
+    <div>
+      <p class="section-title">آخر الموافقات</p>
+      <ul id="approvals"></ul>
+    </div>
+    <div>
+      <p class="section-title">شغل خلص</p>
+      <ul id="history"></ul>
+    </div>
+    <div>
+      <p class="section-title">جدول اليوم <span id="timelineMachine"></span></p>
+      <div class="timeline" id="timeline"></div>
+    </div>
+  </div>
+</div>
+
+<div class="help">مرّر الماوس على أي آلة لتشوف طلباتها · اكبس عليها لتثبّت البطاقة · اسحب لتلف المشهد</div>
+<div class="offline" id="offline">ما في اتصال بنظام المصنع.</div>
+<div class="card glass" id="card"></div>
+<div id="tags"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
