@@ -214,6 +214,44 @@
     html { scroll-behavior: auto; }
     .scroll-cue b { animation: none; }
   }
+
+  /* ---- Daily layout: the factory on one side (60%), the text on the other (40%).
+     Arabic: factory left, text right. English: the two swap. */
+  #scene { top: 0; bottom: 0; width: 60vw; height: 100vh; }
+  [dir="rtl"] #scene { left: 0; right: auto; }
+  [dir="ltr"] #scene { right: 0; left: auto; }
+  .page { width: 40vw; margin-inline-end: auto; pointer-events: auto; min-height: 100vh;
+    background: #0b1322; border-inline-end: 1px solid var(--line); }
+  .topbar { max-width: none; width: 40vw; }
+  [dir="rtl"] .topbar { right: 0; left: auto; }
+  [dir="ltr"] .topbar { left: 0; right: auto; }
+  .topbar .glass { flex-wrap: nowrap; gap: 10px; padding: 10px 14px; }
+  .topbar .clock .time { font-size: 1.4rem; }
+  .topbar .brand p { display: none; }
+  section { min-height: 100vh; max-width: none; padding: 120px 28px 40px; display: flex; flex-direction: column; justify-content: center; align-items: stretch; }
+  section.end, section.center, section.bottom { justify-content: center; align-items: stretch; }
+  .panel, .panel.wide { width: 100%; }
+  .page .glass { background: rgba(255,255,255,.03); backdrop-filter: none; -webkit-backdrop-filter: none; box-shadow: none; }
+  .topbar .glass { background: rgba(11,19,34,.92); }
+  .hero .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .panel.power-strip { flex-direction: column; align-items: stretch; gap: 10px; padding: 22px; }
+  .cols { grid-template-columns: minmax(0, 1fr); }
+  footer { padding-inline: 28px; }
+  /* The machine's orders show in the text column, under the machines section. */
+  .card { position: static; transform: none; width: auto; margin-top: 14px; display: none; grid-template-columns: 1fr; gap: 10px;
+    pointer-events: auto; opacity: 1; transition: none; }
+  .card.show { display: grid; transform: none; }
+  .card .close { display: none !important; }
+  body.card-open .power-strip { opacity: 1; }
+  @media (max-width: 900px) {
+    #scene { width: 100vw; height: 42vh; z-index: 2; left: 0; right: 0; }
+    #tags .tag { z-index: 3; }
+    .page { width: 100%; border: 0; padding-top: 42vh; }
+    .topbar { width: 100%; position: relative !important; padding-top: 10px; }
+    .topbar .brand p { display: none; }
+    section { min-height: 70vh; padding-top: 24px; }
+    section.hero { padding-top: 24px; }
+  }
 </style>
 <script type="importmap">
   { "imports": { "three": "./vendor/three.module.min.js" } }
@@ -298,6 +336,7 @@
         <p class="muted" id="powerNote"></p>
       </div>
     </div>
+    <div class="card glass" id="card"></div>
   </section>
 
   <section class="end" data-shot="machines">
@@ -377,7 +416,6 @@
 </div>
 
 <div class="offline" id="offline" data-t="offline">ما في اتصال بنظام المصنع.</div>
-<div class="card glass" id="card"></div>
 
 <script type="module" src="app.js"></script>
 </body>

@@ -108,7 +108,7 @@ camera.position.set(-46, 40, 58);
 // One camera view per page section; scrolling blends between them.
 const SHOTS = {
   hero: { pos: [-46, 40, 58], target: [2, -3, 0] },
-  energy: { pos: [22, 17, 2], target: [-4, 0, -13] },
+  energy: { pos: [6, 24, -44], target: [0, 1, -8] },
   power: { pos: [0, 30, 38], target: [0, -4, 3] },
   machines: { pos: [-30, 17, 36], target: [4, 2, 4] },
   controls: { pos: [-6, 66, 24], target: [0, 0, 0] },
@@ -140,7 +140,7 @@ function scrollGoal() {
   camGoal.fromArray(from.pos).lerp(new THREE.Vector3().fromArray(to.pos), f);
   goalLook.fromArray(from.target).lerp(new THREE.Vector3().fromArray(to.target), f);
   // Narrow screens (phones) step back so the whole line of machines fits.
-  const aspect = window.innerWidth / window.innerHeight;
+  const aspect = camera.aspect || window.innerWidth / window.innerHeight;
   if (aspect < 1.3) camGoal.sub(goalLook).multiplyScalar(Math.min(2.2, (1.3 / aspect) ** 0.8)).add(goalLook);
   const nearest = f < 0.5 ? a : b;
   const inPower = nearest.dataset.shot === "power";
@@ -709,7 +709,7 @@ function makeCar(color, truck = false) {
   return car;
 }
 const traffic = [];
-for (let i = 0; i < 6; i += 1) {
+for (let i = 0; i < 0; i += 1) { // no traffic in the daily version
   const dir = i % 2 === 0 ? 1 : -1;
   const car = makeCar(CAR_COLORS[i % CAR_COLORS.length], i === 3);
   car.position.set(-26 + i * 9, 0.14, ROAD_Z + (dir > 0 ? 1.1 : -1.1));
@@ -719,7 +719,7 @@ for (let i = 0; i < 6; i += 1) {
   island.add(car);
   traffic.push(car);
 }
-for (let i = 0; i < 4; i += 1) {
+for (let i = 0; i < 0; i += 1) { // no parked cars in the daily version
   const car = makeCar(CAR_COLORS[(i + 2) % CAR_COLORS.length]);
   car.rotation.y = Math.PI / 2;
   car.position.set(-20.2 + i * 2.6 + (i > 1 ? 2.6 : 0), 0.13, 16.6);
@@ -732,7 +732,8 @@ const skin = new THREE.MeshStandardMaterial({ color: 0xc89b7b, roughness: 0.8 })
 const vest = new THREE.MeshStandardMaterial({ color: 0xff8a1f, roughness: 0.7, emissive: 0x331400 });
 const trousers = new THREE.MeshStandardMaterial({ color: 0x27354a, roughness: 0.8 });
 const helmet = new THREE.MeshStandardMaterial({ color: 0xffd23f, roughness: 0.4 });
-const PATHS = [
+const PATHS = []; // no workers in the daily version
+const UNUSED_PATHS = [
   [[-18, 15.2], [-2, 15.2]], [[2, 15.2], [18, 15.2]], [[-22, 18.9], [-8, 18.9]],
   [[22.5, 2], [22.5, 13]], [[-22.5, 13], [-22.5, 1]], [[6, 18.9], [20, 18.9]],
 ];
@@ -1005,8 +1006,9 @@ function animate() {
   }
 
   // Glide toward the scroll view, with a slow drift and a little mouse parallax.
-  const k = Math.min(1, dt * 2.6);
-  const drift = new THREE.Vector3(Math.sin(t * 0.12) * 2.5 + mouse.x * 4, -mouse.y * 2, Math.cos(t * 0.1) * 2);
+  // Calm camera for daily use: a slow glide, a very small drift, no mouse parallax.
+  const k = Math.min(1, dt * 1.6);
+  const drift = new THREE.Vector3(Math.sin(t * 0.08) * 0.6, 0, Math.cos(t * 0.07) * 0.5);
   camera.position.lerp(camGoal.clone().add(drift), k);
   camLook.lerp(goalLook, k);
   camera.lookAt(camLook);
@@ -1016,14 +1018,16 @@ function animate() {
   requestAnimationFrame(animate);
 }
 
+// The daily layout gives the scene its own side of the screen, so sizes and
+// screen positions come from the canvas, not the window.
 function resize() {
-  const w = window.innerWidth;
-  const h = window.innerHeight;
+  const w = canvas.clientWidth || window.innerWidth;
+  const h = canvas.clientHeight || window.innerHeight;
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
 }
-window.addEventListener("resize", resize);
+window.addEventListener("resize", () => { resize(); scrollGoal(); });
 resize();
 
 // ---------------------------------------------------------------- labels and hover card
@@ -1074,13 +1078,18 @@ function updateTags() {
 }
 
 const projected = new THREE.Vector3();
+function toScreen(p) {
+  const r = canvas.getBoundingClientRect();
+  return { x: r.left + (p.x * 0.5 + 0.5) * r.width, y: r.top + (-p.y * 0.5 + 0.5) * r.height };
+}
+
 function screenAt(id, height, dz) {
   const obj = machineObjects.get(id);
   if (!obj) return null;
   projected.set(obj.group.position.x, height, obj.group.position.z + dz);
   projected.project(camera);
   if (projected.z > 1) return null;
-  return { x: (projected.x * 0.5 + 0.5) * window.innerWidth, y: (-projected.y * 0.5 + 0.5) * window.innerHeight };
+  return toScreen(projected);
 }
 
 function screenOf(id, height = 7.6) {
@@ -1090,8 +1099,7 @@ function screenOf(id, height = 7.6) {
   projected.project(camera);
   if (projected.z > 1) return null;
   return {
-    x: (projected.x * 0.5 + 0.5) * window.innerWidth,
-    y: (-projected.y * 0.5 + 0.5) * window.innerHeight,
+    ...toScreen(projected),
   };
 }
 
@@ -1217,7 +1225,8 @@ function placeCard() {}
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
 function machineAt(clientX, clientY) {
-  ndc.set((clientX / window.innerWidth) * 2 - 1, -(clientY / window.innerHeight) * 2 + 1);
+  const r = canvas.getBoundingClientRect();
+  ndc.set(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
   camera.updateMatrixWorld();
   raycaster.setFromCamera(ndc, camera);
   const hits = raycaster.intersectObjects([...machineObjects.values()].map((o) => o.group), true);
@@ -1540,6 +1549,7 @@ $("resetBtn").addEventListener("click", async () => {
 // Arabic / English.
 function applyLanguage() {
   applyStatic();
+  resize();
   setText("langBtn", t("langButton"));
   refresh();
   if (cardFor) renderCard(cardFor);
