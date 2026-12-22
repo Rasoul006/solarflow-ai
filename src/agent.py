@@ -748,9 +748,18 @@ def _http_get_json(url: str, timeout: float = 10.0) -> dict:
     return response.json()
 
 
+def operator_auth() -> tuple[str, str] | None:
+    """The dashboard password for changes sent to the controller, if one is set.
+
+    Only the HTTP layer uses it; the model never sees it.
+    """
+    password = os.getenv("DASHBOARD_PASSWORD", "").strip()
+    return ("solarflow", password) if password else None
+
+
 def _http_post_json(url: str, body: dict | None = None, timeout: float = 10.0) -> dict:
     """POST JSON and return the JSON body; a refusal raises with its reason."""
-    response = requests.post(url, json=body or {}, timeout=timeout)
+    response = requests.post(url, json=body or {}, timeout=timeout, auth=operator_auth())
     try:
         data = response.json()
     except ValueError:

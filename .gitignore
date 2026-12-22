@@ -8,3 +8,4 @@ reports/
 data/demo.db
 data/*.db
 .DS_Store
+data/factory_state.json*

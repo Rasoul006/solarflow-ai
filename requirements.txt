@@ -6,3 +6,4 @@ python-telegram-bot==22.8
 ortools==10.0.0rc1
 fpdf2==2.9.0
 uharfbuzz==0.57.0
+waitress==3.0.2
