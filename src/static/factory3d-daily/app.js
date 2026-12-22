@@ -420,8 +420,12 @@ function cyl(rt, rb, h, mat, x = 0, y = 0, z = 0, seg = 16) {
   return m;
 }
 
-// Small glowing particles: sparks for welding, chips for milling.
-function makeSparks(parent, rgb, count, size) {
+// Sparks, chips and steam are left out of the daily copy: they float around the
+// machines and only add clutter. The machines' own motion still shows they run.
+function makeSparks() {
+  return { update() {} };
+}
+function unusedSparks(parent, rgb, count, size) {
   const list = [];
   for (let i = 0; i < count; i += 1) {
     const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(rgb), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0 }));
@@ -543,7 +547,7 @@ function buildMachine(id, index) {
     ram.add(box(2.32, 0.12, 1.27, hazard, 0, -0.34, 0));
     g.add(rod, ram, box(1.1, 1.6, 1.2, paint, 2.45, 1.4, -1.3), cyl(0.12, 0.12, 2.6, metal, 2.2, 2.9, -1.3, 8));
     const steam = [];
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < 0; i += 1) {
       const puff = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture("225,232,245"), transparent: true, opacity: 0, depthWrite: false }));
       puff.userData.phase = i / 6;
       g.add(puff);
@@ -988,7 +992,7 @@ function animate() {
     obj.ring.material.opacity = isDown ? 0.45 + 0.4 * Math.sin(t * 5) : 0;
     obj.ring.rotation.z += dt * 0.6;
     const pulse = obj.status === "running" ? 1 + 0.25 * Math.sin(t * 4) : isDown ? 1 + 0.6 * Math.max(0, Math.sin(t * 8)) : 0.9;
-    obj.glow.scale.setScalar(4 * pulse);
+    obj.glow.scale.setScalar(1.6 + 0.2 * (pulse - 1)); // small, so the status light does not float like a ball
     const focus = state.hover === id || state.pinned === id;
     obj.halo.material.opacity += ((focus ? 0.8 : 0) - obj.halo.material.opacity) * Math.min(1, dt * 8);
     obj.group.position.y += ((focus ? 0.35 : 0.4) - obj.group.position.y) * Math.min(1, dt * 6);
