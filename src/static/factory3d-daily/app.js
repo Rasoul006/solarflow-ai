@@ -123,39 +123,28 @@ const smooth = (x) => x * x * (3 - 2 * x);
 
 const powerView = () => document.body.classList.contains("power-view");
 
-function scrollGoal() {
-  const sections = [...document.querySelectorAll("section[data-shot]")];
-  const mid = window.scrollY + window.innerHeight * 0.5;
-  let index = 0;
-  for (let i = 0; i < sections.length; i += 1) {
-    if (sections[i].offsetTop + sections[i].offsetHeight * 0.5 <= mid) index = i;
-  }
-  const a = sections[index];
-  const b = sections[Math.min(index + 1, sections.length - 1)];
-  const aMid = a.offsetTop + a.offsetHeight * 0.5;
-  const bMid = b.offsetTop + b.offsetHeight * 0.5;
-  const f = b === a ? 0 : smooth(Math.min(1, Math.max(0, (mid - aMid) / (bMid - aMid))));
-  const from = SHOTS[a.dataset.shot];
-  const to = SHOTS[b.dataset.shot];
-  camGoal.fromArray(from.pos).lerp(new THREE.Vector3().fromArray(to.pos), f);
-  goalLook.fromArray(from.target).lerp(new THREE.Vector3().fromArray(to.target), f);
+// The camera stays where the user leaves it. Drag to turn around the factory,
+// use the wheel (or two fingers) to come closer, and the reset button to go back.
+const HOME = { pos: new THREE.Vector3(0, 30, 40), target: new THREE.Vector3(0, -2, 2) };
+const orbit = { yaw: 0, pitch: 0, dist: 0, target: HOME.target.clone() };
+function orbitFromHome() {
+  const off = HOME.pos.clone().sub(HOME.target);
+  orbit.dist = off.length();
+  orbit.yaw = Math.atan2(off.x, off.z);
+  orbit.pitch = Math.asin(off.y / orbit.dist);
+  orbit.target.copy(HOME.target);
   // Narrow screens (phones) step back so the whole line of machines fits.
-  const aspect = camera.aspect || window.innerWidth / window.innerHeight;
-  if (aspect < 1.3) camGoal.sub(goalLook).multiplyScalar(Math.min(2.2, (1.3 / aspect) ** 0.8)).add(goalLook);
-  const nearest = f < 0.5 ? a : b;
-  const inPower = nearest.dataset.shot === "power";
-  if (!inPower && powerView() && (state.hover || state.pinned)) {
-    state.hover = null;
-    state.pinned = null;
-    refreshCard();
-  }
-  document.body.classList.toggle("power-view", inPower);
+  const aspect = camera.aspect || 1.6;
+  if (aspect < 1.3) orbit.dist *= Math.min(2.2, (1.3 / aspect) ** 0.8);
 }
-window.addEventListener("scroll", scrollGoal, { passive: true });
-window.addEventListener("mousemove", (event) => {
-  mouse.x = event.clientX / window.innerWidth - 0.5;
-  mouse.y = event.clientY / window.innerHeight - 0.5;
-});
+function scrollGoal() {
+  const c = Math.cos(orbit.pitch);
+  camGoal.set(Math.sin(orbit.yaw) * c, Math.sin(orbit.pitch), Math.cos(orbit.yaw) * c)
+    .multiplyScalar(orbit.dist).add(orbit.target);
+  goalLook.copy(orbit.target);
+}
+document.body.classList.add("power-view");
+
 
 // Sky dome with a vertical gradient that follows the time of day.
 const skyUniforms = {
@@ -1005,11 +994,9 @@ function animate() {
     obj.group.position.y += ((focus ? 0.35 : 0.4) - obj.group.position.y) * Math.min(1, dt * 6);
   }
 
-  // Glide toward the scroll view, with a slow drift and a little mouse parallax.
-  // Calm camera for daily use: a slow glide, a very small drift, no mouse parallax.
-  const k = Math.min(1, dt * 1.6);
-  const drift = new THREE.Vector3(Math.sin(t * 0.08) * 0.6, 0, Math.cos(t * 0.07) * 0.5);
-  camera.position.lerp(camGoal.clone().add(drift), k);
+  // The camera only moves when the user moves it; a short ease keeps it smooth.
+  const k = Math.min(1, dt * 10);
+  camera.position.lerp(camGoal, k);
   camLook.lerp(goalLook, k);
   camera.lookAt(camLook);
   renderer.render(scene, camera);
@@ -1027,7 +1014,7 @@ function resize() {
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
 }
-window.addEventListener("resize", () => { resize(); scrollGoal(); });
+window.addEventListener("resize", () => { resize(); });
 resize();
 
 // ---------------------------------------------------------------- labels and hover card
@@ -1238,28 +1225,99 @@ function machineAt(clientX, clientY) {
 
 let downAt = null;
 let sceneReady = false;
-canvas.addEventListener("pointermove", (event) => {
-  if (event.pointerType !== "mouse" || !sceneReady) return;
-  pointer.x = event.clientX;
-  pointer.y = event.clientY;
-  const id = powerView() ? machineAt(event.clientX, event.clientY) : null;
-  if (id !== state.hover) {
-    state.hover = id;
-    canvas.style.cursor = id ? "pointer" : "default";
-    refreshCard();
-  }
-});
-canvas.addEventListener("pointerleave", () => { state.hover = null; refreshCard(); });
-canvas.addEventListener("pointerdown", (event) => {
-  downAt = { x: event.clientX, y: event.clientY };
-});
-canvas.addEventListener("pointerup", (event) => {
-  if (!downAt || Math.hypot(event.clientX - downAt.x, event.clientY - downAt.y) > 5) return;
-  const id = powerView() ? machineAt(event.clientX, event.clientY) : null;
-  state.pinned = id && state.pinned !== id ? id : null;
+let dragging = null;
+let dwell = null;
+const touches = new Map();
+
+// Show a machine's orders in the text column and bring that part into view.
+function openMachine(id) {
+  clearTimeout(dwell);
+  if (!id) return;
+  const changed = state.pinned !== id;
+  state.pinned = id;
   refreshCard();
   renderMachineList();
+  const r = card.getBoundingClientRect();
+  const hidden = r.top < 70 || r.bottom > window.innerHeight;
+  if (changed || hidden) card.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+canvas.addEventListener("pointerdown", (event) => {
+  canvas.setPointerCapture(event.pointerId);
+  touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  downAt = { x: event.clientX, y: event.clientY };
+  dragging = { x: event.clientX, y: event.clientY, moved: false, pan: event.button === 2 || event.shiftKey };
 });
+canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+canvas.addEventListener("pointermove", (event) => {
+  if (!sceneReady) return;
+  if (touches.size === 2 && touches.has(event.pointerId)) {
+    // Two fingers: pinch to come closer.
+    const [a, b] = [...touches.values()];
+    const before = Math.hypot(a.x - b.x, a.y - b.y);
+    touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    const [c, d] = [...touches.values()];
+    const after = Math.hypot(c.x - d.x, c.y - d.y);
+    if (before > 0 && after > 0) zoomBy(before / after);
+    if (dragging) dragging.moved = true;
+    return;
+  }
+  if (touches.has(event.pointerId)) touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  if (dragging) {
+    const dx = event.clientX - dragging.x;
+    const dy = event.clientY - dragging.y;
+    if (!dragging.moved && Math.hypot(event.clientX - downAt.x, event.clientY - downAt.y) < 5) return;
+    dragging.moved = true;
+    dragging.x = event.clientX;
+    dragging.y = event.clientY;
+    if (dragging.pan) {
+      const s = orbit.dist / 900;
+      const right = new THREE.Vector3(Math.cos(orbit.yaw), 0, -Math.sin(orbit.yaw));
+      const fwd = new THREE.Vector3(Math.sin(orbit.yaw), 0, Math.cos(orbit.yaw));
+      orbit.target.addScaledVector(right, -dx * s).addScaledVector(fwd, -dy * s);
+      orbit.target.x = Math.max(-30, Math.min(30, orbit.target.x));
+      orbit.target.z = Math.max(-30, Math.min(30, orbit.target.z));
+    } else {
+      orbit.yaw -= dx * 0.006;
+      orbit.pitch = Math.max(0.12, Math.min(1.45, orbit.pitch + dy * 0.004));
+    }
+    scrollGoal();
+    canvas.style.cursor = "grabbing";
+    return;
+  }
+  if (event.pointerType !== "mouse") return;
+  pointer.x = event.clientX;
+  pointer.y = event.clientY;
+  const id = machineAt(event.clientX, event.clientY);
+  if (id !== state.hover) {
+    state.hover = id;
+    canvas.style.cursor = id ? "pointer" : "grab";
+    clearTimeout(dwell);
+    // Resting on a machine for a moment opens its orders, like a click.
+    if (id) dwell = setTimeout(() => { if (state.hover === id) openMachine(id); }, 450);
+  }
+});
+canvas.addEventListener("pointerleave", () => { state.hover = null; clearTimeout(dwell); });
+function endDrag(event) {
+  touches.delete(event.pointerId);
+  const wasDrag = dragging && dragging.moved;
+  dragging = null;
+  canvas.style.cursor = state.hover ? "pointer" : "grab";
+  if (wasDrag || !downAt) return;
+  if (Math.hypot(event.clientX - downAt.x, event.clientY - downAt.y) > 5) return;
+  openMachine(machineAt(event.clientX, event.clientY));
+}
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", (event) => { touches.delete(event.pointerId); dragging = null; });
+function zoomBy(f) {
+  orbit.dist = Math.max(14, Math.min(110, orbit.dist * f));
+  scrollGoal();
+}
+canvas.addEventListener("wheel", (event) => {
+  event.preventDefault();
+  zoomBy(Math.exp(event.deltaY * 0.0012));
+}, { passive: false });
+$("viewReset").addEventListener("click", () => { orbitFromHome(); scrollGoal(); });
 
 // ---------------------------------------------------------------- data → panels
 
@@ -1576,13 +1634,19 @@ const params = new URLSearchParams(location.search);
     await factory.send("POST", "/weather/events", { start: state.clock, end: addHours(state.clock, 24), percent: Number(params.get("cloud")) });
     await refresh();
   }
+  orbitFromHome();
+  if (params.get("view")) {
+    const [yaw, pitch, dist] = params.get("view").split(",").map(Number);
+    orbit.yaw += yaw || 0; orbit.pitch += pitch || 0; orbit.dist *= dist || 1;
+  }
   if (params.get("section")) {
     document.querySelector(`section[data-shot="${params.get("section")}"]`)?.scrollIntoView({ behavior: "instant" });
   }
   scrollGoal();
-  if (params.get("hover") && powerView()) {
+  if (params.get("hover")) {
     state.pinned = params.get("hover");
     refreshCard();
+    card.scrollIntoView({ behavior: "instant", block: "center" });
   }
   camera.position.copy(camGoal);
   camLook.copy(goalLook);

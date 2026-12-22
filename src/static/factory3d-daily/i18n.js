@@ -44,11 +44,12 @@ export const WORDS = {
     lastApprovals: "آخر الموافقات",
     finished: "شغل خلص",
     today: "جدول اليوم",
-    scrollCue: "انزل لتتجول بالمصنع",
+    viewReset: "رجّع المنظر",
+    scrollCue: "اسحب المصنع لتلفّه، وكبّس على أي آلة لتشوف مهامها",
     energyKicker: "الطاقة",
     energyTitle: "الشمس أولاً، والشبكة بس إذا لزم",
     powerKicker: "الآلات والكهربا",
-    powerTitle: "قرّب الماوس على أي آلة لتشوف طلباتها",
+    powerTitle: "كبّس أو أشّر على أي آلة لتشوف مهامها هون",
     powerSun: "شمس",
     powerGrid: "شبكة",
     powerNote: "كل الآلات على نفس الخط، فكل آلة شغالة بتاخد نفس مزيج المصنع: {s}% شمس و{g}% شبكة.",
@@ -143,11 +144,12 @@ export const WORDS = {
     lastApprovals: "Recent approvals",
     finished: "Finished jobs",
     today: "Today's schedule",
-    scrollCue: "Scroll down to tour the factory",
+    viewReset: "Reset the view",
+    scrollCue: "Drag the factory to turn it, and click a machine to see its jobs",
     energyKicker: "Energy",
     energyTitle: "Solar first, the grid only when needed",
     powerKicker: "Machines and power",
-    powerTitle: "Point at a machine to see its orders",
+    powerTitle: "Click or point at a machine to see its jobs here",
     powerSun: "Sun",
     powerGrid: "Grid",
     powerNote: "All machines share one supply line, so each running machine uses the factory mix: {s}% sun and {g}% grid.",
@@ -232,5 +234,9 @@ export function applyStatic() {
   document.documentElement.lang = lang;
   document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
   for (const node of document.querySelectorAll("[data-t]")) node.textContent = t(node.dataset.t);
+  for (const node of document.querySelectorAll("[data-t-title]")) {
+    node.title = t(node.dataset.tTitle);
+    node.setAttribute("aria-label", node.title);
+  }
   for (const node of document.querySelectorAll("[data-t-aria]")) node.setAttribute("aria-label", t(node.dataset.tAria));
 }

@@ -252,6 +252,25 @@
     section { min-height: 70vh; padding-top: 24px; }
     section.hero { padding-top: 24px; }
   }
+
+  /* ---- Daily v2: the factory stays still until the user moves it. */
+  #scene { cursor: grab; touch-action: none; }
+  .view-reset { position: fixed; top: 14px; z-index: 5; width: 40px; height: 40px; border-radius: 12px;
+    border: 1px solid var(--line); background: rgba(11,19,34,.85); color: #fff; font-size: 1.2rem; cursor: pointer; }
+  [dir="rtl"] .view-reset { left: 14px; }
+  [dir="ltr"] .view-reset { right: 14px; }
+  /* The top bar sits in the text column with a solid background, nothing shows through it. */
+  .topbar, [dir="rtl"] .topbar, [dir="ltr"] .topbar { position: sticky !important; top: 0; left: auto; right: auto; width: auto;
+    padding: 12px 20px; background: #0b1322; border-bottom: 1px solid var(--line); }
+  .topbar .glass { background: #111b2e; flex-wrap: wrap; }
+  /* No empty screens between the parts: each part is as tall as its content. */
+  section, section.hero { min-height: 0; padding: 22px 28px; justify-content: flex-start; }
+  .card { scroll-margin-top: 110px; }
+  @media (max-width: 900px) {
+    .view-reset { top: 8px; }
+    .topbar, [dir="rtl"] .topbar, [dir="ltr"] .topbar { position: relative !important; top: auto; padding: 8px 12px; }
+    section, section.hero { min-height: 0; padding: 18px 16px; }
+  }
 </style>
 <script type="importmap">
   { "imports": { "three": "./vendor/three.module.min.js" } }
@@ -260,6 +279,7 @@
 <body>
 <canvas id="scene"></canvas>
 <div id="tags"></div>
+<button type="button" class="view-reset" id="viewReset" data-t-title="viewReset" title="رجّع المنظر">⟲</button>
 
 <div class="page">
   <div class="topbar">
