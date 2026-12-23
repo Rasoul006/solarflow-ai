@@ -188,7 +188,9 @@ run); `python src/fetch_weather.py` (stores 30 days of hourly weather in
 | `src/reports.py` | PDF reports (plan and monthly), Arabic or English, Tajawal font in `data/fonts/` (needs `uharfbuzz`) |
 | `src/texts.py` | Manager-facing wording in Arabic and English, 12-hour times, rejection reasons |
 | `src/notices.py` | Automatic messages: order done, order at risk, morning summary, dashboard machine stops |
-| `src/static/dashboard.html` | Factory dashboard (read-only solar meter, clock and weather-event controls) |
+| `src/static/factory3d/` | The 3D dashboard page. Opened on its own it runs on sample data |
+| `src/static/factory3d-live/data.js` | Connects the 3D page to the running factory; served at `/dashboard` |
+| `src/static/dashboard.html` | The earlier dashboard, at `/dashboard/classic` (works without 3D) |
 | `data/` | Factory, tariff, 20 sample orders, 30-day weather |
 
 ## Troubleshooting

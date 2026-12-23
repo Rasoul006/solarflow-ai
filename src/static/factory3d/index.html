@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SolarFlow AI · لوحة المصنع</title>
+<meta name="claude:search" content="A 3D dashboard of a small solar-powered factory: a glass and steel hall with rooftop solar, four distinct machines (welding robot, hydraulic press, CNC mill, packing line), a solar field, a grid pylon, and a street with cars, a parking lot, workers and a few low buildings around it. Scroll down and the camera flies through the factory while energy, machines, controls, and activity panels pass by. A machines view shows sun and grid power streams into each machine with its kW and mix. Point at a machine in that view to see its orders in a window under the machines. Arabic and English.">
+<style>
+  @font-face { font-family: "Tajawal"; src: url("fonts/Tajawal-Regular.ttf") format("truetype"); font-weight: 400; }
+  @font-face { font-family: "Tajawal"; src: url("fonts/Tajawal-Bold.ttf") format("truetype"); font-weight: 700; }
+  :root {
+    --ink: #eaf1fb;
+    --muted: #a3b4cf;
+    --glass: rgba(10, 18, 34, .66);
+    --glass-strong: rgba(9, 16, 30, .86);
+    --line: rgba(148, 178, 222, .2);
+    --amber: #ffb547;
+    --sun: #ffd36b;
+    --green: #39e08a;
+    --blue: #5aa7ff;
+    --red: #ff5a5f;
+    --grey: #7b8ba6;
+    --radius: 20px;
+  }
+  * { box-sizing: border-box; min-width: 0; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: #050a14; color: var(--ink); font: 16px/1.5 "Tajawal", system-ui, sans-serif; overflow-x: clip; }
+  #scene { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; z-index: 0; }
+  .page { position: relative; z-index: 1; pointer-events: none; }
+  .page .glass, .page button, .page input, .topbar { pointer-events: auto; }
+  .glass { background: var(--glass); border: 1px solid var(--line); border-radius: var(--radius);
+    backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%);
+    box-shadow: 0 18px 50px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.05); }
+
+  /* Sticky top bar */
+  .topbar { position: fixed; top: 0; left: 0; right: 0; z-index: 4; margin: 0 auto; max-width: 1400px; padding: 14px clamp(12px, 2vw, 24px) 0; }
+  .topbar { pointer-events: none; }
+  .topbar .glass { pointer-events: auto;  display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding: 10px 18px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; flex: none;
+    background: radial-gradient(circle at 35% 30%, #fff3c4, var(--amber) 45%, #c2560c 100%); box-shadow: 0 0 24px rgba(255,181,71,.5); }
+  .logo::after { content: ""; width: 14px; height: 14px; border-radius: 50%; background: #fff7dd; }
+  .brand h1 { margin: 0; font-size: 1.2rem; direction: ltr; text-align: start; }
+  .brand p { margin: 0; color: var(--muted); font-size: .85rem; }
+  .clock { text-align: center; }
+  .clock .time { font-size: 1.8rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .clock .date { color: var(--muted); font-size: .85rem; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .status { display: inline-flex; align-items: center; gap: 10px; padding: 8px 14px; border-radius: 999px;
+    background: rgba(255,255,255,.05); border: 1px solid var(--line); font-weight: 700; font-size: .88rem; white-space: nowrap; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--grey); flex: none; }
+  .dot.running { background: var(--green); box-shadow: 0 0 12px var(--green); }
+  .dot.scheduled { background: var(--blue); }
+  .dot.offline { background: var(--red); }
+
+  /* Scroll sections: each one is a screen with a card on one side, the scene shows around it */
+  section { min-height: 100vh; max-width: 1400px; margin: 0 auto; padding: 90px clamp(12px, 2vw, 24px) 40px; display: flex; align-items: center; }
+  section.end { justify-content: flex-end; }
+  section.center { justify-content: center; }
+  section.bottom { align-items: flex-end; justify-content: center; }
+  section.bottom { padding-bottom: 16px; }
+  .panel.power-strip { flex-direction: row; align-items: center; justify-content: space-between; gap: 24px; padding: 12px 20px; }
+  .power-strip h2 { margin: 0; font-size: 1.3rem; }
+  .power-strip .kicker { margin: 0 0 2px; }
+  .power-side { display: flex; flex-direction: column; gap: 6px; max-width: 420px; }
+  .power-side p { margin: 0; font-size: .85rem; color: var(--muted); }
+  .tag .power { display: none; }
+  body.power-view .tag { flex-direction: column; align-items: stretch; gap: 6px; padding: 8px 12px; border-radius: 14px; min-width: 150px; }
+  body.power-view .tag .power { display: flex; flex-direction: column; gap: 5px; }
+  .tag .head { display: inline-flex; align-items: center; gap: 6px; }
+  .tag .kw { font-size: 1.05rem; font-weight: 700; direction: ltr; text-align: center; }
+  .tag .split, .tag .nums { direction: ltr; }
+  .tag .split { display: flex; height: 6px; border-radius: 999px; overflow: hidden; background: rgba(255,255,255,.1); }
+  .tag .split b { display: block; height: 100%; transition: width .4s; }
+  .tag .split .s { background: var(--sun); }
+  .tag .split .g { background: var(--red); }
+  .tag .nums { display: flex; justify-content: space-between; gap: 10px; font-size: .75rem; color: var(--muted); }
+  .tag .nums .sv { color: var(--sun); }
+  .tag .nums .gv { color: #ff8a8e; }
+  .panel { width: min(440px, 100%); padding: 22px; display: flex; flex-direction: column; gap: 14px; }
+  .panel.wide { width: min(980px, 100%); }
+  .kicker { color: var(--sun); font-weight: 700; font-size: .85rem; margin: 0; }
+  h2 { margin: 0; font-size: clamp(1.5rem, 3vw, 2.1rem); line-height: 1.15; }
+
+  /* Hero */
+  .hero { align-items: flex-end; padding-bottom: 28px; }
+  .hero .strip { width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 14px; }
+  .stat { padding: 8px 12px; }
+  .stat .name { color: var(--muted); font-size: .85rem; }
+  .stat .value { font-size: 1.9rem; font-weight: 700; font-variant-numeric: tabular-nums; direction: ltr; text-align: start; line-height: 1.2; }
+  .stat .value small { font-size: .8rem; color: var(--muted); font-weight: 400; margin-inline-start: 4px; }
+  [dir="rtl"] .stat .value { text-align: right; }
+  .stat.solar .value { color: var(--sun); }
+  .value.hot { color: var(--red); }
+  .value.clean { color: var(--green); }
+  .scroll-cue { grid-column: 1 / -1; text-align: center; color: var(--muted); font-size: .85rem; }
+  .scroll-cue b { display: inline-block; animation: bob 1.6s ease-in-out infinite; }
+  @keyframes bob { 50% { transform: translateY(5px); } }
+
+  /* Energy */
+  .meter { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 12px; }
+  .meter .icon { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; background: rgba(255,255,255,.06); }
+  .meter .icon i { width: 18px; height: 18px; border-radius: 50%; }
+  .meter .name { font-weight: 700; }
+  .meter .sub { font-size: .8rem; color: var(--muted); }
+  .meter .value { font-size: 1.7rem; font-weight: 700; font-variant-numeric: tabular-nums; direction: ltr; }
+  .meter .value small { font-size: .8rem; color: var(--muted); font-weight: 400; margin-inline-start: 4px; }
+  .meter.solar .value { color: var(--sun); }
+  .split .labels { font-size: .8rem; color: var(--muted); margin-bottom: 6px; }
+  .bar { display: flex; height: 12px; border-radius: 999px; overflow: hidden; background: rgba(255,255,255,.07); }
+  .bar .s { background: linear-gradient(90deg, #f59e0b, var(--sun)); transition: width .6s ease; }
+  .bar .g { background: linear-gradient(90deg, #e11d48, var(--red)); transition: width .6s ease; }
+
+  /* Machines */
+  .machine-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .mcard { padding: 12px; border-radius: 14px; background: rgba(255,255,255,.04); border: 1px solid var(--line); cursor: default; text-align: start; color: inherit; font: inherit; min-height: 0; }
+  .mcard:hover, .mcard.active { border-color: rgba(255,181,71,.6); filter: none; }
+  .mcard .top { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 700; }
+  .mcard .state { font-size: .78rem; font-weight: 400; display: inline-flex; align-items: center; gap: 6px; }
+  .mcard .job { font-size: .85rem; font-weight: 400; color: var(--muted); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: .8rem; color: var(--muted); }
+  .legend i, .mcard .state i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
+  .timeline { position: relative; direction: ltr; margin: 4px 0 18px 30px; }
+  .lane { position: absolute; left: 0; right: 0; height: 14px; border-radius: 999px; background: rgba(255,255,255,.06); }
+  .lane-label { position: absolute; left: -30px; font-size: .7rem; color: var(--muted); }
+  .seg { position: absolute; height: 18px; border-radius: 6px; background: linear-gradient(180deg, rgba(90,167,255,.9), rgba(90,167,255,.6)); font-size: .68rem; color: #04101f; font-weight: 700; padding: 2px 6px; overflow: hidden; white-space: nowrap; }
+  .now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--sun); box-shadow: 0 0 10px var(--sun); }
+  .ticks { position: absolute; left: 0; right: 0; bottom: -18px; display: flex; justify-content: space-between; font-size: .66rem; color: var(--muted); }
+
+  /* Controls */
+  button { font: inherit; font-weight: 700; font-size: .9rem; color: #1a1205; background: linear-gradient(180deg, #ffd27a, var(--amber));
+    border: 0; border-radius: 12px; padding: 10px 16px; min-height: 44px; cursor: pointer; }
+  button:hover { filter: brightness(1.07); }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--sun); outline-offset: 2px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost { background: rgba(255,255,255,.07); color: var(--ink); border: 1px solid var(--line); }
+  .grow { flex: 1; }
+  .field { display: flex; flex-direction: column; gap: 6px; font-size: .85rem; color: var(--muted); }
+  .field .top-line { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .field .top-line b { color: var(--sun); }
+  input { font: inherit; font-size: 16px; color: var(--ink); background: rgba(3,8,18,.75); border: 1px solid var(--line);
+    border-radius: 12px; padding: 9px 12px; min-height: 44px; color-scheme: dark; width: 100%; }
+  input[type="range"] { padding: 0; accent-color: var(--amber); background: transparent; border: 0; cursor: pointer; }
+  .hint { font-size: .8rem; color: var(--muted); }
+  .divider { height: 1px; background: var(--line); }
+  .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .percent-row { display: flex; align-items: center; gap: 10px; }
+  .percent-badge { min-width: 64px; text-align: center; padding: 8px; border-radius: 10px; background: rgba(255,211,107,.12); color: var(--sun); font-weight: 700; direction: ltr; }
+  .events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .events li { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px; border-radius: 10px; background: rgba(255,255,255,.05); font-size: .85rem; }
+  .events .pct { color: var(--sun); font-weight: 700; direction: ltr; }
+  .message { min-height: 1.4em; font-size: .85rem; color: var(--amber); }
+
+  /* Activity */
+  .cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+  .list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .list li { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border-radius: 10px; background: rgba(255,255,255,.04); font-size: .9rem; }
+  .list li span:last-child { color: var(--muted); }
+  .empty { color: var(--muted); }
+  h3 { margin: 0; font-size: 1rem; }
+  footer { position: relative; max-width: 1400px; margin: 0 auto; padding: 0 clamp(12px, 2vw, 24px) 30px; color: var(--muted); font-size: .85rem; text-align: center; text-shadow: 0 1px 4px #000; }
+
+  /* Small machine pills over the scene */
+  .tag { position: fixed; z-index: 0; transform: translate(-50%, -100%); pointer-events: none; display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 999px; background: var(--glass-strong); border: 1px solid var(--line); font-size: .78rem; font-weight: 700; transition: opacity .2s; }
+  .tag i { width: 8px; height: 8px; border-radius: 50%; }
+
+  /* Hover card */
+  .card { position: fixed; z-index: 5; left: 50%; bottom: 16px; width: min(1000px, calc(100vw - 24px)); padding: 14px 18px; pointer-events: none; opacity: 0; transform: translate(-50%, 8px); transition: opacity .15s, transform .15s;
+    display: grid; grid-template-columns: 1fr 1.2fr 1.2fr; gap: 16px; align-items: start; }
+  .card.show { opacity: 1; transform: translate(-50%, 0); }
+  .card .col > :first-child { margin-top: 0; }
+  body.card-open .power-strip { opacity: 0; }
+  .power-strip { transition: opacity .15s; }
+  .card.pinned { pointer-events: auto; border-color: rgba(255,181,71,.6); }
+  .card .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .card .head b { font-size: 1.05rem; }
+  .card .state { font-size: .78rem; padding: 3px 9px; border-radius: 999px; background: rgba(255,255,255,.08); }
+  .card .specs { color: var(--muted); font-size: .8rem; margin-top: 2px; }
+  .card .now-job { margin-top: 10px; padding: 10px; border-radius: 12px; background: rgba(57,224,138,.08); border: 1px solid rgba(57,224,138,.28); }
+  .card .now-job.waiting { background: rgba(90,167,255,.08); border-color: rgba(90,167,255,.28); }
+  .card .progress { height: 6px; border-radius: 999px; background: rgba(255,255,255,.08); margin-top: 8px; overflow: hidden; }
+  .card .progress div { height: 100%; background: linear-gradient(90deg, #16a34a, var(--green)); }
+  .card .meta { font-size: .78rem; color: var(--muted); margin-top: 6px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .card .down { margin-top: 10px; padding: 10px; border-radius: 12px; background: rgba(255,90,95,.1); border: 1px solid rgba(255,90,95,.38); font-size: .85rem; }
+  .card .queue-title { margin: 12px 0 6px; font-size: .8rem; color: var(--muted); }
+  .card ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .card ol li { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; font-size: .85rem; padding: 7px 9px; border-radius: 10px; background: rgba(255,255,255,.05); }
+  .card ol li small { flex-basis: 100%; color: var(--muted); font-size: .75rem; }
+  .card .close { position: absolute; top: -12px; inset-inline-end: -12px; display: none; border-radius: 50%; width: 32px; height: 32px; min-height: 0; padding: 0; background: var(--glass-strong); color: var(--ink); border: 1px solid var(--line); }
+  .card.pinned .close { display: block; }
+
+  .offline { position: fixed; top: 96px; left: 50%; transform: translateX(-50%); z-index: 6; padding: 10px 16px; border-radius: 12px; background: rgba(255,90,95,.15); border: 1px solid rgba(255,90,95,.45); color: #ffd1d3; display: none; }
+  .offline.show { display: block; }
+
+  @media (max-width: 900px) {
+    .hero .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    section, section.end { justify-content: center; }
+    .cols, .two { grid-template-columns: minmax(0, 1fr); }
+    .panel.power-strip { flex-direction: column; align-items: stretch; gap: 8px; }
+    .clock { order: 3; flex-basis: 100%; }
+  }
+  @media (max-width: 600px) {
+    .topbar { position: absolute; }
+    .brand p { display: none; }
+    section { padding-top: 24px; }
+    section.hero { padding-top: 200px; }
+    body.power-view .tag { min-width: 72px; padding: 5px 8px; gap: 4px; }
+    .tag .nums { display: none !important; }
+    .tag .kw { font-size: .85rem; }
+    .card { grid-template-columns: 1fr; gap: 8px; bottom: 8px; max-height: 50vh; overflow: hidden; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    .scroll-cue b { animation: none; }
+  }
+</style>
+<script type="importmap">
+  { "imports": { "three": "./vendor/three.module.min.js" } }
+</script>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="tags"></div>
+
+<div class="page">
+  <div class="topbar">
+    <div class="glass">
+      <div class="brand">
+        <div class="logo"></div>
+        <div>
+          <h1>SolarFlow AI</h1>
+          <p data-t="subtitle">مصنع إربد · لوحة المصنع</p>
+        </div>
+      </div>
+      <div class="clock">
+        <div class="time" id="clockTime">—</div>
+        <div class="date" id="clockDate">—</div>
+      </div>
+      <div class="row">
+        <button id="langBtn" type="button" class="ghost">English</button>
+        <div class="status"><span class="dot" id="statusDot"></span><span id="statusText" data-t="connecting">جاري الاتصال…</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 1. The whole factory -->
+  <section class="hero" data-shot="hero">
+    <div class="strip glass">
+      <div class="stat"><div class="name" data-t="load">الحمل</div><div class="value"><span id="heroLoad">0</span><small>kW</small></div></div>
+      <div class="stat solar"><div class="name" data-t="solar">الطاقة الشمسية</div><div class="value"><span id="heroSolar">0</span><small>kW</small></div></div>
+      <div class="stat"><div class="name" data-t="grid">الشبكة</div><div class="value" id="heroGridValue"><span id="heroGrid">0</span><small>kW</small></div></div>
+      <div class="stat"><div class="name" data-t="machinesRunning">آلات شغالة</div><div class="value" id="runningCount">0 / 4</div></div>
+      <div class="scroll-cue"><span data-t="scrollCue">انزل لتتجول بالمصنع</span> <b>↓</b></div>
+    </div>
+  </section>
+
+  <!-- 2. Energy: the camera looks at the solar field -->
+  <section data-shot="energy">
+    <div class="panel glass">
+      <p class="kicker" data-t="energyKicker">الطاقة</p>
+      <h2 data-t="energyTitle">الشمس أولاً، والشبكة بس إذا لزم</h2>
+      <div class="meter">
+        <div class="icon"><i style="background:#9fb3d1"></i></div>
+        <div><div class="name" data-t="load">الحمل</div><div class="sub" id="loadSub">—</div></div>
+        <div class="value"><span id="load">0</span><small>kW</small></div>
+      </div>
+      <div class="meter solar">
+        <div class="icon"><i style="background:var(--sun); box-shadow:0 0 12px var(--sun)"></i></div>
+        <div><div class="name" data-t="solar">الطاقة الشمسية</div><div class="sub" id="solarSub">—</div></div>
+        <div class="value"><span id="solar">0</span><small>kW</small></div>
+      </div>
+      <div class="meter">
+        <div class="icon"><i style="background:var(--red)"></i></div>
+        <div><div class="name" data-t="grid">الشبكة</div><div class="sub" id="gridSub">—</div></div>
+        <div class="value" id="gridValue"><span id="grid">0</span><small>kW</small></div>
+      </div>
+      <div class="split">
+        <div class="labels" data-t="split">توزيع الحمل: الشمس أولاً ثم الشبكة</div>
+        <div class="bar" id="bar"><div class="s" style="width:0%"></div><div class="g" style="width:0%"></div></div>
+      </div>
+      <div class="row"><b id="approvalCount">0</b> <span class="hint" data-t="approvedPlans">خطط موافق عليها</span></div>
+    </div>
+  </section>
+
+  <!-- 3. Machines: the camera comes close to the floor -->
+  <section class="bottom" data-shot="power">
+    <div class="panel wide glass power-strip">
+      <div>
+        <p class="kicker" data-t="powerKicker">الآلات والكهربا</p>
+        <h2 data-t="powerTitle">قرّب الماوس على أي آلة لتشوف طلباتها</h2>
+      </div>
+      <div class="power-side">
+        <div class="legend">
+          <span><i style="background:var(--sun)"></i> <span data-t="powerSun">شمس</span></span>
+          <span><i style="background:var(--red)"></i> <span data-t="powerGrid">شبكة</span></span>
+        </div>
+        <p class="muted" id="powerNote"></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="end" data-shot="machines">
+    <div class="panel glass">
+      <p class="kicker" data-t="machinesKicker">الآلات</p>
+      <h2 data-t="machinesTitle">جدول الآلات اليوم</h2>
+      <div class="machine-list" id="machineList"></div>
+      <div class="legend">
+        <span><i style="background:var(--green)"></i> <span data-t="st_running">شغالة</span></span>
+        <span><i style="background:var(--blue)"></i> <span data-t="st_scheduled">مجدولة</span></span>
+        <span><i style="background:var(--grey)"></i> <span data-t="st_idle">فاضية</span></span>
+        <span><i style="background:var(--red)"></i> <span data-t="st_down">متوقفة</span></span>
+      </div>
+      <h3 data-t="today">جدول اليوم</h3>
+      <div class="timeline" id="timeline"></div>
+    </div>
+  </section>
+
+  <!-- 4. Controls: the camera rises above the factory -->
+  <section data-shot="controls">
+    <div class="panel glass">
+      <p class="kicker" data-t="controlsKicker">التحكم</p>
+      <h2 data-t="controls">لوحة التحكم</h2>
+      <div class="row">
+        <button id="nextHour" type="button" class="grow" data-t="nextHour">الساعة الجاية ⏭</button>
+        <button id="resetBtn" type="button" class="ghost grow" data-t="reset">إعادة ضبط</button>
+      </div>
+      <div class="field">
+        <div class="top-line"><span data-t="timeOfDay">وقت اليوم</span><b id="timeValue">—</b></div>
+        <input id="timeSlider" type="range" min="0" max="23" step="1" value="8" data-t-aria="timeOfDay" aria-label="وقت اليوم">
+        <div class="hint" data-t="timeHint">اسحب لقدّام لتقدّم الوقت. الوقت ما بيرجع لورا؛ استعمل إعادة الضبط.</div>
+      </div>
+      <div class="field">
+        <div class="top-line"><span data-t="goTo">روح لتاريخ ووقت</span><b id="startValue">—</b></div>
+        <div class="row">
+          <input id="gotoInput" type="datetime-local" step="3600" class="grow" style="width:auto" data-t-aria="goTo" aria-label="روح لتاريخ ووقت">
+          <button id="gotoBtn" type="button" data-t="go">روح</button>
+        </div>
+      </div>
+      <div class="divider"></div>
+      <div class="field">
+        <div class="top-line"><span data-t="weather">حدث طقس (ساعات أو أيام)</span><b id="eventCount">—</b></div>
+        <div class="hint" data-t="weatherHint">بيغيّر كمية الشمس المتوقعة بين وقتين، مثلاً 30% ليومين غيم أو 150% لسما صافية.</div>
+      </div>
+      <div class="two">
+        <label class="field"><span data-t="from">من</span><input id="eventStart" type="datetime-local" step="3600"></label>
+        <label class="field"><span data-t="to">لحد</span><input id="eventEnd" type="datetime-local" step="3600"></label>
+      </div>
+      <div class="field">
+        <span data-t="sunPercent">نسبة الشمس من التوقعات</span>
+        <div class="percent-row">
+          <input id="eventPercent" type="range" min="0" max="300" step="5" value="30" data-t-aria="sunPercent" aria-label="نسبة الشمس من التوقعات">
+          <span class="percent-badge" id="percentBadge">30%</span>
+        </div>
+      </div>
+      <div class="row">
+        <button id="eventApply" type="button" class="grow" data-t="apply">طبّق حدث الطقس</button>
+        <button id="eventClear" type="button" class="ghost" data-t="clearAll">امسح الكل</button>
+      </div>
+      <ul class="events" id="eventList"></ul>
+      <div class="message" id="controlMessage" role="status"></div>
+    </div>
+  </section>
+
+  <!-- 5. Activity: the camera turns around the factory -->
+  <section class="center" data-shot="activity">
+    <div class="panel wide glass">
+      <p class="kicker" data-t="activityKicker">النشاط</p>
+      <h2 data-t="activityTitle">شو صار بالمصنع</h2>
+      <div class="cols">
+        <div><h3 data-t="lastApprovals">آخر الموافقات</h3><ul class="list" id="approvals"></ul></div>
+        <div><h3 data-t="finished">شغل خلص</h3><ul class="list" id="history"></ul></div>
+      </div>
+    </div>
+  </section>
+  <footer data-t="footer">الطلبات والخطط بتنضاف وبتتعدّل عن طريق المساعد بالشات فقط.</footer>
+</div>
+
+<div class="offline" id="offline" data-t="offline">ما في اتصال بنظام المصنع.</div>
+<div class="card glass" id="card"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -74,6 +74,19 @@ def main():
 
     # 0. The dashboard page is served by the controller.
     response = client.get("/dashboard")
+    check("the dashboard link opens the 3D page",
+          response.status_code == 302 and response.headers["Location"].endswith("/factory/"), response.headers)
+    page = client.get("/factory/")
+    check("the 3D page loads", page.status_code == 200 and b"app.js" in page.data, page.status_code)
+    script = client.get("/factory/app.js")
+    check("its scripts are served as JavaScript",
+          script.status_code == 200 and script.mimetype == "text/javascript", script.mimetype)
+    check("it gets live data, not the samples",
+          b"LiveFactory" in (live := client.get("/factory/data.js").data) and b"SAMPLE_JOBS" not in live)
+    check("the samples stay in the standalone page",
+          b"SAMPLE_JOBS" in client.get("/static/factory3d/data.js").data)
+    check("the 3D page serves only its own folder", client.get("/factory/../../controller.py").status_code == 404)
+    response = client.get("/dashboard/classic")
     check(
         "dashboard page loads",
         response.status_code == 200 and b"SolarFlow" in response.data,
