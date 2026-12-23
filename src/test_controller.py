@@ -79,12 +79,15 @@ def main():
     page = client.get("/factory/")
     check("the 3D page loads", page.status_code == 200 and b"app.js" in page.data, page.status_code)
     script = client.get("/factory/app.js")
+    daily = client.get("/static/factory3d-daily/app.js").data
+    check("it is the daily version, not the one for the video",
+          script.data == daily and daily != client.get("/static/factory3d/app.js").data)
     check("its scripts are served as JavaScript",
           script.status_code == 200 and script.mimetype == "text/javascript", script.mimetype)
     check("it gets live data, not the samples",
           b"LiveFactory" in (live := client.get("/factory/data.js").data) and b"SAMPLE_JOBS" not in live)
     check("the samples stay in the standalone page",
-          b"SAMPLE_JOBS" in client.get("/static/factory3d/data.js").data)
+          b"SAMPLE_JOBS" in client.get("/static/factory3d-daily/data.js").data)
     check("the 3D page serves only its own folder", client.get("/factory/../../controller.py").status_code == 404)
     response = client.get("/dashboard/classic")
     check(
