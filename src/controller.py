@@ -36,7 +36,7 @@ import threading
 from datetime import datetime, timedelta, time as dt_time
 from pathlib import Path
 
-from flask import Flask, g, jsonify, request
+from flask import Flask, g, jsonify, redirect, request, send_from_directory
 
 try:
     # ``flask run`` loads .env itself when python-dotenv is installed.
@@ -701,8 +701,25 @@ def get_schedule():
 
 @app.get("/dashboard")
 def dashboard():
-    """Read-only factory dashboard. It never changes the factory state."""
+    """The factory dashboard: the 3D page, on live data."""
+    return redirect("/factory/")
+
+
+@app.get("/dashboard/classic")
+def classic_dashboard():
+    """The earlier, simpler dashboard. It works on devices without 3D."""
     return app.send_static_file("dashboard.html")
+
+
+@app.get("/factory/")
+@app.get("/factory/<path:name>")
+def factory_page(name: str = "index.html"):
+    """The 3D page from static/factory3d, with live data instead of samples."""
+    folder = "factory3d-live" if name == "data.js" else "factory3d"
+    # Some Windows machines report .js as plain text, which browsers refuse
+    # to run as a module.
+    mimetype = "text/javascript" if name.endswith(".js") else None
+    return send_from_directory(Path(app.static_folder) / folder, name, mimetype=mimetype)
 
 
 @app.post("/clock")

@@ -70,7 +70,7 @@ def test_password():
                   response.status_code == 401 and "Basic" in response.headers.get("WWW-Authenticate", ""),
                   response.status_code)
         check("nothing changed", clock() == before)
-        for path in ("/dashboard", "/machines", "/clock", "/schedule"):
+        for path in ("/factory/", "/dashboard/classic", "/machines", "/clock", "/schedule"):
             check(f"looking at {path} is open", client.get(path).status_code == 200)
         check("the meter sync is open", client.post("/solar/sync").status_code == 200)
         check("a wrong password is refused",
