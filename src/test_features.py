@@ -400,6 +400,46 @@ def test_notices() -> None:
               not any(t.startswith("☀️") for t in notices.collect(context, state, "en")))
 
 
+def test_weather_messages() -> None:
+    import notices
+
+    with fresh_factory():
+        def told(lang: str, action) -> list[str]:
+            before = get_json(f"{BASE}/changes?since=0")["revision"]
+            action()
+            return notices.weather_messages(get_json(f"{BASE}/changes?since={before}")["changes"], lang)
+
+        def add(start: str, end: str, percent: float):
+            return lambda: CLIENT.post("/weather/events", json={"start": start, "end": end, "percent": percent})
+
+        down = told("ar", add("2026-12-17T08:00", "2026-12-18T08:00", 30))
+        check("a cloudy change is told with no approved plan", len(down) == 1 and "تغيّر الطقس فجأة" in down[0]
+              and "30%" in down[0] and "8:00 ص" in down[0] and "الخطة" not in down[0], down)
+        check("the weather message names no event and no simulation",
+              "EV-" not in down[0] and "محاكاة" not in down[0], down)
+        up = told("en", add("2026-12-17T08:00", "2026-12-18T08:00", 150))
+        check("a sunnier change is told as a rise", len(up) == 1 and "changed suddenly" in up[0]
+              and "rose to 150%" in up[0], up)
+        check("a change for hours already passed is silent",
+              told("ar", add("2026-12-15T08:00", "2026-12-15T12:00", 30)) == [])
+        one = told("en", lambda: CLIENT.delete("/weather/events/EV-1"))
+        check("removing one change is told", len(one) == 1 and "no longer applies" in one[0], one)
+        rest = told("en", lambda: CLIENT.delete("/weather/events"))
+        check("clearing the changes is told once", len(rest) == 1 and "no longer applies" in rest[0], rest)
+
+    with fresh_factory() as context:
+        run_tool("add_order", {"name": "أبو محمد", "units": 200, "deadline": "2026-12-18T18:00",
+                               "priority": 1}, context)
+        plan_and_approve(context)
+        before = get_json(f"{BASE}/changes?since=0")["revision"]
+        CLIENT.post("/weather/events", json={"start": "2026-12-16T08:00", "end": "2026-12-17T08:00", "percent": 95})
+        changes = get_json(f"{BASE}/changes?since={before}")["changes"]
+        told_plan = notices.weather_messages(changes, "ar")
+        check("with an approved plan the message says it is being checked",
+              len(told_plan) == 1 and "الخطة المعتمدة" in told_plan[0], told_plan)
+        check("a small loss still sends no comparison", agent.react_to_changes(changes, context) == [])
+
+
 def test_what_if() -> None:
     with fresh_factory() as context:
         run_tool("add_order", {"name": "أبو محمد", "units": 200, "deadline": "2026-12-17T18:00",
@@ -474,6 +514,7 @@ def main() -> None:
     test_status_explain_and_done()
     test_reject_reason_message()
     test_notices()
+    test_weather_messages()
     test_what_if()
     test_weird_inputs()
     print("\nAll feature tests passed.")

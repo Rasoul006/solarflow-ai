@@ -188,7 +188,8 @@ def record_change(kind: str, detail: str, **extra) -> None:
     """Note an operator change to the simulated world.
 
     ``extra`` carries structured fields (for machines: machine_id, action,
-    start, end, reason, source) so the bot can word its own notice.
+    start, end, reason, source; for weather: action, start, end, percent) so
+    the bot can word its own notice.
     """
     STATE["revision"] += 1
     STATE["changes"].append(
@@ -832,6 +833,7 @@ def add_weather_event():
         "weather",
         f"weather event {event['id']} added: solar {event['percent']:g}% of forecast, "
         f"{event['start']} to {event['end']}",
+        action="add", start=event["start"], end=event["end"], percent=event["percent"],
     )
     return jsonify({"event": event, "events": STATE["weather_events"]}), 201
 
@@ -840,7 +842,11 @@ def add_weather_event():
 def clear_weather_events():
     """Remove every simulated weather event."""
     if STATE["weather_events"]:
-        record_change("weather", "all weather events removed")
+        record_change(
+            "weather", "all weather events removed", action="remove",
+            start=min(e["start"] for e in STATE["weather_events"]),
+            end=max(e["end"] for e in STATE["weather_events"]),
+        )
     STATE["weather_events"].clear()
     return jsonify({"events": []})
 
@@ -848,11 +854,12 @@ def clear_weather_events():
 @app.delete("/weather/events/<event_id>")
 def delete_weather_event(event_id):
     """Remove one simulated weather event."""
-    before = len(STATE["weather_events"])
-    STATE["weather_events"][:] = [e for e in STATE["weather_events"] if e["id"] != event_id]
-    if len(STATE["weather_events"]) == before:
+    removed = next((e for e in STATE["weather_events"] if e["id"] == event_id), None)
+    if removed is None:
         raise RequestError(f"unknown event {event_id}", 404)
-    record_change("weather", f"weather event {event_id} removed")
+    STATE["weather_events"].remove(removed)
+    record_change("weather", f"weather event {event_id} removed", action="remove",
+                  start=removed["start"], end=removed["end"])
     return jsonify({"events": STATE["weather_events"]})
 
 

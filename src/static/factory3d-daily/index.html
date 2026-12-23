@@ -71,18 +71,9 @@
 
   /* Hero */
   .hero { align-items: flex-end; padding-bottom: 28px; }
-  .hero .strip { width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 14px; }
-  .stat { padding: 8px 12px; }
-  .stat .name { color: var(--muted); font-size: .85rem; }
-  .stat .value { font-size: 1.9rem; font-weight: 700; font-variant-numeric: tabular-nums; direction: ltr; text-align: start; line-height: 1.2; }
-  .stat .value small { font-size: .8rem; color: var(--muted); font-weight: 400; margin-inline-start: 4px; }
-  [dir="rtl"] .stat .value { text-align: right; }
-  .stat.solar .value { color: var(--sun); }
   .value.hot { color: var(--red); }
   .value.clean { color: var(--green); }
-  .scroll-cue { grid-column: 1 / -1; text-align: center; color: var(--muted); font-size: .85rem; }
-  .scroll-cue b { display: inline-block; animation: bob 1.6s ease-in-out infinite; }
-  @keyframes bob { 50% { transform: translateY(5px); } }
+  .scroll-cue { margin: 0; text-align: center; color: var(--muted); font-size: .85rem; }
 
   /* Energy */
   .meter { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 12px; }
@@ -177,7 +168,6 @@
   .offline.show { display: block; }
 
   @media (max-width: 900px) {
-    .hero .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     section, section.end { justify-content: center; }
     .cols, .two { grid-template-columns: minmax(0, 1fr); }
     .panel.power-strip { flex-direction: column; align-items: stretch; gap: 8px; }
@@ -192,7 +182,6 @@
   }
   @media (prefers-reduced-motion: reduce) {
     html { scroll-behavior: auto; }
-    .scroll-cue b { animation: none; }
   }
 
   /* ---- Daily layout: the factory on one side (60%), the text on the other (40%).
@@ -213,7 +202,6 @@
   .panel, .panel.wide { width: 100%; }
   .page .glass { background: rgba(255,255,255,.03); backdrop-filter: none; -webkit-backdrop-filter: none; box-shadow: none; }
   .topbar .glass { background: rgba(11,19,34,.92); }
-  .hero .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .panel.power-strip { flex-direction: column; align-items: stretch; gap: 10px; padding: 22px; }
   .cols { grid-template-columns: minmax(0, 1fr); }
   footer { padding-inline: 28px; }
@@ -249,6 +237,7 @@
   .topbar .glass { background: #111b2e; flex-wrap: wrap; }
   /* No empty screens between the parts: each part is as tall as its content. */
   section, section.hero { min-height: 0; padding: 22px 28px; justify-content: flex-start; }
+  section.hero { padding-bottom: 0; align-items: flex-start; }
   .card { scroll-margin-top: 110px; }
   @media (max-width: 900px) {
     .view-reset, .street-btn { top: 8px; }
@@ -286,15 +275,9 @@
     </div>
   </div>
 
-  <!-- 1. The whole factory -->
+  <!-- 1. The whole factory: only how to use it, the numbers are in the next part -->
   <section class="hero" data-shot="hero">
-    <div class="strip glass">
-      <div class="stat"><div class="name" data-t="load">الحمل</div><div class="value"><span id="heroLoad">0</span><small>kW</small></div></div>
-      <div class="stat solar"><div class="name" data-t="solar">الطاقة الشمسية</div><div class="value"><span id="heroSolar">0</span><small>kW</small></div></div>
-      <div class="stat"><div class="name" data-t="grid">الشبكة</div><div class="value" id="heroGridValue"><span id="heroGrid">0</span><small>kW</small></div></div>
-      <div class="stat"><div class="name" data-t="machinesRunning">آلات شغالة</div><div class="value" id="runningCount">0 / 4</div></div>
-      <div class="scroll-cue"><span data-t="scrollCue">انزل لتتجول بالمصنع</span> <b>↓</b></div>
-    </div>
+    <p class="scroll-cue" data-t="scrollCue">اسحب المصنع لتلفّه، وكبّس على أي آلة لتشوف مهامها</p>
   </section>
 
   <!-- 2. Energy: the camera looks at the solar field -->
