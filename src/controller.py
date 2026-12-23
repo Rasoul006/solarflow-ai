@@ -714,8 +714,11 @@ def classic_dashboard():
 @app.get("/factory/")
 @app.get("/factory/<path:name>")
 def factory_page(name: str = "index.html"):
-    """The 3D page from static/factory3d, with live data instead of samples."""
-    folder = "factory3d-live" if name == "data.js" else "factory3d"
+    """The daily 3D page, with live data instead of samples.
+
+    static/factory3d is the version for the video; it is not served here.
+    """
+    folder = "factory3d-live" if name == "data.js" else "factory3d-daily"
     # Some Windows machines report .js as plain text, which browsers refuse
     # to run as a module.
     mimetype = "text/javascript" if name.endswith(".js") else None
