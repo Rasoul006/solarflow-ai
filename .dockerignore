@@ -1,0 +1,8 @@
+.git
+.env
+venv
+reports
+**/__pycache__
+data/*.db
+data/solar_curve.json
+data/factory_state.json*

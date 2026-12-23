@@ -130,4 +130,5 @@ About 1,000 automated checks (the count varies slightly with the solver), no API
 
 - [docs/TECHNICAL_DESCRIPTION.md](docs/TECHNICAL_DESCRIPTION.md): architecture, tools, LLM choice, approval point, monthly cost
 - [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md): every data source and its category
+- [docs/ONLINE.md](docs/ONLINE.md): running everything online on a host such as Railway
 - [docs/RUNNING.md](docs/RUNNING.md): Telegram setup, all settings, tests, file map, troubleshooting

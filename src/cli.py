@@ -100,6 +100,10 @@ def prepare_environment(env: dict | None = None) -> dict:
     if not env.get("SOLARFLOW_DB", "").strip():
         env["SOLARFLOW_DB"] = str(DEMO_DB)
         notes["demo_db"] = str(DEMO_DB)
+    # The terminal demo is local: ignore the online settings in .env. (Empty,
+    # not removed, so the controller does not load them from .env again.)
+    for name in ("DASHBOARD_PASSWORD", "REAL_CLOCK", "FACTORY_STATE_FILE"):
+        env[name] = ""
     return notes
 
 

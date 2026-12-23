@@ -2,7 +2,7 @@
 
 This is a small web server that pretends to be a factory. It keeps the
 machine states and the simulated clock in memory, so restarting the server
-resets everything.
+resets everything, unless ``FACTORY_STATE_FILE`` names a file to keep them in.
 
 Run it from the project root:
 
@@ -15,6 +15,14 @@ function returning a fixed answer.
 The controller is also the enforcement point for the human approval step.
 A plan is only queued when the request carries a valid, unused approval
 that was created by the manager through ``POST /approve``.
+
+Optional settings for running it online (all off by default, see
+``src/serve.py``):
+
+- ``DASHBOARD_PASSWORD``: every change needs this password (HTTP Basic,
+  any user name); looking at the dashboard stays open.
+- ``REAL_CLOCK=1``: the factory clock moves one hour with every real hour.
+- ``FACTORY_STATE_FILE``: the factory state survives a restart.
 """
 
 from __future__ import annotations
@@ -24,10 +32,11 @@ import json
 import math
 import os
 import sys
+import threading
 from datetime import datetime, timedelta, time as dt_time
 from pathlib import Path
 
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 
 try:
     # ``flask run`` loads .env itself when python-dotenv is installed.
@@ -107,7 +116,70 @@ STATE = {
     # Machine stops (broken or in maintenance): from-to ranges in which a
     # machine produces nothing. ``end`` None means until it is repaired.
     "downtime": [],
+    # REAL_CLOCK only: the last real hour the clock has already followed.
+    "real_hour": current_hour(),
 }
+
+# One request at a time: a request may advance the clock and save the state.
+STATE_LOCK = threading.Lock()
+
+
+def real_clock_on() -> bool:
+    return os.environ.get("REAL_CLOCK", "").strip() == "1"
+
+
+def state_file() -> Path | None:
+    value = os.environ.get("FACTORY_STATE_FILE", "").strip()
+    return Path(value) if value else None
+
+
+def _encode(value):
+    if isinstance(value, datetime):
+        return {"$datetime": value.isoformat()}
+    raise TypeError(f"cannot save {type(value).__name__}")
+
+
+def _decode(item: dict):
+    return datetime.fromisoformat(item["$datetime"]) if "$datetime" in item else item
+
+
+def save_state() -> None:
+    """Write the factory state to FACTORY_STATE_FILE, if one is set.
+
+    The new file replaces the old one in one step, so a crash while saving
+    leaves the last good state.
+    """
+    path = state_file()
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump({"state": STATE, "machines": MACHINES}, handle, default=_encode, ensure_ascii=False)
+    os.replace(temporary, path)
+
+
+def load_state() -> bool:
+    """Restore the state saved by ``save_state``. False when there is none.
+
+    A damaged file stops the start with an error instead of silently
+    dropping approved work.
+    """
+    path = state_file()
+    if path is None or not path.exists():
+        return False
+    with path.open(encoding="utf-8") as handle:
+        saved = json.load(handle, object_hook=_decode)
+    STATE.update(saved["state"])
+    for machine_id, machine in saved["machines"].items():
+        if machine_id in MACHINES:
+            # Power and speed always come from data/factory.json.
+            fixed = {key: MACHINES[machine_id][key] for key in ("power_kw", "units_per_hour")}
+            MACHINES[machine_id].update({**machine, **fixed})
+    return True
+
+
+load_state()
 
 MAX_CHANGES = 100
 
@@ -433,6 +505,74 @@ def check_overlaps(prepared: list[dict], replaced_plan: str | None = None) -> No
                     )
 
 
+# These POST routes are open without the dashboard password: approving and
+# scheduling have their own check (MANAGER_KEY and the approval), and a meter
+# sync only reads the forecast (the dashboard calls it when it loads).
+OPEN_ENDPOINTS = {"approve", "schedule", "start_machine", "sync_solar"}
+
+
+def password_ok() -> bool:
+    """True when the request carries the dashboard password, or none is set."""
+    password = os.environ.get("DASHBOARD_PASSWORD", "").strip()
+    if not password:
+        return True
+    supplied = request.authorization.password if request.authorization else None
+    return hmac.compare_digest((supplied or "").encode("utf-8"), password.encode("utf-8"))
+
+
+@app.before_request
+def guard_and_follow_clock():
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        # The browser remembers the password, so another site must not be
+        # able to send a change on the operator's behalf.
+        if request.headers.get("Sec-Fetch-Site") == "cross-site":
+            return jsonify({"error": "changes from another site are not allowed"}), 403
+        if request.endpoint not in OPEN_ENDPOINTS and not password_ok():
+            response = jsonify({"error": "the dashboard password is required"})
+            # Browsers show their own password box for this header.
+            response.headers["WWW-Authenticate"] = 'Basic realm="SolarFlow", charset="UTF-8"'
+            return response, 401
+    STATE_LOCK.acquire()
+    g.has_lock = True
+    follow_real_clock()
+    return None
+
+
+@app.after_request
+def save_after_change(response):
+    if g.get("has_lock") and request.method not in ("GET", "HEAD", "OPTIONS"):
+        save_state()
+    return response
+
+
+@app.teardown_request
+def release_lock(_error=None):
+    if g.pop("has_lock", False):
+        STATE_LOCK.release()
+
+
+def follow_real_clock() -> None:
+    """With REAL_CLOCK=1, advance the factory by the real hours that passed.
+
+    Checked on every request (the bot asks every few seconds), so hours that
+    passed while the server was off are caught up too. Jumping ahead on the
+    dashboard still works; the clock then goes on from there.
+    """
+    if not real_clock_on():
+        return
+    now = current_hour()
+    hours = int((now - STATE["real_hour"]).total_seconds() // 3600)
+    if hours <= 0:
+        return
+    STATE["real_hour"] = now
+    advance(hours)
+    try:
+        update_solar_meter()
+    except RequestError as error:
+        print(f"[clock] solar meter not updated: {error.message}")
+    save_state()
+
+
 @app.errorhandler(RequestError)
 def handle_request_error(error: RequestError):
     return jsonify({"error": error.message}), error.status
@@ -586,6 +726,11 @@ def sync_solar():
     follows the real forecast plus any weather event. There is no manual
     override.
     """
+    return jsonify(update_solar_meter())
+
+
+def update_solar_meter() -> dict:
+    """Read the forecast for the clock's hour into the PV meter."""
     clock = STATE["clock"]
     solar_config = FACTORY["solar"]
     try:
@@ -595,12 +740,12 @@ def sync_solar():
             loss_factor=float(solar_config["loss_factor"]),
         )
     except (KeyError, TypeError, ValueError) as error:
-        return jsonify({"error": f"could not read solar settings: {error}"}), 500
+        raise RequestError(f"could not read solar settings: {error}", 500)
 
     hour = clock.strftime("%Y-%m-%dT%H:00")
     match = next((item for item in curve if item["time"] == hour), None)
     if match is None:
-        return jsonify({"error": f"no forecast entry for {hour}"}), 404
+        raise RequestError(f"no forecast entry for {hour}", 404)
 
     solar_kw = float(match["solar_kw"])
     percent = event_percent(hour)
@@ -608,16 +753,14 @@ def sync_solar():
         max_kw = float(solar_config["peak_kw"]) * float(solar_config["loss_factor"])
         solar_kw = round(min(solar_kw * percent / 100.0, max_kw), 3)
     STATE["solar_kw"] = solar_kw
-    return jsonify(
-        {
-            "clock": iso(clock),
-            "solar_kw": solar_kw,
-            "forecast_solar_kw": match["solar_kw"],
-            "weather_event_percent": percent,
-            "source": curve.source,
-            "meter": meter(),
-        }
-    )
+    return {
+        "clock": iso(clock),
+        "solar_kw": solar_kw,
+        "forecast_solar_kw": match["solar_kw"],
+        "weather_event_percent": percent,
+        "source": curve.source,
+        "meter": meter(),
+    }
 
 
 @app.get("/changes")
@@ -976,6 +1119,19 @@ def tick():
     if hours < 0 or hours > 168:
         return jsonify({"error": "hours must be between 0 and 168"}), 400
 
+    advance(hours)
+    return jsonify(
+        {
+            "clock": iso(STATE["clock"]),
+            "machines": [machine_public(m) for m in MACHINES.values()],
+            "meter": meter(),
+            "history": STATE["history"][-10:],
+        }
+    )
+
+
+def advance(hours: int) -> None:
+    """Move the clock forward hour by hour and let machines produce."""
     for _ in range(hours):
         # 1. Machines that are running produce for the hour that starts now.
         for machine in MACHINES.values():
@@ -1019,15 +1175,6 @@ def tick():
         for machine in MACHINES.values():
             refresh_machine_view(machine)
 
-    return jsonify(
-        {
-            "clock": iso(STATE["clock"]),
-            "machines": [machine_public(m) for m in MACHINES.values()],
-            "meter": meter(),
-            "history": STATE["history"][-10:],
-        }
-    )
-
 
 @app.post("/reset")
 def reset():
@@ -1035,11 +1182,11 @@ def reset():
 
     An optional body ``{"clock": "2026-12-16T08:00"}`` sets a new start time,
     or ``{"clock": "now"}`` the real current hour. Without a body the clock
-    returns to the last start time.
+    returns to the last start time (with REAL_CLOCK=1: to the real hour).
     """
     data = request.get_json(silent=True) or {}
     value = data.get("clock")
-    if value == "now":
+    if value == "now" or (value is None and real_clock_on()):
         STATE["start_clock"] = current_hour()
     elif value is not None:
         STATE["start_clock"] = parse_clock(value)

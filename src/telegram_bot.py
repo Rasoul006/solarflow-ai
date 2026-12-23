@@ -177,13 +177,34 @@ WELCOME_TEXT = welcome_text("en")  # Kept for older imports and tests.
 CHANGE_POLL_SECONDS = float(os.getenv("CHANGE_POLL_SECONDS", "30") or 0)
 
 
+async def refuse_stranger(update: Update) -> bool:
+    """Tell anyone but the manager that the bot is private. True when refused.
+
+    Every message costs model credit and can change orders, so with
+    MANAGER_USER_ID set only that person is served.
+    """
+    user_id = update.effective_user.id
+    if is_manager(user_id):
+        return False
+    if getattr(update, "message", None) is not None:
+        await send_with_retry(lambda: update.message.reply_text(
+            "⛔ هالبوت خاص بمدير المصنع.\nThis bot is private to the factory manager.\n"
+            f"Telegram ID: {user_id}"
+        ))
+    return True
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await refuse_stranger(update):
+        return
     lang = await asyncio.to_thread(texts.manager_language, update.effective_user.id)
     await send_with_retry(lambda: update.message.reply_text(welcome_text(lang)))
 
 
 async def new_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/new: forget the conversation and start fresh."""
+    if await refuse_stranger(update):
+        return
     await asyncio.to_thread(forget_conversation, update.effective_user.id)
     await send_with_retry(
         lambda: update.message.reply_text("🆕 New conversation. Earlier messages are forgotten.")
@@ -215,6 +236,8 @@ def reason_keyboard(plan_id: str, lang: str) -> InlineKeyboardMarkup:
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Send the manager's text to the real agent and show its answer."""
+    if await refuse_stranger(update):
+        return
     user_id = update.effective_user.id
     text = update.message.text or ""
     user_data = getattr(context, "user_data", None)
