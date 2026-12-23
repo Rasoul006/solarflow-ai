@@ -64,19 +64,6 @@
   .power-strip .kicker { margin: 0 0 2px; }
   .power-side { display: flex; flex-direction: column; gap: 6px; max-width: 420px; }
   .power-side p { margin: 0; font-size: .85rem; color: var(--muted); }
-  .tag .power { display: none; }
-  body.power-view .tag { flex-direction: column; align-items: stretch; gap: 6px; padding: 8px 12px; border-radius: 14px; min-width: 150px; }
-  body.power-view .tag .power { display: flex; flex-direction: column; gap: 5px; }
-  .tag .head { display: inline-flex; align-items: center; gap: 6px; }
-  .tag .kw { font-size: 1.05rem; font-weight: 700; direction: ltr; text-align: center; }
-  .tag .split, .tag .nums { direction: ltr; }
-  .tag .split { display: flex; height: 6px; border-radius: 999px; overflow: hidden; background: rgba(255,255,255,.1); }
-  .tag .split b { display: block; height: 100%; transition: width .4s; }
-  .tag .split .s { background: var(--sun); }
-  .tag .split .g { background: var(--red); }
-  .tag .nums { display: flex; justify-content: space-between; gap: 10px; font-size: .75rem; color: var(--muted); }
-  .tag .nums .sv { color: var(--sun); }
-  .tag .nums .gv { color: #ff8a8e; }
   .panel { width: min(440px, 100%); padding: 22px; display: flex; flex-direction: column; gap: 14px; }
   .panel.wide { width: min(980px, 100%); }
   .kicker { color: var(--sun); font-weight: 700; font-size: .85rem; margin: 0; }
@@ -160,10 +147,6 @@
   h3 { margin: 0; font-size: 1rem; }
   footer { position: relative; max-width: 1400px; margin: 0 auto; padding: 0 clamp(12px, 2vw, 24px) 30px; color: var(--muted); font-size: .85rem; text-align: center; text-shadow: 0 1px 4px #000; }
 
-  /* Small machine pills over the scene */
-  .tag { position: fixed; z-index: 0; transform: translate(-50%, -100%); pointer-events: none; display: inline-flex; align-items: center; gap: 6px;
-    padding: 3px 10px; border-radius: 999px; background: var(--glass-strong); border: 1px solid var(--line); font-size: .78rem; font-weight: 700; transition: opacity .2s; }
-  .tag i { width: 8px; height: 8px; border-radius: 50%; }
 
   /* Hover card */
   .card { position: fixed; z-index: 5; left: 50%; bottom: 16px; width: min(1000px, calc(100vw - 24px)); padding: 14px 18px; pointer-events: none; opacity: 0; transform: translate(-50%, 8px); transition: opacity .15s, transform .15s;
@@ -205,9 +188,6 @@
     .brand p { display: none; }
     section { padding-top: 24px; }
     section.hero { padding-top: 200px; }
-    body.power-view .tag { min-width: 72px; padding: 5px 8px; gap: 4px; }
-    .tag .nums { display: none !important; }
-    .tag .kw { font-size: .85rem; }
     .card { grid-template-columns: 1fr; gap: 8px; bottom: 8px; max-height: 50vh; overflow: hidden; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -245,7 +225,6 @@
   body.card-open .power-strip { opacity: 1; }
   @media (max-width: 900px) {
     #scene { width: 100vw; height: 42vh; z-index: 2; left: 0; right: 0; }
-    #tags .tag { z-index: 3; }
     .page { width: 100%; border: 0; padding-top: 42vh; }
     .topbar { width: 100%; position: relative !important; padding-top: 10px; }
     .topbar .brand p { display: none; }
@@ -259,6 +238,11 @@
     border: 1px solid var(--line); background: rgba(11,19,34,.85); color: #fff; font-size: 1.2rem; cursor: pointer; }
   [dir="rtl"] .view-reset { left: 14px; }
   [dir="ltr"] .view-reset { right: 14px; }
+  .street-btn { position: fixed; top: 14px; z-index: 5; height: 40px; padding: 0 14px; border-radius: 12px;
+    border: 1px solid var(--line); background: rgba(11,19,34,.85); color: #fff; font: inherit; font-size: .85rem; cursor: pointer; }
+  .street-btn[aria-pressed="true"] { background: #1f7a4d; border-color: #3ddc84; }
+  [dir="rtl"] .street-btn { left: 62px; }
+  [dir="ltr"] .street-btn { right: 62px; }
   /* The top bar sits in the text column with a solid background, nothing shows through it. */
   .topbar, [dir="rtl"] .topbar, [dir="ltr"] .topbar { position: sticky !important; top: 0; left: auto; right: auto; width: auto;
     padding: 12px 20px; background: #0b1322; border-bottom: 1px solid var(--line); }
@@ -267,7 +251,7 @@
   section, section.hero { min-height: 0; padding: 22px 28px; justify-content: flex-start; }
   .card { scroll-margin-top: 110px; }
   @media (max-width: 900px) {
-    .view-reset { top: 8px; }
+    .view-reset, .street-btn { top: 8px; }
     .topbar, [dir="rtl"] .topbar, [dir="ltr"] .topbar { position: relative !important; top: auto; padding: 8px 12px; }
     section, section.hero { min-height: 0; padding: 18px 16px; }
   }
@@ -278,8 +262,8 @@
 </head>
 <body>
 <canvas id="scene"></canvas>
-<div id="tags"></div>
 <button type="button" class="view-reset" id="viewReset" data-t-title="viewReset" title="رجّع المنظر">⟲</button>
+<button type="button" class="street-btn" id="streetBtn" aria-pressed="false"><span aria-hidden="true">🚗</span> <span data-t="street">سيارات وناس</span></button>
 
 <div class="page">
   <div class="topbar">

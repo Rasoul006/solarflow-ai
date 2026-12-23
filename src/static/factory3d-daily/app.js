@@ -701,22 +701,26 @@ function makeCar(color, truck = false) {
   car.add(box(0.05, 0.16, 1.1, headMat, len / 2 + 0.01, 0.6, 0), box(0.05, 0.14, 1.1, tailMat, -len / 2 - 0.01, 0.6, 0));
   return car;
 }
+// Cars and workers share one group, so the street button shows or hides them together.
+const street = new THREE.Group();
+street.visible = false;
+island.add(street);
 const traffic = [];
-for (let i = 0; i < 0; i += 1) { // no traffic in the daily version
+for (let i = 0; i < 6; i += 1) {
   const dir = i % 2 === 0 ? 1 : -1;
   const car = makeCar(CAR_COLORS[i % CAR_COLORS.length], i === 3);
   car.position.set(-26 + i * 9, 0.14, ROAD_Z + (dir > 0 ? 1.1 : -1.1));
   car.rotation.y = dir > 0 ? 0 : Math.PI;
   car.userData.dir = dir;
   car.userData.speed = 3.2 + (i % 3) * 0.9;
-  island.add(car);
+  street.add(car);
   traffic.push(car);
 }
-for (let i = 0; i < 0; i += 1) { // no parked cars in the daily version
+for (let i = 0; i < 4; i += 1) { // parked
   const car = makeCar(CAR_COLORS[(i + 2) % CAR_COLORS.length]);
   car.rotation.y = Math.PI / 2;
   car.position.set(-20.2 + i * 2.6 + (i > 1 ? 2.6 : 0), 0.13, 16.6);
-  island.add(car);
+  street.add(car);
 }
 
 // Workers in hard hats walking between the parking lot and the hall.
@@ -725,8 +729,7 @@ const skin = new THREE.MeshStandardMaterial({ color: 0xc89b7b, roughness: 0.8 })
 const vest = new THREE.MeshStandardMaterial({ color: 0xff8a1f, roughness: 0.7, emissive: 0x331400 });
 const trousers = new THREE.MeshStandardMaterial({ color: 0x27354a, roughness: 0.8 });
 const helmet = new THREE.MeshStandardMaterial({ color: 0xffd23f, roughness: 0.4 });
-const PATHS = []; // no workers in the daily version
-const UNUSED_PATHS = [
+const PATHS = [
   [[-18, 15.2], [-2, 15.2]], [[2, 15.2], [18, 15.2]], [[-22, 18.9], [-8, 18.9]],
   [[22.5, 2], [22.5, 13]], [[-22.5, 13], [-22.5, 1]], [[6, 18.9], [20, 18.9]],
 ];
@@ -740,7 +743,7 @@ PATHS.forEach((path, i) => {
   p.add(hat);
   p.scale.setScalar(1.15);
   p.userData = { path, t: i / PATHS.length, speed: 0.05 + (i % 3) * 0.015, legL, legR };
-  island.add(p);
+  street.add(p);
   workers.push(p);
 });
 
@@ -766,7 +769,7 @@ lowBuilding(7, 3.6, 5, -27, 4, 0x8d97a6, 0x55606f);
 lowBuilding(5, 2.6, 4, 26.5, -3, 0xd8d2c4, 0x7a6f5c);
 lowBuilding(4, 2.2, 3.5, 25.5, 2.4, 0xa8b3c2, 0x4f5a6a);
 
-function animateTown(dt, night) {
+function animateStreet(dt) {
   for (const car of traffic) {
     car.position.x += car.userData.dir * car.userData.speed * dt;
     if (car.position.x > 27) car.position.x = -27;
@@ -784,6 +787,10 @@ function animateTown(dt, night) {
     d.legL.rotation.x = swing;
     d.legR.rotation.x = -swing;
   }
+}
+
+function animateTown(dt, night) {
+  if (street.visible) animateStreet(dt);
   headMat.color.set(night ? 0xfff2c4 : 0xb9b39a);
   for (const m of windowMats) m.color.set(night ? 0xffd28a : 0x29405f);
 }
@@ -1004,7 +1011,6 @@ function animate() {
   camLook.lerp(goalLook, k);
   camera.lookAt(camLook);
   renderer.render(scene, camera);
-  placeTags();
   placeCard();
   requestAnimationFrame(animate);
 }
@@ -1021,91 +1027,13 @@ function resize() {
 window.addEventListener("resize", () => { resize(); });
 resize();
 
-// ---------------------------------------------------------------- labels and hover card
+// ---------------------------------------------------------------- power note and machine card
 
-const tagBox = $("tags");
-const tags = new Map();
-
-function ensureTag(id) {
-  if (tags.has(id)) return tags.get(id);
-  const node = el("div", "tag");
-  const dot = el("i");
-  const head = el("span", "head");
-  head.append(dot, el("span", "", id));
-  const power = el("div", "power");
-  const kw = el("div", "kw");
-  const split = el("div", "split");
-  const sunBar = el("b", "s");
-  const gridBar = el("b", "g");
-  split.append(sunBar, gridBar);
-  const nums = el("div", "nums");
-  const sunText = el("span", "sv");
-  const gridText = el("span", "gv");
-  nums.append(sunText, gridText);
-  power.append(kw, split, nums);
-  node.append(head, power);
-  tagBox.append(node);
-  const tag = { node, dot, kw, sunBar, gridBar, sunText, gridText };
-  tags.set(id, tag);
-  return tag;
-}
-
-function updateTags() {
-  for (const m of state.machines) {
-    const tag = ensureTag(m.id);
-    tag.dot.style.background = statusColor(m.status);
-    const p = machinePower(m);
-    const pct = (v) => Math.round(v * 100);
-    tag.kw.textContent = p.kw ? `${p.kw.toFixed(0)} kW` : statusLabel(m.status);
-    tag.sunBar.style.width = `${p.kw ? pct(p.sun) : 0}%`;
-    tag.gridBar.style.width = `${p.kw ? 100 - pct(p.sun) : 0}%`;
-    tag.sunText.textContent = p.kw ? `☀ ${pct(p.sun)}% · ${p.sunKw.toFixed(1)} kW` : "";
-    tag.gridText.textContent = p.kw ? `⚡ ${100 - pct(p.sun)}% · ${p.gridKw.toFixed(1)} kW` : "";
-  }
+function updatePowerNote() {
   const mix = powerMix();
   setText("powerNote", mix.load > 0
     ? t("powerNote", { s: Math.round(mix.sun * 100), g: 100 - Math.round(mix.sun * 100) })
     : t("powerIdle"));
-}
-
-const projected = new THREE.Vector3();
-function toScreen(p) {
-  const r = canvas.getBoundingClientRect();
-  return { x: r.left + (p.x * 0.5 + 0.5) * r.width, y: r.top + (-p.y * 0.5 + 0.5) * r.height };
-}
-
-function screenAt(id, height, dz) {
-  const obj = machineObjects.get(id);
-  if (!obj) return null;
-  projected.set(obj.group.position.x, height, obj.group.position.z + dz);
-  projected.project(camera);
-  if (projected.z > 1) return null;
-  return toScreen(projected);
-}
-
-function screenOf(id, height = 7.6) {
-  const obj = machineObjects.get(id);
-  if (!obj) return null;
-  projected.set(obj.group.position.x, height, obj.group.position.z);
-  projected.project(camera);
-  if (projected.z > 1) return null;
-  return {
-    ...toScreen(projected),
-  };
-}
-
-function placeTags() {
-  // In the power view the tags sit in front of the machines, so the power
-  // streams above them stay visible.
-  const below = document.body.classList.contains("power-view");
-  for (const [id, tag] of tags) {
-    const p = below ? screenAt(id, 0.4, 4.2) : screenOf(id);
-    tag.node.style.transform = below ? "translate(-50%, 0)" : "";
-    if (!p) { tag.node.style.opacity = 0; continue; }
-    tag.node.style.opacity = below || (state.hover !== id && state.pinned !== id) ? 1 : 0;
-    tag.node.style.left = `${p.x}px`;
-    tag.node.style.top = `${p.y}px`;
-  }
 }
 
 const card = $("card");
@@ -1323,6 +1251,26 @@ canvas.addEventListener("wheel", (event) => {
 }, { passive: false });
 $("viewReset").addEventListener("click", () => { orbitFromHome(); scrollGoal(); });
 
+// Cars and people: off at first, and the browser remembers the choice.
+const STREET_KEY = "solarflow-street";
+function showStreet(on) {
+  street.visible = on;
+  $("streetBtn").setAttribute("aria-pressed", String(on));
+}
+$("streetBtn").addEventListener("click", () => {
+  showStreet(!street.visible);
+  try {
+    localStorage.setItem(STREET_KEY, street.visible ? "on" : "off");
+  } catch {
+    // Private mode: the choice lasts until reload.
+  }
+});
+try {
+  showStreet(localStorage.getItem(STREET_KEY) === "on");
+} catch {
+  showStreet(false);
+}
+
 // ---------------------------------------------------------------- data → panels
 
 let timeDragging = false;
@@ -1496,7 +1444,7 @@ async function refresh() {
     if (!startInput.value && document.activeElement !== startInput) startInput.value = clock.clock;
     if (!endInput.value && document.activeElement !== endInput) endInput.value = addHours(clock.clock, 48);
 
-    updateTags();
+    updatePowerNote();
     renderMachineList();
     renderTimeline();
     applyToScene();
