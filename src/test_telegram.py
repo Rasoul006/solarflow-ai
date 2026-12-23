@@ -680,7 +680,9 @@ def run_checks() -> None:
     with temp_db():
         responses = [
             {"revision": 3, "changes": []},
-            {"revision": 4, "changes": [{"revision": 4, "kind": "weather", "detail": "weather event EV-1 added"}]},
+            {"revision": 4, "changes": [{"revision": 4, "kind": "weather", "detail": "weather event EV-1 added",
+                                         "action": "add", "at": "2026-12-16T08:00", "percent": 30,
+                                         "start": "2026-12-16T09:00", "end": "2026-12-16T18:00"}]},
             {"revision": 4, "changes": []},
         ]
 
@@ -711,8 +713,9 @@ def run_checks() -> None:
             telegram_bot.react_to_changes = original_react
             telegram_bot.notices.collect, telegram_bot.notices.prime = original_notices
         check("changes from before the bot started are not reported", first == 0 and state["revision"] >= 3)
-        check("a new dashboard change is reported", second == 1 and "EV-1" in bot.sent[0]["text"], bot.sent)
-        check("nothing new, nothing sent", third == 0 and len(bot.sent) == 1 and len(reacted) == 1, bot.sent)
+        check("a new dashboard change is reported", second == 2 and "EV-1" in bot.sent[1]["text"], bot.sent)
+        check("the weather change itself is told first", "تغيّر الطقس فجأة" in bot.sent[0]["text"], bot.sent)
+        check("nothing new, nothing sent", third == 0 and len(bot.sent) == 2 and len(reacted) == 1, bot.sent)
         check("the alert is remembered in the chat",
               database.get_chat_history(42)[-1]["text"].startswith("🔄 Factory change"))
 

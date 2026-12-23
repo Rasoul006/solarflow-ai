@@ -1403,17 +1403,11 @@ async function refresh() {
     const solar = Number(meter.solar_kw) || 0;
     const grid = Number(meter.grid_kw) || 0;
     setText("load", load.toFixed(0));
-    setText("heroLoad", load.toFixed(0));
-    setText("heroSolar", solar.toFixed(0));
-    setText("heroGrid", grid.toFixed(0));
-    $("heroGridValue").classList.toggle("hot", grid > 0);
-    $("heroGridValue").classList.toggle("clean", grid === 0);
     setText("solar", solar.toFixed(0));
     setText("grid", grid.toFixed(0));
     const running = state.machines.filter((m) => m.status === "running").length;
     const scheduled = state.machines.filter((m) => m.status === "scheduled").length;
     setText("loadSub", running ? t("running", { n: running }) : t("noneRunning"));
-    setText("runningCount", `${running} / ${state.machines.length}`);
     $("gridValue").classList.toggle("hot", grid > 0);
     $("gridValue").classList.toggle("clean", grid === 0);
     setText("gridSub", grid > 0 ? t("drawingGrid") : t("noGrid"));

@@ -1,5 +1,6 @@
 """Messages the bot sends by itself: an order finished, an order at risk,
-the morning summary, and machine stops recorded on the dashboard.
+the morning summary, and machine stops and weather changes recorded on the
+dashboard.
 
 Every message is written by Python from the factory's own data (no AI
 model), in the manager's language. Nothing here proposes, approves, or
@@ -44,6 +45,22 @@ T = {
     "machine_back": {
         "ar": "🔧 {machine} رجعت تشتغل. اسألني «في خطة أحسن هلأ؟» إذا بدك أشيك.",
         "en": "🔧 {machine} works again. Ask me \"is there a better plan now?\" if you want me to check.",
+    },
+    "weather_down": {
+        "ar": "🌥 تغيّر الطقس فجأة! الشمس المتوقعة نزلت لـ {percent}% من التوقع الأصلي، من {start} لـ {end}.",
+        "en": "🌥 The weather changed suddenly! Expected solar dropped to {percent}% of the original forecast, from {start} to {end}.",
+    },
+    "weather_up": {
+        "ar": "☀️ تغيّر الطقس فجأة! الشمس المتوقعة طلعت لـ {percent}% من التوقع الأصلي، من {start} لـ {end}.",
+        "en": "☀️ The weather changed suddenly! Expected solar rose to {percent}% of the original forecast, from {start} to {end}.",
+    },
+    "weather_over": {
+        "ar": "🌤 تغيّر الطقس من جديد: التغيير اللي كان من {start} لـ {end} انلغى.",
+        "en": "🌤 The weather changed again: the change from {start} to {end} no longer applies.",
+    },
+    "weather_plan": {
+        "ar": " عم شيّك على الخطة المعتمدة، وإذا الشغل الباقي بيخسر 10% أو أكثر من شمسه ببعتلك مقارنة.",
+        "en": " I am checking the approved plan, and I will send a comparison if the remaining work loses 10% or more of its solar.",
     },
     "morning": {"ar": "☀️ صباح الخير! شغل اليوم {day}:", "en": "☀️ Good morning! Today's work, {day}:"},
     "morning_job": {"ar": "• {machine}: {name} — {units} وحدة، {time}", "en": "• {machine}: {name} — {units} units, {time}"},
@@ -215,6 +232,32 @@ def machine_messages(changes: list[dict], context: agent.AgentContext, lang: str
         })
         on_it = _t("on_it", lang, names="، ".join(names) if lang == "ar" else ", ".join(names)) if names else ""
         messages.append(_t("machine_stopped", lang, machine=machine, until=until, reason=reason, orders=on_it))
+    return messages
+
+
+def weather_messages(changes: list[dict], lang: str) -> list[str]:
+    """Weather changes made on the dashboard, told at once whatever their effect.
+
+    The comparison for the approved plan takes longer and is sent only for a
+    big loss (see forecast_watch), so this message does not wait for it.
+    """
+    messages = []
+    for change in changes:
+        if change.get("kind") != "weather" or not change.get("start") or not change.get("end"):
+            continue
+        if change["end"] <= str(change.get("at", "")):
+            continue  # It only covers hours that have passed.
+        period = {"start": texts.when(change["start"], lang), "end": texts.when(change["end"], lang)}
+        if change.get("action") == "remove":
+            messages.append(_t("weather_over", lang, **period))
+            continue
+        percent = float(change.get("percent", 100))
+        if percent == 100:
+            continue
+        text = _t("weather_down" if percent < 100 else "weather_up", lang, percent=f"{percent:g}", **period)
+        if percent < 100 and database.latest_approved_plan() is not None:
+            text += T["weather_plan"][lang]
+        messages.append(text)
     return messages
 
 

@@ -447,10 +447,13 @@ async def check_changes_once(bot, chat_id: int, state: dict, alerted: set[str]) 
         return 0
     changes = data.get("changes") or []
     sent = 0
+    lang = texts.manager_language(chat_id)
     if changes:
+        # Told first: comparing plans below can take a while.
+        weather = await asyncio.to_thread(notices.weather_messages, changes, lang)
+        sent += await send_alerts(bot, chat_id, [{"message": text} for text in weather])
         alerts = await asyncio.to_thread(react_to_changes, changes, context, alerted)
         sent += await send_alerts(bot, chat_id, alerts)
-    lang = texts.manager_language(chat_id)
     messages = await asyncio.to_thread(notices.collect, context, notice_state, lang, changes)
     sent += await send_alerts(bot, chat_id, [{"message": text} for text in messages])
     return sent
