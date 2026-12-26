@@ -85,7 +85,7 @@ About 1,000 automated checks pass (`src/test_*.py`).
 ## 6. Estimated monthly operating cost
 
 300 requests/month (10/day), ~80k input and 3k output tokens each, each
-carrying the last 20 messages:
+carrying the last 40 messages:
 
 | Item | Per month |
 |---|---:|

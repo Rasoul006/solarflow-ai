@@ -346,7 +346,7 @@ def main() -> None:
         )
         duplicate = run_tool(
             "add_order",
-            {"order_id": "ORD-9", "units": 10, "deadline": "2026-12-16T10:00", "priority": 2},
+            {"order_id": "ORD-9", "units": 20, "deadline": "2026-12-16T10:00", "priority": 2},
             context,
         )
         check("duplicate orders are rejected", "already" in duplicate.get("error", ""), duplicate)
@@ -1285,9 +1285,9 @@ def main() -> None:
         check("/new starts a fresh conversation", len(sixth.messages.calls[0]["messages"]) == 1)
         check("the context is kept per manager", agent.context_for(77) is agent.context_for(77)
               and agent.context_for(77) is not agent.context_for(78))
-        check("history alternation drops a leading reply",
-              agent._history_messages([{"role": "assistant", "text": "a"}, {"role": "user", "text": "b"}])
-              == [{"role": "user", "content": "b"}, {"role": "assistant", "content": "(no reply)"}])
+        kept = agent._history_messages([{"role": "assistant", "text": "a"}, {"role": "user", "text": "b"}])
+        check("history keeps a leading alert behind a user turn",
+              [m["role"] for m in kept] == ["user", "assistant", "user", "assistant"] and kept[1]["content"] == "a", kept)
 
     # 24. Dashboard changes get an answer at once, also when the plan stays.
     with temp_db():

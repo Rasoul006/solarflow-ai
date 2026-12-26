@@ -138,9 +138,15 @@ curl -X DELETE http://127.0.0.1:5000/weather/events
 curl "http://127.0.0.1:5000/changes?since=0"
 ```
 
-The bot keeps the last 20 messages of each manager's chat in the database
-(automatic alerts included), so follow-up questions work. A chat idle for two
-hours starts fresh; `/new` clears it at once.
+The bot keeps the last 40 messages of each manager's chat in the database, plus
+the latest 5 automatic alerts, so follow-up questions work. A chat idle for 12
+hours starts fresh; `/new` clears it at once. Every message also gets the current
+state from the database: the factory time, open and recently finished orders, and
+whether the latest plan card was approved or rejected.
+
+Only one copy of the bot may run per token. With two, each gets part of the
+messages and has its own orders, so the bot seems to forget. It warns the manager
+in the chat when that happens.
 
 ## Approval boundary check
 
@@ -162,6 +168,7 @@ python src/test_controller.py
 python src/test_database.py
 python src/test_agent.py
 python src/test_telegram.py
+python src/test_memory.py
 python src/test_cli.py
 python src/test_solar.py
 python src/test_forecast.py

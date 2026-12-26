@@ -116,7 +116,7 @@ English or Arabic:
 - `Give me the monthly report`: writes `reports/monthly-*.csv` and `.pdf`
 - An off-topic question: the agent politely declines
 
-The agent remembers the last 20 messages; `/new` starts a fresh conversation.
+The agent remembers the last 40 messages; `/new` starts a fresh conversation.
 `/help` lists all chat commands; `/quit` stops.
 
 ## Tests

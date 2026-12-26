@@ -22,11 +22,12 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import NetworkError
+from telegram.error import Conflict, NetworkError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -50,6 +51,7 @@ from agent import (  # No fallback: a missing agent must fail loudly.
     remember_alert,
 )
 from approval import (  # Shared with the terminal chat (src/cli.py).
+    MESSAGE_LIMIT,
     PRIORITY_GUIDE,
     approve_draft,
     approve_plan,
@@ -133,13 +135,40 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         print(f"[network] {type(error).__name__}: {error} (the bot keeps running and retries)")
         return
     print(f"[error] {type(error).__name__}: {error}")
+    if isinstance(error, Conflict):
+        await warn_two_copies(context)
+        return
     message = getattr(update, "effective_message", None)
     if message is not None:
-        await send_with_retry(
-            lambda: message.reply_text(
-                "⚠️ Something went wrong while handling that message. Nothing was started. Please try again."
-            )
-        )
+        user = getattr(update, "effective_user", None)
+        lang = await asyncio.to_thread(texts.manager_language, user.id) if user else texts.default_language()
+        await send_with_retry(lambda: message.reply_text(texts.BOT_TEXT["error"][lang]))
+
+
+# Telegram reports a conflict about every 35 seconds while two copies run. A
+# deployment overlaps for a moment only, so one or two are not worth a message.
+CONFLICTS_BEFORE_WARNING = 4
+CONFLICT_WINDOW = 300.0
+CONFLICT_WARNING_EVERY = 3600.0
+
+
+async def warn_two_copies(context) -> bool:
+    """Tell the manager that a second copy of the bot takes some messages."""
+    now = time.monotonic()
+    data = context.bot_data
+    data["conflicts"] = [at for at in data.get("conflicts", []) if now - at < CONFLICT_WINDOW] + [now]
+    warned = data.get("conflict_warned")
+    if len(data["conflicts"]) < CONFLICTS_BEFORE_WARNING or (
+        warned is not None and now - warned < CONFLICT_WARNING_EVERY
+    ):
+        return False
+    manager = os.getenv("MANAGER_USER_ID", "").strip()
+    if not manager.isdigit():
+        return False
+    data["conflict_warned"] = now
+    lang = await asyncio.to_thread(texts.manager_language, int(manager))
+    await send_with_retry(lambda: context.bot.send_message(int(manager), texts.BOT_TEXT["two_copies"][lang]))
+    return True
 
 
 BUTTONS = {"ar": ("✅ موافقة", "❌ رفض"), "en": ("✅ Approve", "❌ Reject")}
@@ -177,6 +206,11 @@ WELCOME_TEXT = welcome_text("en")  # Kept for older imports and tests.
 CHANGE_POLL_SECONDS = float(os.getenv("CHANGE_POLL_SECONDS", "30") or 0)
 
 
+def message_of(update: Update):
+    """The new or edited message of an update."""
+    return getattr(update, "message", None) or getattr(update, "edited_message", None)
+
+
 async def refuse_stranger(update: Update) -> bool:
     """Tell anyone but the manager that the bot is private. True when refused.
 
@@ -186,8 +220,9 @@ async def refuse_stranger(update: Update) -> bool:
     user_id = update.effective_user.id
     if is_manager(user_id):
         return False
-    if getattr(update, "message", None) is not None:
-        await send_with_retry(lambda: update.message.reply_text(
+    message = message_of(update)
+    if message is not None:
+        await send_with_retry(lambda: message.reply_text(
             "⛔ هالبوت خاص بمدير المصنع.\nThis bot is private to the factory manager.\n"
             f"Telegram ID: {user_id}"
         ))
@@ -205,10 +240,17 @@ async def new_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     """/new: forget the conversation and start fresh."""
     if await refuse_stranger(update):
         return
+    lang = await asyncio.to_thread(texts.manager_language, update.effective_user.id)
     await asyncio.to_thread(forget_conversation, update.effective_user.id)
-    await send_with_retry(
-        lambda: update.message.reply_text("🆕 New conversation. Earlier messages are forgotten.")
-    )
+    await send_with_retry(lambda: update.message.reply_text(texts.BOT_TEXT["new_chat"][lang]))
+
+
+async def text_only(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Voice notes, photos, and files get an answer instead of silence."""
+    if await refuse_stranger(update):
+        return
+    lang = await asyncio.to_thread(texts.manager_language, update.effective_user.id)
+    await send_with_retry(lambda: update.message.reply_text(texts.BOT_TEXT["text_only"][lang]))
 
 
 async def send_report(message, path: str) -> None:
@@ -239,18 +281,84 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if await refuse_stranger(update):
         return
     user_id = update.effective_user.id
-    text = update.message.text or ""
+    message = message_of(update)
+    text = message.text or ""
     user_data = getattr(context, "user_data", None)
+    if user_data and user_data.get("card") and texts.is_approval(text) and not agent_lock(user_id).locked():
+        action, card_id = user_data["card"]
+        # An alert after the card may be what the manager is agreeing to.
+        if not await asyncio.to_thread(database.last_message_is_alert, user_id):
+            user_data.pop("card", None)
+            approve = approve_draft if action == "approve_draft" else approve_plan
+            outcome = await asyncio.to_thread(approve, card_id, lang=texts.language_of(text))
+            await send_with_retry(lambda: message.reply_text(outcome))
+            return
     waiting = user_data.pop("reason_for", None) if user_data is not None else None
     if waiting:
         # The manager picked "another reason" and now wrote it.
         await asyncio.to_thread(record_reject_reason, waiting, "other", text)
         text = texts.reason_for_agent(waiting, "other", texts.language_of(text), text)
-    await answer_with_agent(update, update.message, user_id, text)
+    await answer_with_agent(update, message, user_id, text, user_data, about_message(update, message))
 
 
-async def answer_with_agent(update: Update, message, user_id: int, text: str) -> None:
+QUOTE_LIMIT = 600
+
+
+def about_message(update: Update, message) -> str:
+    """What the text alone does not say: it was edited, or it answers an older message."""
+    about = ""
+    if getattr(update, "message", None) is None:
+        about += (
+            "[The manager edited an earlier message; this is its corrected text. Apply only what "
+            "differs from what was already done, and do not add the same order twice.]\n"
+        )
+    replied = getattr(message, "reply_to_message", None)
+    quoted = (getattr(replied, "text", None) or "").strip() if replied is not None else ""
+    if quoted:
+        about += f'[The manager is replying to this earlier message: "{quoted[:QUOTE_LIMIT]}"]\n'
+    return about
+
+
+_AGENT_LOCKS: dict[int, asyncio.Lock] = {}
+_NOTES: set[asyncio.Task] = set()  # Keeps short background sends alive.
+
+
+def agent_lock(user_id: int) -> asyncio.Lock:
+    """One agent run at a time per manager; buttons and commands do not wait for it."""
+    return _AGENT_LOCKS.setdefault(user_id, asyncio.Lock())
+
+
+async def answer_with_agent(update: Update, message, user_id: int, text: str,
+                            user_data: dict | None = None, about: str = "") -> None:
+    """Answer messages in the order they came; say so when one has to wait."""
+    lock = agent_lock(user_id)
+    if lock.locked():
+        # Not awaited: taking the place in the queue must come first.
+        note = asyncio.create_task(
+            send_with_retry(lambda: message.reply_text(texts.BOT_TEXT["queued"][texts.language_of(text)]))
+        )
+        _NOTES.add(note)
+        note.add_done_callback(_NOTES.discard)
+    async with lock:
+        await _answer_with_agent(update, message, user_id, text, user_data, about)
+
+
+def parts(text: str) -> list[str]:
+    """A long reply as several messages, cut at line ends where possible."""
+    pieces = []
+    while len(text) > MESSAGE_LIMIT:
+        cut = text.rfind("\n", MESSAGE_LIMIT // 2, MESSAGE_LIMIT)
+        cut = cut if cut > 0 else MESSAGE_LIMIT
+        pieces.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    return [*pieces, text]
+
+
+async def _answer_with_agent(update: Update, message, user_id: int, text: str,
+                             user_data: dict | None, about: str) -> None:
     """Run the agent on ``text`` and reply under ``message``, with a card if it proposes."""
+    if user_data is not None:
+        user_data.pop("card", None)  # A written approval counts only right after a card.
     lang = texts.language_of(text)
     if text.startswith("[Plan "):
         lang = await asyncio.to_thread(texts.manager_language, user_id)
@@ -259,7 +367,7 @@ async def answer_with_agent(update: Update, message, user_id: int, text: str) ->
     stop_typing = asyncio.Event()
     typing = asyncio.create_task(keep_typing(update, stop_typing))
     try:
-        result = await asyncio.to_thread(ask_agent, user_id, text)
+        result = await asyncio.to_thread(ask_agent, user_id, text, **({"about": about} if about else {}))
     except Exception as error:  # Configuration errors such as a missing key.
         result = None
         failure = (
@@ -275,11 +383,12 @@ async def answer_with_agent(update: Update, message, user_id: int, text: str) ->
         await send_with_retry(lambda: message.reply_text(failure))
         return
 
-    reply = short(plain_text(result.get("reply") or "(no reply)"))
+    reply = plain_text(result.get("reply") or "(no reply)")
     if first:
         # The first message of a conversation carries the dashboard link.
-        reply = short(reply + "\n\n" + texts.DASHBOARD_LINE[lang].format(url=texts.dashboard_url()))
-    await send_with_retry(lambda: message.reply_text(reply))
+        reply += "\n\n" + texts.DASHBOARD_LINE[lang].format(url=texts.dashboard_url())
+    for part in parts(reply):
+        await send_with_retry(lambda: message.reply_text(part))
     for path in result.get("files") or []:
         await send_report(message, path)
 
@@ -292,9 +401,11 @@ async def answer_with_agent(update: Update, message, user_id: int, text: str) ->
             )
             return
         card = format_draft_card(draft, lang=lang)
-        await send_with_retry(
+        sent = await send_with_retry(
             lambda: message.reply_text(card, reply_markup=decision_keyboard(draft_id, draft=True, lang=lang))
         )
+        if sent is not None and user_data is not None:
+            user_data["card"] = ("approve_draft", draft_id)
         return
 
     plan_id = result.get("pending_plan_id")
@@ -314,6 +425,8 @@ async def answer_with_agent(update: Update, message, user_id: int, text: str) ->
     )
     if sent is None:
         print(f"[network] plan card for {plan_id} was not delivered; it stays pending_approval.")
+    elif user_data is not None:
+        user_data["card"] = ("approve", plan_id)
 
 
 async def handle_decision(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -385,6 +498,7 @@ async def handle_reason(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await answer_with_agent(
         update, query.message, update.effective_user.id,
         texts.reason_for_agent(plan_id, code, lang),
+        getattr(context, "user_data", None),
     )
 
 
@@ -452,7 +566,7 @@ async def check_changes_once(bot, chat_id: int, state: dict, alerted: set[str]) 
         # Told first: comparing plans below can take a while.
         weather = await asyncio.to_thread(notices.weather_messages, changes, lang)
         sent += await send_alerts(bot, chat_id, [{"message": text} for text in weather])
-        alerts = await asyncio.to_thread(react_to_changes, changes, context, alerted)
+        alerts = await asyncio.to_thread(react_to_changes, changes, context, alerted, lang)
         sent += await send_alerts(bot, chat_id, alerts)
     messages = await asyncio.to_thread(notices.collect, context, notice_state, lang, changes)
     sent += await send_alerts(bot, chat_id, [{"message": text} for text in messages])
@@ -502,6 +616,9 @@ def build_application(token: str) -> Application:
     app = (
         Application.builder()
         .token(token)
+        # A button must work while the agent is busy; answer_with_agent keeps
+        # the messages themselves in order.
+        .concurrent_updates(True)
         .connect_timeout(NETWORK_TIMEOUT)
         .read_timeout(NETWORK_TIMEOUT)
         .write_timeout(NETWORK_TIMEOUT)
@@ -512,9 +629,15 @@ def build_application(token: str) -> Application:
         .post_init(start_monitor)
         .build()
     )
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("new", new_conversation))
+    fresh = filters.UpdateType.MESSAGE  # An edited command is not a new one.
+    app.add_handler(CommandHandler("start", start, filters=fresh))
+    app.add_handler(CommandHandler("new", new_conversation, filters=fresh))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(MessageHandler(
+        fresh & (filters.VOICE | filters.AUDIO | filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE
+                 | filters.Document.ALL | filters.Sticker.ALL),
+        text_only,
+    ))
     app.add_handler(CallbackQueryHandler(handle_decision))
     app.add_error_handler(on_error)
     return app
