@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     user_id INTEGER NOT NULL,
     role TEXT NOT NULL,
     text TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    alert INTEGER NOT NULL DEFAULT 0
 );
 
 -- Forecast-change replacements shown as a card but not yet approved. A
@@ -186,6 +187,7 @@ def init_db() -> None:
         for column, kind in ORDER_EXTRA_COLUMNS.items():
             if column not in have:
                 conn.execute(f"ALTER TABLE orders ADD COLUMN {column} {kind}")
+        _ready_chat(conn)
         conn.commit()
 
 
@@ -592,31 +594,47 @@ def log_event(kind: str, detail: Any) -> None:
 CHAT_ROLES = ("user", "assistant")
 
 
-def add_chat_message(user_id: int, role: str, text: str) -> None:
-    """Remember one chat message (the manager's text or the agent's reply)."""
+def _ready_chat(conn: sqlite3.Connection) -> None:
+    """Create the chat table, or add the column an older file is missing."""
+    conn.executescript(SCHEMA)
+    if "alert" not in {row["name"] for row in conn.execute("PRAGMA table_info(chat_messages)")}:
+        conn.execute("ALTER TABLE chat_messages ADD COLUMN alert INTEGER NOT NULL DEFAULT 0")
+
+
+def add_chat_message(user_id: int, role: str, text: str, alert: bool = False) -> None:
+    """Remember one chat message (the manager's text or the agent's reply).
+
+    ``alert`` marks a message the bot sent by itself, so that a burst of them
+    cannot push the real conversation out of memory.
+    """
     if role not in CHAT_ROLES:
         raise ValueError(f"role must be one of {CHAT_ROLES}")
     with closing(_connect()) as conn:
-        conn.executescript(SCHEMA)
+        _ready_chat(conn)
         conn.execute(
-            "INSERT INTO chat_messages (user_id, role, text, created_at) VALUES (?, ?, ?, ?)",
-            (int(user_id), role, str(text), _now()),
+            "INSERT INTO chat_messages (user_id, role, text, created_at, alert) VALUES (?, ?, ?, ?, ?)",
+            (int(user_id), role, str(text), _now(), int(alert)),
         )
         conn.commit()
 
 
-def get_chat_history(user_id: int, limit: int = 20, idle_hours: float = 2.0) -> list[dict[str, str]]:
+def get_chat_history(user_id: int, limit: int = 20, idle_hours: float = 2.0,
+                     alerts: int = 5) -> list[dict[str, str]]:
     """The last ``limit`` messages of this user's conversation, oldest first.
 
-    A conversation idle for ``idle_hours`` is over: nothing is returned, so
+    The latest ``alerts`` automatic alerts come on top of that limit, in
+    their place in the conversation. A conversation idle for ``idle_hours`` is over: nothing is returned, so
     the next message starts fresh.
     """
     with closing(_connect()) as conn:
-        conn.executescript(SCHEMA)
+        _ready_chat(conn)
         rows = conn.execute(
-            "SELECT role, text, created_at FROM chat_messages WHERE user_id = ? "
-            "ORDER BY id DESC LIMIT ?",
-            (int(user_id), int(limit)),
+            "SELECT id, role, text, created_at FROM ("
+            "SELECT * FROM (SELECT * FROM chat_messages WHERE user_id = ? AND alert = 0 "
+            "ORDER BY id DESC LIMIT ?) UNION ALL "
+            "SELECT * FROM (SELECT * FROM chat_messages WHERE user_id = ? AND alert = 1 "
+            "ORDER BY id DESC LIMIT ?)) ORDER BY id DESC",
+            (int(user_id), int(limit), int(user_id), int(alerts)),
         ).fetchall()
     if not rows:
         return []
@@ -626,10 +644,20 @@ def get_chat_history(user_id: int, limit: int = 20, idle_hours: float = 2.0) -> 
     return [{"role": row["role"], "text": row["text"]} for row in reversed(rows)]
 
 
+def last_message_is_alert(user_id: int) -> bool:
+    """True when the newest message in the chat is one the bot sent by itself."""
+    with closing(_connect()) as conn:
+        _ready_chat(conn)
+        row = conn.execute(
+            "SELECT alert FROM chat_messages WHERE user_id = ? ORDER BY id DESC LIMIT 1", (int(user_id),)
+        ).fetchone()
+    return bool(row and row["alert"])
+
+
 def clear_chat_history(user_id: int) -> None:
     """Forget this user's conversation (the /new command)."""
     with closing(_connect()) as conn:
-        conn.executescript(SCHEMA)
+        _ready_chat(conn)
         conn.execute("DELETE FROM chat_messages WHERE user_id = ?", (int(user_id),))
         conn.commit()
 

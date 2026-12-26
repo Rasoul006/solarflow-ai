@@ -166,7 +166,7 @@ def test_private_bot():
         return SimpleNamespace(effective_user=SimpleNamespace(id=user_id), effective_chat=None,
                                message=SimpleNamespace(text="Plan", reply_text=reply_text))
 
-    async def fake_answer(_update, _message, user_id, _text):
+    async def fake_answer(_update, _message, user_id, _text, *_):
         asked.append(user_id)
 
     real = telegram_bot.answer_with_agent

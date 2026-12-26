@@ -592,7 +592,7 @@ def run_checks() -> None:
     asyncio.run(telegram_bot.on_error(UpdateWithMessage(1, message=message), Context(ValueError("boom"))))
     check(
         "another error tells the manager nothing was started",
-        message.sent and "Nothing was started" in message.sent[-1]["text"],
+        message.sent and "ما بلشت ولا آلة" in message.sent[-1]["text"],
         message.sent,
     )
     asyncio.run(telegram_bot.on_error(None, Context(ValueError("no update"))))
@@ -699,7 +699,7 @@ def run_checks() -> None:
         telegram_bot.notices.prime = lambda context, state: None
         reacted = []
         telegram_bot.AgentContext = FakeContext
-        telegram_bot.react_to_changes = lambda changes, context, alerted: reacted.append(changes) or [
+        telegram_bot.react_to_changes = lambda changes, context, alerted, lang: reacted.append(changes) or [
             {"plan_id": None, "message": "🔄 Factory change: factory reset to 2026-12-16T08:00 (EV-1 cleared).", "proposed_plan_id": None}
         ]
         try:

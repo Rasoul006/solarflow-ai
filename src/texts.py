@@ -207,6 +207,33 @@ DASHBOARD_LINE = {
 }
 
 
+# Short messages of the Telegram bot itself.
+BOT_TEXT = {
+    "new_chat": {"ar": "🆕 محادثة جديدة. نسيت الرسائل اللي قبل، والطلبات والخطط بمحلها.",
+                 "en": "🆕 New conversation. Earlier messages are forgotten; orders and plans stay."},
+    "queued": {"ar": "⏳ وصلتني. بخلص الرسالة اللي قبلها وببلش فيها.",
+               "en": "⏳ Got it. I will start on it after your previous message."},
+    "text_only": {"ar": "✍️ بفهم الرسائل المكتوبة بس. اكتبلي ياها كتابة.",
+                  "en": "✍️ I only understand written messages. Please type it."},
+    "error": {"ar": "⚠️ صار خطأ وأنا عم اشتغل على هالرسالة، وما بلشت ولا آلة. جرب ابعتها مرة تانية.",
+              "en": "⚠️ Something went wrong while handling that message. Nothing was started. Please try again."},
+    "two_copies": {
+        "ar": "⚠️ في نسخة تانية من البوت شغالة على نفس التوكن. رسائلك بتروح مرة لهون ومرة لهنيك، "
+              "فبيبين إني نسيت الطلبات. سكّر النسخة التانية (غالباً على لابتوب).",
+        "en": "⚠️ Another copy of this bot is running with the same token. Your messages reach only one of "
+              "them, so orders can seem forgotten. Close the other copy (usually on a laptop).",
+    },
+}
+
+# Written approval of the plan card just shown. Plain "yes" is not here: it
+# may answer a question of the agent.
+APPROVE_WORDS = frozenset({"موافق", "موافقة", "موافقه", "اعتمد", "اعتمدها", "approve", "approved"})
+
+
+def is_approval(text: str) -> bool:
+    return text.strip().strip(".!،✅ ").lower() in APPROVE_WORDS
+
+
 def dashboard_url() -> str:
     """The dashboard link for the manager (DASHBOARD_URL, else the factory's /dashboard)."""
     import os
