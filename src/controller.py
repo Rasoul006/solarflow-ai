@@ -329,6 +329,40 @@ def job_public(job: dict) -> dict:
     }
 
 
+def delays(machine: dict) -> list[dict]:
+    """What a stop on this machine changed for each queued job, in queue order.
+
+    A job that lost hours ends later than planned and pushes the jobs behind
+    it, exactly as ``advance`` will run them. An entry is empty for a job that
+    is still on its planned time; otherwise it has ``expected_end_at``,
+    ``expected_start_at`` when it also begins later, and ``waits_for_repair`` when a stop has no known end (the time then assumes
+    that the machine works again at once).
+    """
+    step = timedelta(hours=1)
+    free = STATE["clock"].replace(minute=0, second=0, microsecond=0)
+    result = []
+    for job in machine["queue"]:
+        moment = max(free, job["start_at"])
+        remaining, waits, begins = job["remaining"], False, None
+        while remaining > 0:
+            stop = downtime_at(machine["id"], moment)
+            if stop is not None and stop["end"] is not None:
+                moment = datetime.fromisoformat(stop["end"])
+                continue
+            waits = waits or stop is not None
+            begins = begins or moment
+            remaining -= machine["units_per_hour"]
+            moment += step
+        free = moment
+        entry = {"expected_end_at": iso(moment)} if moment > job["end_at"] else {}
+        if begins and not is_started(job) and begins > job["start_at"]:
+            entry["expected_start_at"] = iso(begins)
+        if waits:
+            entry["waits_for_repair"] = True
+        result.append(entry)
+    return result
+
+
 def machine_public(machine: dict) -> dict:
     """The part of a machine's state that the outside world may see."""
     stop = downtime_at(machine["id"], STATE["clock"])
@@ -685,10 +719,10 @@ def get_schedule():
     """Each machine's current job and queue."""
     machines = []
     for machine in MACHINES.values():
-        queue = [job_public(job) for job in machine["queue"]]
+        queue = [{**job_public(job), **late} for job, late in zip(machine["queue"], delays(machine))]
         current = None
         if machine["queue"] and machine["queue"][0]["start_at"] <= STATE["clock"]:
-            current = job_public(machine["queue"][0])
+            current = dict(queue[0])
         machines.append(
             {
                 "id": machine["id"],
@@ -1050,7 +1084,7 @@ def schedule():
 
     # All-or-nothing: from here on the plan is known to be valid.
     approval["used"] = True
-    cancelled = 0
+    withdrawn = []
     if replaces is not None:
         # The manager approved a replacement: jobs of the old plan that have
         # not started are withdrawn. Started jobs always run to the end.
@@ -1059,7 +1093,10 @@ def schedule():
             for job in machine["queue"]:
                 if job.get("plan_id") == replaces and not is_started(job):
                     log_command("CANCEL", job, reason=f"replaced by {plan_id}")
-                    cancelled += 1
+                    withdrawn.append({
+                        "order_id": job["order_id"], "machine_id": job["machine_id"],
+                        "units": job["units"], "start_at": iso(job["start_at"]),
+                    })
                 else:
                     keep.append(job)
             machine["queue"] = keep
@@ -1076,7 +1113,8 @@ def schedule():
             "plan_id": plan_id,
             "approval_id": approval_id,
             "clock": iso(STATE["clock"]),
-            "cancelled_jobs": cancelled,
+            "cancelled_jobs": len(withdrawn),
+            "withdrawn": withdrawn,
             "machines": [machine_public(m) for m in MACHINES.values()],
         }
     )

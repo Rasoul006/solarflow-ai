@@ -896,6 +896,11 @@ def _strategy(arguments: dict) -> str:
     return strategy
 
 
+def job_end(job: dict) -> str:
+    """When a queued job really ends: later than planned after a machine stop."""
+    return job.get("expected_end_at") or job["end_at"]
+
+
 def _busy_jobs(context: AgentContext) -> list[dict]:
     """Jobs already queued or running in the controller."""
     schedule = context.get_json(f"{context.factory_url}/schedule")
@@ -907,7 +912,7 @@ def _busy_jobs(context: AgentContext) -> list[dict]:
                     "machine_id": job.get("machine_id", machine.get("id")),
                     "order_id": job.get("order_id", "queued"),
                     "start_at": job["start_at"],
-                    "end_at": job["end_at"],
+                    "end_at": job_end(job),
                 }
             )
     return busy
@@ -945,12 +950,15 @@ def _order_ref(arguments: dict, field: str = "order") -> str:
 ORDER_WORDS = ("طلبية ", "طلب ", "اوردر ", "order ")
 
 
-def resolve_order(ref: str, statuses: tuple[str, ...] = ("active", "planned")) -> dict:
+def resolve_order(ref: str, statuses: tuple[str, ...] = ("active", "planned"),
+                  exact_only: bool = False) -> dict:
     """Find one order by name or internal ID.
 
     An exact name (ignoring case, spaces, and Arabic letter forms) wins, then
     the ID, then a unique partial name. Several matches raise an error that
     lists the names, so the agent asks the manager which one is meant.
+    ``exact_only`` (for cancelling) never acts on a partial name: it names the
+    close ones in the error instead.
     """
     ref = ref.strip()
     open_orders = database.get_orders(list(statuses))
@@ -968,8 +976,16 @@ def resolve_order(ref: str, statuses: tuple[str, ...] = ("active", "planned")) -
         return by_id
     for word in ORDER_WORDS:
         if key.startswith(database.name_key(word)) and len(ref) > len(word):
-            return resolve_order(ref[len(word):], statuses)
+            return resolve_order(ref[len(word):], statuses, exact_only)
     partial = [order for order in open_orders if key and key in database.name_key(order["name"])]
+    if exact_only and partial:
+        gone = [o for o in database.get_orders(["done", "cancelled"]) if database.name_key(o["name"]) == key]
+        said = f"the order {gone[-1]['name']!r} is already {gone[-1]['status']}" if gone else (
+            f"no open order is called exactly {ref!r}")
+        raise ValueError(
+            f"{said}; nothing was cancelled. Similar names: {', '.join(order['name'] for order in partial)}. "
+            "Ask the manager which order to cancel; do not pick one yourself"
+        )
     if len(partial) == 1:
         return partial[0]
     if len(partial) > 1:
@@ -1164,7 +1180,7 @@ def tool_lock_order(arguments: dict, context: AgentContext) -> dict:
 
 
 def tool_cancel_order(arguments: dict, context: AgentContext) -> dict:
-    order = resolve_order(_order_ref(arguments))
+    order = resolve_order(_order_ref(arguments), exact_only=True)
     order_id = order["id"]
     if order["status"] == "planned":
         return _replan_order_change(order, "cancel", {}, context)
@@ -1185,7 +1201,7 @@ def tool_cancel_orders(arguments: dict, context: AgentContext) -> dict:
     for value in raw:
         if not isinstance(value, str) or not value.strip():
             raise ValueError("every order must be given by its name")
-        order_id = resolve_order(value)["id"]
+        order_id = resolve_order(value, exact_only=True)["id"]
         if order_id not in order_ids:
             order_ids.append(order_id)
 
@@ -1440,6 +1456,21 @@ def tool_stop_machine(arguments: dict, context: AgentContext) -> dict:
     return result
 
 
+def _delayed_orders(context: AgentContext) -> list[dict]:
+    """Planned orders that a machine stop pushed past their planned finish."""
+    _, jobs = _controller_jobs(context)
+    rows = []
+    for order in database.get_orders(["planned"]):
+        mine = [job for job in jobs if job["order_id"] == order["id"]]
+        if not any(job.get("expected_end_at") for job in mine):
+            continue
+        finish = max(job_end(job) for job in mine)
+        late = _hours_between(order["deadline"], finish) if finish > order["deadline"] else 0
+        rows.append({"id": order["id"], "order": order["name"], "expected_finish": finish,
+                     "deadline": order["deadline"], "late_hours": late})
+    return rows
+
+
 def tool_repair_machine(arguments: dict, context: AgentContext) -> dict:
     """The machine works again: check whether a better plan exists now."""
     machine_id = _machine_id(arguments, context)
@@ -1461,12 +1492,21 @@ def tool_repair_machine(arguments: dict, context: AgentContext) -> dict:
     )
     if "replan" not in built:
         result["advice"] = "Every job of the approved plan has already started; nothing to improve."
+        delayed = _delayed_orders(context)
+        if delayed:
+            result["delayed_orders"] = [{k: v for k, v in row.items() if k != "id"} for row in delayed]
         return result
     replan, keep = built["replan"], built["keep"]
     old_late = sum(
         1 for row in record["plan"].get("orders", [])
         if row["id"] in {o["id"] for o in built["orders"]} and row.get("status") == "late"
     )
+    delayed = _delayed_orders(context)
+    replanned = {order["id"] for order in built["orders"]}
+    old_late = max(old_late, sum(1 for row in delayed if row["id"] in replanned and row["late_hours"]))
+    if delayed:
+        result["delayed_orders"] = [{k: v for k, v in row.items() if k != "id"} for row in delayed]
+        result["delay_note"] = "The stop delayed these orders; tell the manager their new finish times."
     fewer_late = replan["totals"]["late"] < old_late
     better = not replan["infeasible"] and (
         fewer_late or (_replan_is_better(replan["totals"], keep) and replan["totals"]["late"] <= old_late)
@@ -1481,7 +1521,12 @@ def tool_repair_machine(arguments: dict, context: AgentContext) -> dict:
             "propose_plan(strategy='replan') only if the manager wants it."
         )
     else:
-        result["advice"] = "The approved plan is still the best one; nothing needs to change."
+        result["advice"] = (
+            "No better plan exists for the work that has not started. Say which orders are "
+            "delayed and when they finish."
+            if delayed else
+            "The approved plan is still the best one; nothing needs to change."
+        )
     return result
 
 
@@ -1658,11 +1703,18 @@ def tool_order_status(arguments: dict, context: AgentContext) -> dict:
             "machine_id": job["machine_id"],
             "units": job.get("units"),
             "left": job.get("remaining"),
-            "start_at": job["start_at"],
-            "end_at": job["end_at"],
+            "start_at": job.get("expected_start_at") or job["start_at"],
+            "end_at": job_end(job),
             "state": state,
         })
-    finish = max((job["end_at"] for job in mine), default=None)
+    finish = max((job_end(job) for job in mine), default=None)
+    waits = any(job.get("waits_for_repair") for job in mine)
+    if not mine and not _finished_jobs(context).get(order["id"]):
+        # Never made, and not in the factory's queue: do not call it finished.
+        result.update({"clock": clock, "units_made": 0, "units_left": order["units"],
+                       "percent_done": 0.0, "jobs": []})
+        result["summary"] = "Not in the factory's queue and nothing was made; it needs a new plan."
+        return result
     result.update({
         "clock": clock,
         "units_made": made,
@@ -1670,7 +1722,12 @@ def tool_order_status(arguments: dict, context: AgentContext) -> dict:
         "percent_done": round(100.0 * made / int(order["units"]), 1) if order["units"] else 0.0,
         "jobs": view_jobs,
     })
-    if finish:
+    if finish and waits:
+        # No end is known for the stop, so no finish can be promised.
+        result["expected_finish"] = "unknown until the machine works again"
+        result["earliest_possible_finish"] = finish
+        result["on_time"] = False if finish > order["deadline"] else "unknown"
+    elif finish:
         result["expected_finish"] = finish
         if finish <= order["deadline"]:
             result["on_time"] = True
@@ -1682,6 +1739,9 @@ def tool_order_status(arguments: dict, context: AgentContext) -> dict:
         result["warning"] = (
             f"{', '.join(sorted(set(paused)))} is stopped, so the expected finish moves "
             "later until it works again or the work is moved."
+            if waits else
+            f"{', '.join(sorted(set(paused)))} is stopped; the expected finish already counts "
+            "the stop up to its planned end."
         )
     result["summary"] = "In production." if made else "Planned; not started yet."
     return result
@@ -2265,12 +2325,24 @@ def _attach_comparison(plan: dict, baseline: dict) -> None:
     plan["high_cost"] = bool(base["cost_jod"]) and mine["cost_jod"] >= HIGH_COST_SHARE * base["cost_jod"]
 
 
+def _baseline_for(plan: dict, inputs: dict, context: AgentContext, allow_late: bool = False) -> dict:
+    """The baseline for exactly the orders in ``plan``.
+
+    An order left out of the plan must not count as money saved.
+    """
+    left_out = {item["order_id"] for item in plan["infeasible"]}
+    orders = [order for order in inputs["orders"] if order["id"] not in left_out]
+    if orders and left_out:
+        inputs = {**inputs, "orders": orders}
+    return _build(inputs, context, "baseline", allow_late=allow_late)
+
+
 def tool_run_scheduler(arguments: dict, context: AgentContext) -> dict:
     strategy = _strategy(arguments)
     inputs = _planning_inputs(context)
     plan = _build(inputs, context, strategy)
     if strategy == "solarflow":
-        _attach_comparison(plan, _build(inputs, context, "baseline"))
+        _attach_comparison(plan, _baseline_for(plan, inputs, context))
     context.last_plans[strategy] = copy.deepcopy(plan)
     return plan
 
@@ -2324,12 +2396,11 @@ def _option_summary(option: str, plan: dict, main: dict) -> dict:
 
 def tool_compare_alternatives(arguments: dict, context: AgentContext) -> dict:
     inputs = _planning_inputs(context)
-    baseline = _build(inputs, context, "baseline", allow_late=True)
     main = context.last_plans.get("solarflow") or _build_option(inputs, context, "solarflow")
     built = {}
     for option in ALTERNATIVE_OPTIONS:
         plan = _build_option(inputs, context, option)
-        _attach_comparison(plan, baseline)
+        _attach_comparison(plan, _baseline_for(plan, inputs, context, allow_late=True))
         built[option] = plan
 
     # Drop options that produce exactly the same jobs as a better one.
@@ -2487,7 +2558,7 @@ def _replan_inputs(record: dict, context: AgentContext,
                 unstarted.append(entry)
                 remaining[entry["order_id"]] = remaining.get(entry["order_id"], 0) + int(job["units"])
             else:
-                busy.append(entry)
+                busy.append({**entry, "end_at": job_end(job)})
     orders = []
     for row in record["plan"].get("orders", []):
         if remaining.get(row["id"]):
@@ -2932,6 +3003,95 @@ def _monthly_records(month: str) -> list[dict]:
     ]
 
 
+def _kept_jobs(record: dict, withdrawn: dict[str, list[dict]], replacements: dict[str, dict]) -> list[dict]:
+    """The jobs of an approved plan that were not withdrawn by a replacement."""
+    plan, plan_id = record["plan"], record["plan_id"]
+    if record["status"] != "replaced":
+        return plan["jobs"]
+    if plan_id in withdrawn:
+        gone = {(j["order_id"], j["machine_id"], j["start_at"]) for j in withdrawn[plan_id]}
+        return [j for j in plan["jobs"] if (j["order_id"], j["machine_id"], j["start_at"]) not in gone]
+    # Replaced before withdrawn jobs were recorded: what the replacement plans
+    # again was withdrawn, latest jobs first.
+    new = replacements.get(plan_id, {})
+    changes = {c["order_id"]: c for c in new.get("order_changes") or []}
+    dropped = {item["order_id"] for item in new.get("infeasible", [])}
+    planned_again = {row["id"]: row["units"] for row in new.get("orders", [])}
+    for order_id, change in changes.items():
+        if change["action"] == "cancel":
+            dropped.add(order_id)
+        elif order_id in planned_again:
+            planned_again[order_id] -= change["after"]["units"] - change["before"]["units"]
+    kept = []
+    for job in sorted(plan["jobs"], key=lambda j: j["start_at"], reverse=True):
+        left = planned_again.get(job["order_id"], 0)
+        if job["order_id"] in dropped:
+            continue
+        if left > 0:
+            planned_again[job["order_id"]] = left - job["units"]
+            continue
+        kept.append(job)
+    return kept[::-1]
+
+
+def _count_once(records: list[dict], context: AgentContext) -> list[dict]:
+    """The records with every job and every order counted once.
+
+    A replaced plan keeps only the jobs that had started; the rest runs in
+    the plan that replaced it. The energy of a replaced plan is worked out
+    again for the jobs it kept. Without a replacement the records come back
+    as they are.
+    """
+    if not any(record["status"] == "replaced" for record in records):
+        return records
+    withdrawn = database.withdrawn_jobs()
+    replacements = {
+        r["plan"]["replaces_plan_id"]: r["plan"]
+        for r in database.list_plans(["scheduled", "running", "done", "replaced"])
+        if r["plan"].get("replaces_plan_id")
+    }
+    factory = context.get_json(f"{context.factory_url}/config")
+    tariff = _tariff_for(factory, context)
+    kept = {r["plan_id"]: _kept_jobs(r, withdrawn, replacements) for r in records}
+    units: dict[str, int] = {}
+    for jobs in kept.values():
+        for job in jobs:
+            units[job["order_id"]] = units.get(job["order_id"], 0) + int(job["units"])
+
+    seen: set[str] = set()
+    counted = []
+    for record in reversed(records):  # An order belongs to the newest plan that has it.
+        plan, jobs = record["plan"], kept[record["plan_id"]]
+        made: dict[str, int] = {}
+        for job in jobs:
+            made[job["order_id"]] = made.get(job["order_id"], 0) + int(job["units"])
+        # Cancelled or left out part way: its energy counts, a delivery does not.
+        rows = [
+            {**row, "units": units[row["id"]]} for row in plan["orders"]
+            if row["id"] not in seen and made.get(row["id"], 0) >= int(row["units"])
+        ]
+        seen.update(row["id"] for row in plan["orders"])
+        totals = dict(plan.get("totals") or {})
+        if record["status"] == "replaced":
+            totals.update(scheduler.evaluate_jobs(
+                jobs, factory, plan.get("forecast_at_plan") or {}, tariff)["totals"])
+        totals["late"] = sum(1 for row in rows if row.get("status") == "late")
+        totals["on_time"] = len(rows) - totals["late"]
+        changed = {**plan, "orders": rows, "totals": totals}
+        comparison = plan.get("comparison")
+        if record["status"] == "replaced" and comparison:
+            # The baseline of the kept jobs: their share of the plan's units.
+            share = sum(int(j["units"]) for j in jobs) / sum(int(j["units"]) for j in plan["jobs"])
+            base = {key: round(comparison["baseline_totals"][key] * share, 3)
+                    for key in ("solar_kwh", "grid_kwh", "cost_jod", "co2_kg")}
+            changed["comparison"] = {
+                "baseline_totals": {**comparison["baseline_totals"], **base},
+                "saved": {key: round(base[key] - totals[key], 3) for key in ("grid_kwh", "cost_jod", "co2_kg")},
+            }
+        counted.append({**record, "plan": changed})
+    return counted[::-1]
+
+
 def tool_monthly_report(arguments: dict, context: AgentContext) -> dict:
     month = arguments.get("month")
     if month is None:
@@ -2943,7 +3103,7 @@ def tool_monthly_report(arguments: dict, context: AgentContext) -> dict:
     except ValueError as error:
         raise ValueError("month must look like 2026-12") from error
 
-    records = _monthly_records(month)
+    records = _count_once(_monthly_records(month), context)
     keys = ("solar_kwh", "grid_kwh", "cost_jod", "co2_kg")
     sums = {key: 0.0 for key in keys}
     base_sums = {key: 0.0 for key in keys}
@@ -3026,7 +3186,6 @@ def tool_monthly_report(arguments: dict, context: AgentContext) -> dict:
         }
         for record in records
         for row in record["plan"].get("orders", [])
-        if record["status"] != "replaced"
     ]
     pdf_path = context.reports_dir / f"monthly-{month}.pdf"
     reports.write_monthly_pdf(summary, header, rows, total_row, pdf_path, lang=context.language)

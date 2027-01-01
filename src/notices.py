@@ -111,7 +111,7 @@ def _risks(context: agent.AgentContext, clock: str, jobs: list[dict],
         if paused:
             risks.append((order["id"], "paused", {"order": order, "machine": ", ".join(paused)}))
             continue
-        finish = max(job["end_at"] for job in mine)
+        finish = max(agent.job_end(job) for job in mine)
         if finish > order["deadline"]:
             risks.append((order["id"], "late", {"order": order, "finish": finish}))
     return risks

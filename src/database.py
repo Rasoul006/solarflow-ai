@@ -589,6 +589,14 @@ def log_event(kind: str, detail: Any) -> None:
         conn.commit()
 
 
+def withdrawn_jobs() -> dict[str, list[dict[str, Any]]]:
+    """The jobs withdrawn from each replaced plan, by plan ID."""
+    with closing(_connect()) as conn:
+        rows = conn.execute("SELECT detail FROM events WHERE kind = 'plan_jobs_withdrawn'").fetchall()
+    details = [json.loads(row["detail"]) for row in rows]
+    return {detail["plan_id"]: detail["jobs"] for detail in details}
+
+
 # --- Conversation memory -------------------------------------------------
 
 CHAT_ROLES = ("user", "assistant")

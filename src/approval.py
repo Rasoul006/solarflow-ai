@@ -168,6 +168,10 @@ W = {
     },
     "cancelled_order": {"ar": "📝 انلغى طلب {name}.", "en": "📝 Order {name} cancelled."},
     "updated_order": {"ar": "📝 انعدّل طلب {name}.", "en": "📝 Order {name} updated."},
+    "no_plan": {
+        "ar": "⚠️ طلب {name} ما دخل بهالخطة ورجع بدون خطة.",
+        "en": "⚠️ Order {name} did not fit this plan and has no plan now.",
+    },
     "queued": {"ar": "{n} شغلة بالدور:", "en": "{n} job(s) queued:"},
     "job": {"ar": "• {machine}: {name} — {units} وحدة، {time}", "en": "• {machine}: {name} — {units} units, {time}"},
     "starts": {
@@ -577,9 +581,13 @@ def approve_plan(plan_id: str, http: Any = requests, lang: str = "en") -> str:
             body = {}
         clock = body.get("clock", "unknown") if isinstance(body, dict) else "unknown"
 
+        withdrawn = body.get("withdrawn") if isinstance(body, dict) else None
         database.set_plan_status(plan_id, "scheduled")
         if replaces:
             database.set_plan_status(replaces, "replaced")
+            if isinstance(withdrawn, list):
+                # The monthly report counts only what stayed of the old plan.
+                database.log_event("plan_jobs_withdrawn", {"plan_id": replaces, "jobs": withdrawn})
         for change in plan_changes(plan):
             # Applied only now, after the manager approved the replacement.
             if change["action"] == "cancel":
@@ -600,6 +608,7 @@ def approve_plan(plan_id: str, http: Any = requests, lang: str = "en") -> str:
                 database.update_order_status(order["id"], "planned")
             except ValueError:
                 pass  # The order is not in the DB; the plan is still queued.
+        unplanned = _release_left_out(plan, withdrawn or []) if replaces else []
 
     jobs = plan.get("jobs", [])
     lines = [_w("approved", lang)]
@@ -609,6 +618,8 @@ def approve_plan(plan_id: str, http: Any = requests, lang: str = "en") -> str:
     for change in plan_changes(plan):
         key = "cancelled_order" if change["action"] == "cancel" else "updated_order"
         lines.append(_w(key, lang, name=order_label(change["order_id"], plan)))
+    for name in unplanned:
+        lines.append(_w("no_plan", lang, name=name))
     lines.append(_w("queued", lang, n=len(jobs)))
     for job in sorted(jobs, key=lambda j: (j["start_at"], j["machine_id"]))[:MAX_CARD_LINES]:
         lines.append(_w(
@@ -619,6 +630,25 @@ def approve_plan(plan_id: str, http: Any = requests, lang: str = "en") -> str:
         lines.append(_w("more", lang, n=len(jobs) - MAX_CARD_LINES))
     lines.append(_w("starts", lang))
     return short("\n".join(lines))
+
+
+def _release_left_out(plan: dict, withdrawn: list[dict]) -> list[str]:
+    """Orders a replacement could not fit: their jobs were withdrawn, so they
+    need a plan again. What already started is made; the rest stays to plan.
+    Returns their names."""
+    names = []
+    for item in plan.get("infeasible", []):
+        order = database.get_order(item["order_id"])
+        if order is None or order["status"] != "planned":
+            continue
+        left = sum(int(job["units"]) for job in withdrawn if job["order_id"] == order["id"])
+        if not left:
+            continue  # Nothing of it was withdrawn.
+        if left < int(order["units"]):
+            database.update_order(order["id"], units=left, allow_planned=True)
+        database.update_order_status(order["id"], "active")
+        names.append(order["name"])
+    return names
 
 
 def reject_plan(plan_id: str, lang: str = "en") -> str:

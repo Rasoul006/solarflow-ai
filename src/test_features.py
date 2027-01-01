@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 os.environ["MANAGER_KEY"] = "test-features-key"
@@ -504,6 +504,113 @@ def test_weird_inputs() -> None:
               database.get_orders(["active", "planned", "done", "cancelled"]) == before)
 
 
+def _three_orders(context: AgentContext) -> None:
+    for name, units, deadline in (("أبو محمد", 400, "2026-12-16T18:00"),
+                                  ("مخبز السلام", 600, "2026-12-17T12:00"),
+                                  ("شركة النور", 900, "2026-12-18T17:00")):
+        added = run_tool("add_order", {"name": name, "units": units, "deadline": deadline,
+                                       "priority": 2}, context)
+        assert added.get("saved"), added
+
+
+def test_expected_finish_after_stop() -> None:
+    with fresh_factory() as context:
+        _three_orders(context)
+        plan_and_approve(context)
+        check("an undelayed queue says nothing new",
+              not any("expected_end_at" in j or "waits_for_repair" in j for j in queued_jobs()))
+        CLIENT.post("/tick", json={"hours": 2})
+        job = next(j for j in queued_jobs() if j["started"])
+        machine, name = job["machine_id"], job["order_name"]
+        run_tool("stop_machine", {"machine_id": machine}, context)
+        status = run_tool("order_status", {"order": name}, context)
+        check("no finish is promised while the stop has no end",
+              "unknown" in status["expected_finish"] and status["on_time"] != True, status)  # noqa: E712
+        CLIENT.post("/tick", json={"hours": 9})
+        repaired = run_tool("repair_machine", {"machine_id": machine}, context)
+        check("the repair names the delayed order",
+              name in [row["order"] for row in repaired["delayed_orders"]], repaired)
+        expected = run_tool("order_status", {"order": name}, context)["expected_finish"]
+        check("the expected finish counts the lost hours", expected > job["end_at"], expected)
+        order_id = job["order_id"]
+        for _ in range(60):
+            if not any(j["order_id"] == order_id for j in queued_jobs()):
+                break
+            CLIENT.post("/tick", json={"hours": 1})
+        clock = get_json(f"{BASE}/clock")["clock"][:16]
+        check("the order really ends at the expected time", clock == expected, (clock, expected))
+
+
+def test_monthly_report_counts_once() -> None:
+    with fresh_factory() as context:
+        _three_orders(context)
+        plan_and_approve(context)
+        CLIENT.post("/tick", json={"hours": 2})
+        waiting = next(j for j in queued_jobs() if not j["started"])
+        stopped = run_tool("stop_machine", {"machine_id": waiting["machine_id"]}, context)
+        assert "replan" in stopped, stopped
+        plan_and_approve(context, "replan")
+        report = run_tool("monthly_report", {"month": "2026-12"}, context)
+        made = {row["name"]: row["units"] for row in report["deliveries"]}
+        check("each order is delivered once, whole",
+              report["planned_deliveries"] == 3
+              and made == {"أبو محمد": 400, "مخبز السلام": 600, "شركة النور": 900}, report)
+        energy = report["totals"]["solar_kwh"] + report["totals"]["grid_kwh"]
+        power = {m["id"]: m for m in get_json(f"{BASE}/config")["machines"]}
+        real = sum(
+            power[j["machine_id"]]["power_kw"] * j["units"] / power[j["machine_id"]]["units_per_hour"]
+            for j in queued_jobs()
+        )
+        check("the energy is that of the work really queued", abs(energy - real) < 12, (energy, real))
+        with closing(database._connect()) as conn, conn:
+            conn.execute("DELETE FROM events")
+        old = run_tool("monthly_report", {"month": "2026-12"}, context)
+        check("plans replaced before this change count the same", old["totals"] == report["totals"], old)
+
+
+def test_savings_for_the_same_orders() -> None:
+    with fresh_factory() as context:
+        _three_orders(context)
+        run_tool("add_order", {"name": "مستحيل", "units": 3000, "deadline": "2026-12-16T12:00",
+                               "priority": 3}, context)
+        plan = run_tool("run_scheduler", {}, context)
+        check("the impossible order is left out", len(plan["infeasible"]) == 1, plan["infeasible"])
+        check("savings compare the same orders", plan["comparison"]["same_orders"] is True,
+              plan["comparison"])
+
+
+def test_order_left_out_by_a_replan() -> None:
+    with fresh_factory() as context:
+        _three_orders(context)
+        run_tool("update_order", {"order": "شركة النور", "fixed_start": "2026-12-17T08:00"}, context)
+        plan_and_approve(context)
+        for machine in ("M1", "M2", "M3", "M4"):
+            stopped = run_tool("stop_machine", {"machine_id": machine, "start": "2026-12-17T08:00",
+                                                "until": "2026-12-17T10:00"}, context)
+        check("the replan cannot fit it", stopped["replan"]["cannot_plan"], stopped)
+        proposed = run_tool("propose_plan", {"strategy": "replan"}, context)
+        message = approval.approve_plan(proposed["plan_id"], http=Http())
+        check("the approval says it has no plan", "has no plan now" in message, message)
+        status = run_tool("order_status", {"order": "شركة النور"}, context)
+        check("it waits for a plan instead of 100% made",
+              "not planned yet" in status["summary"] and "percent_done" not in status, status)
+
+
+def test_cancel_needs_the_exact_name() -> None:
+    with fresh_factory() as context:
+        for name in ("أبو محمد", "أبو محمد 2"):
+            run_tool("add_order", {"name": name, "units": 50, "deadline": "2026-12-18T10:00",
+                                   "priority": 2}, context)
+        check("the exact name cancels", run_tool("cancel_order", {"order": "طلب أبو محمد"}, context)
+              .get("cancelled") is True)
+        for tool, arguments in (("cancel_order", {"order": "أبو محمد"}),
+                                ("cancel_orders", {"orders": ["أبو محمد"]})):
+            again = run_tool(tool, arguments, context)
+            check(f"{tool} again does not hit a similar name",
+                  "already cancelled" in again.get("error", "") and "أبو محمد 2" in again["error"], again)
+        check("the similar order is untouched", len(database.get_orders(["active"])) == 1)
+
+
 def main() -> None:
     test_names()
     test_start_times()
@@ -517,6 +624,11 @@ def main() -> None:
     test_weather_messages()
     test_what_if()
     test_weird_inputs()
+    test_expected_finish_after_stop()
+    test_monthly_report_counts_once()
+    test_savings_for_the_same_orders()
+    test_order_left_out_by_a_replan()
+    test_cancel_needs_the_exact_name()
     print("\nAll feature tests passed.")
 
 
