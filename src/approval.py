@@ -330,7 +330,8 @@ def format_plan_card(plan_id: str, plan: dict, title: str | None = None, lang: s
             tag = f" [{order['energy_class']}]" if order.get("energy_class") else ""
             late = _w("late", lang, h=order["late_hours"]) if order.get("late_hours") else ""
             lines.append(_w(
-                "order", lang, name=order_label(order["id"], plan), tag=tag, units=order["units"],
+                "order", lang, name=order_label(order["id"], plan), tag=tag,
+                units=order.get("order_units") or order["units"],
                 finish=hm(order["finish_at"], lang), deadline=hm(order["deadline"], lang), late=late,
             ))
         if len(orders) > MAX_CARD_LINES:

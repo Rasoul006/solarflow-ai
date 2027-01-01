@@ -680,6 +680,58 @@ def test_past_times_and_start_edits() -> None:
               "مرق" in message and "HTTP" not in message and "ORD-" not in message, message)
 
 
+def test_started_order_after_a_replacement() -> None:
+    def start_then_replace(context: AgentContext) -> str:
+        _three_orders(context)
+        plan_and_approve(context)
+        for _ in range(40):
+            CLIENT.post("/tick", json={"hours": 1})
+            jobs = queued_jobs()
+            waiting = {j["order_id"] for j in jobs if not j["started"]}
+            running = [j for j in jobs if j["started"] and j["order_id"] not in waiting]
+            if running and waiting:
+                break
+        other = next(j["order_name"] for j in jobs if j["order_id"] in waiting)
+        run_tool("update_order", {"order": other, "priority": 3}, context)
+        plan_and_approve(context, "replan")
+        return running[0]["order_name"]
+
+    with fresh_factory() as context:
+        name = start_then_replace(context)
+        CLIENT.post("/tick", json={"hours": 24})
+        done = [row["name"] for row in agent.sync_finished_orders(context)]
+        check("an order finished under a replaced plan is done", name in done, (name, done))
+    with fresh_factory() as context:
+        name = start_then_replace(context)
+        agent.reconcile_with_controller(context)
+        check("without a reset the started order stays planned",
+              name in [o["name"] for o in database.get_orders(["planned"])])
+        CLIENT.post("/reset", json={"clock": START})
+        agent.reconcile_with_controller(context)
+        check("after a reset every order can be planned again",
+              len(database.get_orders(["active"])) == 3, database.get_orders(["planned"]))
+
+
+def test_more_units_shows_the_whole_order() -> None:
+    with fresh_factory() as context:
+        run_tool("add_order", {"name": "أبو محمد", "units": 400, "deadline": "2026-12-16T19:00",
+                               "priority": 2}, context)
+        plan_and_approve(context)
+        while not any(j["started"] for j in queued_jobs()):
+            CLIENT.post("/tick", json={"hours": 1})
+        run_tool("update_order", {"order": "أبو محمد", "units": 600}, context)
+        plan_id = run_tool("propose_plan", {"strategy": "replan"}, context)["plan_id"]
+        plan = database.get_plan(plan_id)
+        card = approval.format_plan_card(plan_id, plan, lang="ar")
+        check("the card shows the whole order", "600 وحدة، بيخلص" in card, card)
+        approval.approve_plan(plan_id, http=Http())
+        last = max(j["end_at"] for j in queued_jobs())
+        check("the card's finish is when the whole order ends",
+              plan["orders"][0]["finish_at"] == last, (plan["orders"], last))
+        row = run_tool("monthly_report", {"month": "2026-12"}, context)["deliveries"]
+        check("the report says the same", [(r["units"], r["finish_at"]) for r in row] == [(600, last)], row)
+
+
 def main() -> None:
     test_names()
     test_start_times()
@@ -702,6 +754,8 @@ def main() -> None:
     test_cancel_orders_of_two_plans()
     test_change_a_stop()
     test_past_times_and_start_edits()
+    test_started_order_after_a_replacement()
+    test_more_units_shows_the_whole_order()
     print("\nAll feature tests passed.")
 
 

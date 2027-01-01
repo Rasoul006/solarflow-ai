@@ -452,6 +452,7 @@ def build_report(det: dict, context) -> tuple[dict, dict]:
     new_row = _row(whole, outcome["on_time"], outcome["late"])
     staying_better = rank_key(ranking)[:6] > rank_key(stay_rank)[:6]
 
+    agent._count_started_work(best, det["busy"])
     draft = dict(best)
     draft["replaces_plan_id"] = plan_id
     draft["forecast_change"] = {"base_plan_id": plan_id, "option": option}
