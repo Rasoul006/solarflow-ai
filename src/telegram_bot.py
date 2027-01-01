@@ -632,10 +632,11 @@ def build_application(token: str) -> Application:
     fresh = filters.UpdateType.MESSAGE  # An edited command is not a new one.
     app.add_handler(CommandHandler("start", start, filters=fresh))
     app.add_handler(CommandHandler("new", new_conversation, filters=fresh))
+    app.add_handler(MessageHandler(fresh & filters.COMMAND, start))  # /help and other commands.
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(
         fresh & (filters.VOICE | filters.AUDIO | filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE
-                 | filters.Document.ALL | filters.Sticker.ALL),
+                 | filters.Document.ALL | filters.Sticker.ALL | filters.LOCATION | filters.CONTACT),
         text_only,
     ))
     app.add_handler(CallbackQueryHandler(handle_decision))

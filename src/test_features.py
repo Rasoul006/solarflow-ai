@@ -611,6 +611,75 @@ def test_cancel_needs_the_exact_name() -> None:
         check("the similar order is untouched", len(database.get_orders(["active"])) == 1)
 
 
+def test_cancel_many_partly_started() -> None:
+    with fresh_factory() as context:
+        _three_orders(context)
+        plan_and_approve(context)
+        for _ in range(30):
+            CLIENT.post("/tick", json={"hours": 1})
+            waiting = {j["order_name"] for j in queued_jobs() if not j["started"]}
+            if waiting and len(waiting) < 3:
+                break
+        names = ["أبو محمد", "مخبز السلام", "شركة النور"]
+        open_names = [o["name"] for o in database.get_orders(["planned"])]
+        result = run_tool("cancel_orders", {"orders": open_names}, context)
+        check("started orders are reported, the others are cancelled",
+              set(result["not_cancelled_already_started"]) == set(open_names) - waiting
+              and len(result["cancelled_after_approval"]) == len(waiting), (waiting, result))
+        assert set(open_names) <= set(names)
+        plan_and_approve(context, "replan")
+        check("only the unstarted ones were cancelled",
+              {o["name"] for o in database.get_orders(["cancelled"])} == waiting)
+
+
+def test_cancel_orders_of_two_plans() -> None:
+    with fresh_factory() as context:
+        _three_orders(context)
+        plan_and_approve(context)
+        run_tool("add_order", {"name": "جديد", "units": 200, "deadline": "2026-12-19T17:00",
+                               "priority": 2}, context)
+        plan_and_approve(context)
+        first = run_tool("cancel_orders", {"orders": ["شركة النور", "جديد"]}, context)
+        check("one plan now, the other next", first.get("cancel_next") == ["شركة النور"], first)
+        plan_and_approve(context, "replan")
+        second = run_tool("cancel_orders", {"orders": first["cancel_next"]}, context)
+        check("the next step cancels the rest", "error" not in second and "cancel_next" not in second, second)
+
+
+def test_change_a_stop() -> None:
+    with fresh_factory() as context:
+        run_tool("stop_machine", {"machine_id": "M1", "until": "2026-12-16T12:00"}, context)
+        longer = run_tool("stop_machine", {"machine_id": "M1", "until": "2026-12-16T16:00"}, context)
+        check("a running stop gets a new end", longer.get("stopped_until") == "2026-12-16T16:00", longer)
+        check("it is still one stop", len(get_json(f"{BASE}/downtime")["downtime"]) == 1)
+        run_tool("stop_machine", {"machine_id": "M2", "start": "2026-12-17T08:00",
+                                  "until": "2026-12-17T12:00"}, context)
+        plain = run_tool("repair_machine", {"machine_id": "M2"}, context)
+        check("a repair never drops a planned stop by itself", "not stopped now" in plain.get("error", ""), plain)
+        called_off = run_tool("repair_machine", {"machine_id": "M2", "cancel_planned_stop": True}, context)
+        check("a planned stop can be called off", "error" not in called_off
+              and len(get_json(f"{BASE}/downtime")["downtime"]) == 1, called_off)
+
+
+def test_past_times_and_start_edits() -> None:
+    with fresh_factory() as context:
+        _three_orders(context)
+        for field, value in (("deadline", "2026-12-15T10:00"), ("fixed_start", "2026-12-16T06:00")):
+            result = run_tool("update_order", {"order": "شركة النور", field: value}, context)
+            check(f"an update to a past {field} is refused", "already passed" in result.get("error", ""), result)
+        run_tool("run_scheduler", {}, context)
+        plan_id = run_tool("propose_plan", {}, context)["plan_id"]
+        run_tool("update_order", {"order": "شركة النور", "fixed_start": "2026-12-18T10:00"}, context)
+        message = approval.approve_plan(plan_id, http=Http(), lang="ar")
+        check("a plan made before a start edit is refused", "تغيّر بعد ما انعملت" in message, message)
+        run_tool("run_scheduler", {}, context)
+        plan_id = run_tool("propose_plan", {}, context)["plan_id"]
+        CLIENT.post("/tick", json={"hours": 12})
+        message = approval.approve_plan(plan_id, http=Http(), lang="ar")
+        check("a plan approved too late fails in plain Arabic",
+              "مرق" in message and "HTTP" not in message and "ORD-" not in message, message)
+
+
 def main() -> None:
     test_names()
     test_start_times()
@@ -629,6 +698,10 @@ def main() -> None:
     test_savings_for_the_same_orders()
     test_order_left_out_by_a_replan()
     test_cancel_needs_the_exact_name()
+    test_cancel_many_partly_started()
+    test_cancel_orders_of_two_plans()
+    test_change_a_stop()
+    test_past_times_and_start_edits()
     print("\nAll feature tests passed.")
 
 

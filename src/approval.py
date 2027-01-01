@@ -399,6 +399,20 @@ def _controller_error(response: Any) -> str:
     return f"HTTP {response.status_code}: {message or 'no details'}"
 
 
+def _plain_arabic(detail: str, plan: dict) -> str:
+    """The controller's reason in plain Arabic, with order names."""
+    found = re.search(r"job for (\S+) ", detail)
+    name = order_label(found.group(1), plan) if found else ""
+    if "starts in the past" in detail:
+        return f"وقت بداية شغلة من طلب {name} مرق؛ اطلب خطة جديدة"
+    stopped = re.search(r"runs while (\S+) is stopped", detail)
+    if stopped:
+        return f"الآلة {stopped.group(1)} متوقفة بوقت شغلة من طلب {name}؛ اطلب خطة جديدة"
+    if "overlap" in detail:
+        return "في شغل تاني بالدور بنفس الوقت؛ اطلب خطة جديدة"
+    return FAIL_AR["rejected_plan"].format(detail=detail)
+
+
 def _fail(plan_id: str, reason: str, lang: str = "en", arabic: str | None = None) -> str:
     """Mark the plan failed (the English reason is stored) and tell the manager."""
     database.set_plan_status(plan_id, "failed", error=reason)
@@ -486,9 +500,23 @@ def changed_orders(plan: dict) -> list[str]:
             or int(current["units"]) != int(order["units"])
             or datetime.fromisoformat(current["deadline"])
             != datetime.fromisoformat(order["deadline"])
+            or _start_changed(current, order, plan)
         ):
             changed.append(order["id"])
     return changed
+
+
+def _start_changed(current: dict, row: dict, plan: dict) -> bool:
+    """True when the order's start time was edited after the plan was made."""
+    first_job = min((job["start_at"] for job in plan.get("jobs", [])
+                     if job["order_id"] == row["id"]), default=None)
+    if first_job is None:
+        return False
+    fixed, earliest = current.get("fixed_start"), current.get("earliest_start")
+    if fixed or row.get("fixed_start"):
+        return fixed != row.get("fixed_start")
+    # An earliest start that the plan respects anyway changes nothing.
+    return bool(earliest and first_job < earliest)
 
 
 def approve_plan(plan_id: str, http: Any = requests, lang: str = "en") -> str:
@@ -573,7 +601,7 @@ def approve_plan(plan_id: str, http: Any = requests, lang: str = "en") -> str:
         if response.status_code != 200:
             detail = _controller_error(response)
             return _fail(plan_id, f"controller rejected the plan ({detail})",
-                         lang, FAIL_AR["rejected_plan"].format(detail=detail))
+                         lang, _plain_arabic(detail, plan))
 
         try:
             body = response.json()

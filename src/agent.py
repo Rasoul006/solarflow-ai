@@ -454,7 +454,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "Record that a machine is stopped (broken or in maintenance), from now or a "
             "given time, until a time or until it is repaired. New plans never use it "
             "while stopped. If approved jobs that have not started are on it, the result "
-            "has a 'replan' that moves them; propose it with propose_plan(strategy='replan')."
+            "has a 'replan' that moves them; propose it with propose_plan(strategy='replan'). "
+            "For a machine that is already stopped, give 'until' to change when its stop ends."
         ),
         "input_schema": {
             "type": "object",
@@ -479,6 +480,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "machine_id": {"type": "string", "description": "The machine, e.g. M2."},
+                "cancel_planned_stop": {
+                    "type": "boolean",
+                    "description": "True only to call off a stop that has not begun yet, e.g. tomorrow's maintenance.",
+                },
             },
             "required": ["machine_id"],
             "additionalProperties": False,
@@ -1107,7 +1112,13 @@ def tool_update_order(arguments: dict, context: AgentContext) -> dict:
         changes["units"] = _positive_int(arguments["units"], "units")
     if arguments.get("deadline") is not None:
         changes["deadline"] = _deadline(arguments["deadline"])
-        _not_too_far(changes["deadline"], _clock_or_none(context))
+        clock = _clock_or_none(context)
+        _not_too_far(changes["deadline"], clock)
+        if clock is not None and changes["deadline"] <= clock and changes["deadline"] != current["deadline"]:
+            raise ValueError(
+                f"the deadline {changes['deadline']} has already passed (factory time is {clock}); "
+                "ask the manager for a deadline in the future"
+            )
     if arguments.get("priority") is not None:
         changes["priority"] = _priority(arguments["priority"])
     for field in ("earliest_start", "fixed_start"):
@@ -1118,6 +1129,10 @@ def tool_update_order(arguments: dict, context: AgentContext) -> dict:
             if current.get(field):
                 changes[field] = None
             continue
+        if field == "fixed_start" and value != current.get(field):
+            clock = _clock_or_none(context)
+            if clock is not None and value < clock:
+                raise ValueError(f"the fixed start {value} has already passed (factory time is {clock})")
         changes[field] = value
     new_name = arguments.get("new_name")
     if new_name is not None:
@@ -1192,6 +1207,20 @@ def tool_cancel_order(arguments: dict, context: AgentContext) -> dict:
     return {"cancelled": True, "order": database.get_order(order_id)}
 
 
+def _cancellable_together(orders: list[dict], context: AgentContext) -> tuple[list, list, list]:
+    """Planned orders to cancel, split into: in one approved plan, in other
+    plans, and with every job already started."""
+    plans = []
+    for record in reversed(database.list_plans(["scheduled", "running"])):
+        _, _, unstarted = _replan_inputs(record, context, unlock={order["id"] for order in orders})
+        plans.append({job["order_id"] for job in unstarted})
+    started = [order for order in orders if not any(order["id"] in held for held in plans)]
+    first = next((held for held in plans if any(order["id"] in held for order in orders)), set())
+    now = [order for order in orders if order["id"] in first]
+    later = [order for order in orders if order not in now and order not in started]
+    return now, later, started
+
+
 def tool_cancel_orders(arguments: dict, context: AgentContext) -> dict:
     """Cancel several orders in one call, with at most one replacement plan."""
     raw = arguments.get("orders", arguments.get("order_ids"))
@@ -1236,7 +1265,27 @@ def tool_cancel_orders(arguments: dict, context: AgentContext) -> dict:
 
     # Build the single replan before touching anything, so a planning failure
     # leaves every order as it was.
-    batch = _replan_cancel_batch(planned, context)
+    now, later, started = _cancellable_together(planned, context)
+    if now and len(now) < len(planned):
+        planned = now
+        result["order_ids"] = [order["id"] for order in active + planned]
+    elif not now and active:
+        planned = []
+    if planned:
+        batch = _replan_cancel_batch(planned, context)
+    else:
+        batch = {"changed_now": True, "advice": ""}
+    notes = []
+    if started and (planned or active):
+        batch["not_cancelled_already_started"] = [order["name"] for order in started]
+        notes.append("Tell the manager that the orders in not_cancelled_already_started stay: "
+                     "all their jobs have started or finished.")
+    if later:
+        batch["cancel_next"] = [order["name"] for order in later]
+        notes.append("The orders in cancel_next are in another approved plan: cancel them with "
+                     "cancel_orders after the manager answers this replan.")
+    if notes:
+        batch["advice"] = " ".join([batch["advice"], *notes]).strip()
     for order in active:
         database.update_order_status(order["id"], "cancelled")
     if active:
@@ -1391,6 +1440,8 @@ def tool_stop_machine(arguments: dict, context: AgentContext) -> dict:
             body[key] = _deadline(value)
     if isinstance(arguments.get("reason"), str):
         body["reason"] = arguments["reason"]
+    if "start" not in body and "end" in body:
+        body["extend"] = True  # Already stopped: the manager gives its new end.
     stop = context.post_json(f"{context.factory_url}/machines/{machine_id}/stop", body)["stop"]
     end = stop.get("end")
     result: dict[str, Any] = {
@@ -1474,12 +1525,17 @@ def _delayed_orders(context: AgentContext) -> list[dict]:
 def tool_repair_machine(arguments: dict, context: AgentContext) -> dict:
     """The machine works again: check whether a better plan exists now."""
     machine_id = _machine_id(arguments, context)
-    context.post_json(f"{context.factory_url}/machines/{machine_id}/repair", {"source": "chat"})
+    body: dict[str, Any] = {"source": "chat"}
+    if arguments.get("cancel_planned_stop") is True:
+        body["upcoming"] = True
+    context.post_json(f"{context.factory_url}/machines/{machine_id}/repair", body)
     result: dict[str, Any] = {
         "machine_id": machine_id,
         "working_again": True,
         "note": f"{machine_id} works again; paused jobs on it continue from now.",
     }
+    if body.get("upcoming"):
+        result["note"] = f"The planned stop of {machine_id} is called off; it can be used in that time."
     scheduled = database.list_plans(["scheduled", "running"])
     if not scheduled:
         result["advice"] = "There is no approved plan to improve. New plans can use the machine again."
@@ -2987,6 +3043,11 @@ def _no_replan_reason(replan: dict, keep: dict, old_late: int, change: dict) -> 
             f"the approved plan already uses the extra solar: its cost falls by "
             f"{abs(change['cost_jod'])} JOD, and moving jobs would not save more "
             f"(keep {keep_cost} JOD, new plan {new_cost} JOD)."
+        )
+    if new_cost < keep_cost:
+        return (
+            f"a new plan would cost less ({new_cost} JOD instead of {keep_cost} JOD) but draw "
+            f"more from the grid ({replan['totals']['grid_kwh']} kWh instead of {keep['grid_kwh']} kWh)."
         )
     return (
         "no plan uses less grid or costs less before the deadlines: keeping the "

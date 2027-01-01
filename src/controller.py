@@ -909,7 +909,8 @@ def stop_machine(machine_id):
 
     Body (all optional): ``{"start": "2026-12-15T08:00", "end":
     "2026-12-16T08:00", "reason": "motor fault"}``. ``start`` defaults to
-    now; no ``end`` means until it is repaired. A stopped machine produces
+    now; no ``end`` means until it is repaired. ``"extend": true`` gives the
+    stop that is already running a new ``end`` instead of adding a second one. A stopped machine produces
     nothing; its waiting jobs pause until it works again or are moved by an
     approved replacement plan.
     """
@@ -930,6 +931,22 @@ def stop_machine(machine_id):
     reason = data.get("reason")
     reason = reason.strip()[:120] if isinstance(reason, str) and reason.strip() else None
     source = "chat" if data.get("source") == "chat" else "dashboard"
+    running = downtime_at(machine_id, STATE["clock"])
+    if data.get("extend") is True and running is not None and end is not None:
+        for other in STATE["downtime"]:
+            if (other is not running and other["machine_id"] == machine_id
+                    and running["start"] < other["start"] < iso(end)):
+                raise RequestError(f"{machine_id} already has a stop in that time")
+        running["end"] = iso(end)
+        running["reason"] = reason or running["reason"]
+        record_change(
+            "machine", f"{machine_id} stopped from {running['start']} to {running['end']}",
+            machine_id=machine_id, action="stop", start=running["start"], end=running["end"],
+            reason=running["reason"], source=source,
+        )
+        for machine in MACHINES.values():
+            refresh_machine_view(machine)
+        return jsonify({"stop": running, "downtime": STATE["downtime"], "extended": True})
     if len(STATE["downtime"]) >= MAX_DOWNTIME:
         raise RequestError(f"at most {MAX_DOWNTIME} stops; remove some first")
     if downtime_overlaps(machine_id, start, end or start + timedelta(days=3650)):
@@ -961,12 +978,17 @@ def repair_machine(machine_id):
     """The machine works again now: its current stop ends at this hour."""
     if machine_id not in MACHINES:
         raise RequestError(f"unknown machine {machine_id}", 404)
+    data = request.get_json(silent=True) or {}
     stop = downtime_at(machine_id, STATE["clock"])
+    if stop is None and data.get("upcoming") is True:
+        # Call off the next stop that has not begun.
+        stop = min((d for d in STATE["downtime"]
+                    if d["machine_id"] == machine_id and d["start"] > iso(STATE["clock"])),
+                   key=lambda d: d["start"], default=None)
     if stop is None:
         raise RequestError(f"{machine_id} is not stopped now", 409)
-    data = request.get_json(silent=True) or {}
     source = "chat" if data.get("source") == "chat" else "dashboard"
-    if stop["start"] == iso(STATE["clock"]):
+    if stop["start"] >= iso(STATE["clock"]):
         STATE["downtime"].remove(stop)
     else:
         stop["end"] = iso(STATE["clock"])

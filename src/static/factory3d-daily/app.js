@@ -1512,6 +1512,10 @@ $("gotoBtn").addEventListener("click", async () => {
     setMessage(t("msgLater"));
     return;
   }
+  if (delta > 30 * 24) { // A wrong month or year; time cannot go back.
+    setMessage(t("msgTooFar"));
+    return;
+  }
   await tick(delta, t("msgHours", { n: delta }));
 });
 
@@ -1548,7 +1552,14 @@ $("eventClear").addEventListener("click", async () => {
   }
 });
 
+let resetAsked = 0;
 $("resetBtn").addEventListener("click", async () => {
+  if (Date.now() - resetAsked > 6000) { // The first press only asks.
+    resetAsked = Date.now();
+    setMessage(t("msgResetSure"));
+    return;
+  }
+  resetAsked = 0;
   try {
     const result = await factory.send("POST", "/reset", {});
     await factory.send("POST", "/solar/sync");
