@@ -329,6 +329,40 @@ def job_public(job: dict) -> dict:
     }
 
 
+def delays(machine: dict) -> list[dict]:
+    """What a stop on this machine changed for each queued job, in queue order.
+
+    A job that lost hours ends later than planned and pushes the jobs behind
+    it, exactly as ``advance`` will run them. An entry is empty for a job that
+    is still on its planned time; otherwise it has ``expected_end_at``,
+    ``expected_start_at`` when it also begins later, and ``waits_for_repair`` when a stop has no known end (the time then assumes
+    that the machine works again at once).
+    """
+    step = timedelta(hours=1)
+    free = STATE["clock"].replace(minute=0, second=0, microsecond=0)
+    result = []
+    for job in machine["queue"]:
+        moment = max(free, job["start_at"])
+        remaining, waits, begins = job["remaining"], False, None
+        while remaining > 0:
+            stop = downtime_at(machine["id"], moment)
+            if stop is not None and stop["end"] is not None:
+                moment = datetime.fromisoformat(stop["end"])
+                continue
+            waits = waits or stop is not None
+            begins = begins or moment
+            remaining -= machine["units_per_hour"]
+            moment += step
+        free = moment
+        entry = {"expected_end_at": iso(moment)} if moment > job["end_at"] else {}
+        if begins and not is_started(job) and begins > job["start_at"]:
+            entry["expected_start_at"] = iso(begins)
+        if waits:
+            entry["waits_for_repair"] = True
+        result.append(entry)
+    return result
+
+
 def machine_public(machine: dict) -> dict:
     """The part of a machine's state that the outside world may see."""
     stop = downtime_at(machine["id"], STATE["clock"])
@@ -685,10 +719,10 @@ def get_schedule():
     """Each machine's current job and queue."""
     machines = []
     for machine in MACHINES.values():
-        queue = [job_public(job) for job in machine["queue"]]
+        queue = [{**job_public(job), **late} for job, late in zip(machine["queue"], delays(machine))]
         current = None
         if machine["queue"] and machine["queue"][0]["start_at"] <= STATE["clock"]:
-            current = job_public(machine["queue"][0])
+            current = dict(queue[0])
         machines.append(
             {
                 "id": machine["id"],
@@ -875,7 +909,8 @@ def stop_machine(machine_id):
 
     Body (all optional): ``{"start": "2026-12-15T08:00", "end":
     "2026-12-16T08:00", "reason": "motor fault"}``. ``start`` defaults to
-    now; no ``end`` means until it is repaired. A stopped machine produces
+    now; no ``end`` means until it is repaired. ``"extend": true`` gives the
+    stop that is already running a new ``end`` instead of adding a second one. A stopped machine produces
     nothing; its waiting jobs pause until it works again or are moved by an
     approved replacement plan.
     """
@@ -896,6 +931,22 @@ def stop_machine(machine_id):
     reason = data.get("reason")
     reason = reason.strip()[:120] if isinstance(reason, str) and reason.strip() else None
     source = "chat" if data.get("source") == "chat" else "dashboard"
+    running = downtime_at(machine_id, STATE["clock"])
+    if data.get("extend") is True and running is not None and end is not None:
+        for other in STATE["downtime"]:
+            if (other is not running and other["machine_id"] == machine_id
+                    and running["start"] < other["start"] < iso(end)):
+                raise RequestError(f"{machine_id} already has a stop in that time")
+        running["end"] = iso(end)
+        running["reason"] = reason or running["reason"]
+        record_change(
+            "machine", f"{machine_id} stopped from {running['start']} to {running['end']}",
+            machine_id=machine_id, action="stop", start=running["start"], end=running["end"],
+            reason=running["reason"], source=source,
+        )
+        for machine in MACHINES.values():
+            refresh_machine_view(machine)
+        return jsonify({"stop": running, "downtime": STATE["downtime"], "extended": True})
     if len(STATE["downtime"]) >= MAX_DOWNTIME:
         raise RequestError(f"at most {MAX_DOWNTIME} stops; remove some first")
     if downtime_overlaps(machine_id, start, end or start + timedelta(days=3650)):
@@ -927,12 +978,17 @@ def repair_machine(machine_id):
     """The machine works again now: its current stop ends at this hour."""
     if machine_id not in MACHINES:
         raise RequestError(f"unknown machine {machine_id}", 404)
+    data = request.get_json(silent=True) or {}
     stop = downtime_at(machine_id, STATE["clock"])
+    if stop is None and data.get("upcoming") is True:
+        # Call off the next stop that has not begun.
+        stop = min((d for d in STATE["downtime"]
+                    if d["machine_id"] == machine_id and d["start"] > iso(STATE["clock"])),
+                   key=lambda d: d["start"], default=None)
     if stop is None:
         raise RequestError(f"{machine_id} is not stopped now", 409)
-    data = request.get_json(silent=True) or {}
     source = "chat" if data.get("source") == "chat" else "dashboard"
-    if stop["start"] == iso(STATE["clock"]):
+    if stop["start"] >= iso(STATE["clock"]):
         STATE["downtime"].remove(stop)
     else:
         stop["end"] = iso(STATE["clock"])
@@ -1050,7 +1106,7 @@ def schedule():
 
     # All-or-nothing: from here on the plan is known to be valid.
     approval["used"] = True
-    cancelled = 0
+    withdrawn = []
     if replaces is not None:
         # The manager approved a replacement: jobs of the old plan that have
         # not started are withdrawn. Started jobs always run to the end.
@@ -1059,7 +1115,10 @@ def schedule():
             for job in machine["queue"]:
                 if job.get("plan_id") == replaces and not is_started(job):
                     log_command("CANCEL", job, reason=f"replaced by {plan_id}")
-                    cancelled += 1
+                    withdrawn.append({
+                        "order_id": job["order_id"], "machine_id": job["machine_id"],
+                        "units": job["units"], "start_at": iso(job["start_at"]),
+                    })
                 else:
                     keep.append(job)
             machine["queue"] = keep
@@ -1076,7 +1135,8 @@ def schedule():
             "plan_id": plan_id,
             "approval_id": approval_id,
             "clock": iso(STATE["clock"]),
-            "cancelled_jobs": cancelled,
+            "cancelled_jobs": len(withdrawn),
+            "withdrawn": withdrawn,
             "machines": [machine_public(m) for m in MACHINES.values()],
         }
     )

@@ -1036,10 +1036,11 @@ def main() -> None:
             for oid, plan in (("ORD-D1", "PLAN-first"), ("ORD-D2", "PLAN-second"))
         ]
         split_context = make_context(get_json=stub_with_queue(split_queue))
-        refused = run_tool("cancel_orders", {"order_ids": ["ORD-D1", "ORD-D2"]}, split_context)
-        check("a batch cannot span approved plans",
-              "different approved plans" in refused.get("error", ""), refused)
-        check("a refused batch changes nothing",
+        split = run_tool("cancel_orders", {"order_ids": ["ORD-D1", "ORD-D2"]}, split_context)
+        check("one replan never spans two approved plans",
+              split.get("cancelled_after_approval") == ["ORD-D2"]
+              and split.get("cancel_next") == ["ORD-D1"], split)
+        check("nothing changes before the approval",
               database.get_order("ORD-D1")["status"] == "planned"
               and database.get_order("ORD-D2")["status"] == "planned")
 

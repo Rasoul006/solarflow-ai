@@ -1081,7 +1081,7 @@ function renderCard(id) {
     fill.style.width = `${Math.round((done / current.units) * 100)}%`;
     progress.append(fill);
     const meta = el("div", "meta");
-    meta.append(el("span", "", t("progress", { done, units: current.units })), el("span", "", span(current.start_at, current.end_at)));
+    meta.append(el("span", "", t("progress", { done, units: current.units })), el("span", "", span(current.start_at, current.expected_end_at || current.end_at)));
     box.append(progress, meta);
     colB.append(box);
   } else if (!m.down) {
@@ -1094,7 +1094,7 @@ function renderCard(id) {
     const list = el("ol");
     for (const job of rest.slice(0, 2)) {
       const li = el("li");
-      li.append(el("span", "", job.order_name || "—"), el("span", "", t("units", { n: job.units })), el("small", "", span(job.start_at, job.end_at)));
+      li.append(el("span", "", job.order_name || "—"), el("span", "", t("units", { n: job.units })), el("small", "", span(job.expected_start_at || job.start_at, job.expected_end_at || job.end_at)));
       list.append(li);
     }
     if (rest.length > 2) list.append(el("li", "", t("more", { n: rest.length - 2 })));
@@ -1338,9 +1338,11 @@ function renderTimeline() {
     label.style.top = `${row * 20 + 3}px`;
     box.append(lane, label);
     for (const job of state.schedule[m.id] || []) {
-      if (job.start_at.slice(0, 10) !== day && job.end_at.slice(0, 10) !== day) continue;
-      const start = Math.max(from, job.start_at.slice(0, 10) < day ? from : new Date(job.start_at).getHours());
-      const end = Math.min(to, job.end_at.slice(0, 10) > day ? to : new Date(job.end_at).getHours());
+      const endAt = job.expected_end_at || job.end_at; // Later than planned after a stop.
+      const startAt = job.expected_start_at || job.start_at;
+      if (startAt.slice(0, 10) !== day && endAt.slice(0, 10) !== day) continue;
+      const start = startAt.slice(0, 10) > day ? to : Math.max(from, startAt.slice(0, 10) < day ? from : new Date(startAt).getHours());
+      const end = Math.min(to, endAt.slice(0, 10) > day ? to : new Date(endAt).getHours());
       if (end <= start) continue;
       const seg = el("div", "seg", job.order_name || "");
       Object.assign(seg.style, {
@@ -1349,7 +1351,7 @@ function renderTimeline() {
       });
       if (m.status === "down") seg.style.background = "linear-gradient(180deg, rgba(255,90,95,.85), rgba(255,90,95,.5))";
       else if (job.start_at <= state.clock) seg.style.background = "linear-gradient(180deg, rgba(57,224,138,.9), rgba(57,224,138,.55))";
-      seg.title = `${job.order_name} · ${span(job.start_at, job.end_at)}`;
+      seg.title = `${job.order_name} · ${span(startAt, endAt)}`;
       box.append(seg);
     }
   });
@@ -1360,7 +1362,15 @@ function renderTimeline() {
     box.append(now);
   }
   const ticks = el("div", "ticks");
-  for (const h of [6, 9, 12, 15, 18]) ticks.append(el("span", "", clock12(`${day}T${String(h).padStart(2, "0")}:00`)));
+  for (const h of [6, 9, 12, 15, 18]) {
+    const label = el("span", "", clock12(`${day}T${String(h).padStart(2, "0")}:00`));
+    // Each hour sits at its own place on the line, like the jobs above it.
+    Object.assign(label.style, {
+      position: "absolute", bottom: "0", whiteSpace: "nowrap",
+      left: `${((h - from) / width) * 100}%`, transform: h === from ? "" : "translateX(-50%)",
+    });
+    ticks.append(label);
+  }
   box.append(ticks);
 }
 
@@ -1502,6 +1512,10 @@ $("gotoBtn").addEventListener("click", async () => {
     setMessage(t("msgLater"));
     return;
   }
+  if (delta > 30 * 24) { // A wrong month or year; time cannot go back.
+    setMessage(t("msgTooFar"));
+    return;
+  }
   await tick(delta, t("msgHours", { n: delta }));
 });
 
@@ -1538,7 +1552,14 @@ $("eventClear").addEventListener("click", async () => {
   }
 });
 
+let resetAsked = 0;
 $("resetBtn").addEventListener("click", async () => {
+  if (Date.now() - resetAsked > 6000) { // The first press only asks.
+    resetAsked = Date.now();
+    setMessage(t("msgResetSure"));
+    return;
+  }
+  resetAsked = 0;
   try {
     const result = await factory.send("POST", "/reset", {});
     await factory.send("POST", "/solar/sync");
